@@ -876,6 +876,7 @@ Options parse_args(int argc, char** argv) {
     bool verbose = false;
     bool level_given = false;
     bool ssp_given = false;
+    bool module_scan = false;
     i64 cxx_year = 0;
     for (int i = 1; i < argc; ++i) {
         String a = argv[i];
@@ -943,8 +944,10 @@ Options parse_args(int argc, char** argv) {
             o.preprocess = o.deps = o.deps_only = true, o.user_deps = a == "-MM";
         else if (a.starts_with("-fdeps-file=")) o.p1689_file = a.substr(12);
         else if (a.starts_with("-fdeps-target=")) o.p1689_target = a.substr(14);
-        else if (a == "-fmodules-ts" || a.starts_with("-fdeps-format=") || a.starts_with("-fmodule-mapper="))
+        else if (a == "-fmodules") module_scan = true;
+        else if (a == "-fmodules-ts" || a == "-fdeps-format=p1689r5" || a.starts_with("-fmodule-mapper="))
             continue;
+        else if (a.starts_with("-fdeps-format=")) option_error("'%s': expected p1689r5", a.c_str());
         else if (Ftl::target_os_macos && a == "-arch" && i + 1 < argc) {
             if (StringView(argv[++i]) != "arm64")
                 option_error("'-arch %s': this ftlc builds arm64 programs only", argv[i]);
@@ -1248,6 +1251,10 @@ Options parse_args(int argc, char** argv) {
         }
         else o.inputs.push_back(argv[i]), o.input_langs.push_back(o.lang);
     }
+    if (module_scan && (!o.preprocess || o.p1689_file.empty()))
+        option_error("-fmodules is only supported for dependency scanning with -E -fdeps-file=...");
+    if (!o.p1689_file.empty() && o.inputs.size() > 1)
+        option_error("-fdeps-file requires a single input");
     if (o.link.hardened && !ssp_given) o.link.ssp_strong = true;
     if (o.link.hardened && !ssp_given && !Ftl::target_has_stack_protector)
         ignored_hardening.push_back("-fstack-protector-strong (from -fhardened)");
@@ -1278,7 +1285,7 @@ Options parse_args(int argc, char** argv) {
         if (by_ext && (base.ends_with(".so") || base.contains(".so.") || base.ends_with(".dylib")))
             Ftl::fatal("'%s': FTLC does not support shared libraries", o.inputs[k]);
     }
-    for (const String* out : {&o.output, &o.dep_file, &o.facts})
+    for (const String* out : {&o.output, &o.dep_file, &o.facts, &o.p1689_file})
         if (struct stat os{}; (out != &o.output || o.output_set) && *out != "-" && !out->empty()
                               && stat(out->c_str(), &os) == 0 && !S_ISCHR(os.st_mode))
             for (const char* in : o.inputs)
@@ -2821,6 +2828,83 @@ void link_again(const Ftl::Program& prog, const Vec<Ftl::IR::UndefinedUse>& unde
                    args[0].c_str() + link_want_flag.size(), std::strerror(errno));
 }
 
+// Scan named-module directives in the preprocessed user token stream. This
+// reports build dependencies only; it neither reads nor creates module BMIs.
+String p1689_rule(const Vec<Ftl::Token>& ts, usize first, StringView target) {
+    using namespace Ftl;
+    String owner, provides;
+    bool interface = false;
+    Vec<String> imports;
+    auto require = [&](String name) {
+        if (!contains(imports, name)) imports.push_back(std::move(name));
+    };
+    auto kind = [&](usize i) { return i < ts.size() ? ts[i].kind : Tok::Eof; };
+    auto word = [&](usize i) {
+        return kind(i) == Tok::Ident ? interner().name(ts[i].sym) : StringView{};
+    };
+    auto dotted_name = [&](usize& i) {
+        String name;
+        if (word(i).empty()) return name;
+        name += word(i++);
+        while (kind(i) == Tok::Dot && !word(i + 1).empty()) {
+            name += '.';
+            name += word(i + 1);
+            i += 2;
+        }
+        return name;
+    };
+    int depth = 0;
+    for (usize k = first; k < ts.size(); ++k) {
+        depth += nesting(ts[k].kind);
+        if (depth || !ts[k].line_start || ts[k].kind != Tok::Ident) continue;
+        bool exported = word(k) == "export";
+        usize i = k + exported;
+        if (exported && (i >= ts.size() || ts[i].line_start)) continue;
+        bool decl = word(i) == "module";
+        if (!decl && word(i) != "import") continue;
+        if (++i >= ts.size() || ts[i].line_start) continue;
+
+        bool relative = !decl && kind(i) == Tok::Colon;
+        String name = relative ? owner : dotted_name(i);
+        if (name.empty()) continue; // Global/private fragments and header units.
+        String part;
+        if (kind(i) == Tok::Colon) {
+            if (!decl && !relative) continue;
+            ++i;
+            part = dotted_name(i);
+            if (part.empty()) continue;
+        }
+        while (kind(i) == Tok::LBrack && kind(i + 1) == Tok::LBrack) {
+            int level = 0;
+            do {
+                level += nesting(kind(i++));
+            } while (level > 0 && kind(i) != Tok::Eof);
+        }
+        if (kind(i) != Tok::Semi) continue;
+        k = i;
+        if (decl) {
+            if (!owner.empty()) continue;
+            owner = name;
+        }
+        if (!part.empty()) name += ":" + part;
+        if (decl && (exported || !part.empty())) {
+            provides = std::move(name);
+            interface = exported;
+        } else require(std::move(name)); // A primary implementation implicitly imports its interface.
+    }
+    String out = "{\"rules\":[{\"primary-output\":" + Plugin::json_string(target);
+    if (!provides.empty()) {
+        out += ",\"provides\":[{\"logical-name\":" + Plugin::json_string(provides) + ",\"is-interface\":";
+        out += interface ? "true}]" : "false}]";
+    }
+    out += ",\"requires\":[";
+    for (usize i = 0; i < imports.size(); ++i) {
+        if (i) out += ',';
+        out += "{\"logical-name\":" + Plugin::json_string(imports[i]) + "}";
+    }
+    return out + "]}],\"version\":0,\"revision\":0}\n";
+}
+
 int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Vec<Unit>* front_units = object && units && units->size() == 1 ? nullptr : units;
     using namespace Ftl;
@@ -3105,13 +3189,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                        opt.output_set && opt.output != "-" ? StringView(opt.output) : StringView(obj));
         }
         if (!opt.p1689_file.empty()) {
-            String t;
-            for (char ch : opt.p1689_target) {
-                if (ch == '"' || ch == '\\') t += '\\';
-                t += ch;
-            }
-            write_whole(opt.p1689_file,
-                        "{\"rules\":[{\"primary-output\":\"" + t + "\"}],\"version\":0,\"revision\":0}\n");
+            String target = opt.p1689_target;
+            if (target.empty())
+                target = (opt.output_set && opt.output != "-" ? drop_ext(opt.output) : source_stem(opt.input)) + ".o";
+            usize first = from_image ? load.user_start : user_start;
+            write_whole(opt.p1689_file, p1689_rule(lx.tokens, cxx ? first : lx.tokens.size(), target));
         }
         diag_summary();
         return diag_errors() ? 1 : 0;

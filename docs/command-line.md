@@ -169,6 +169,13 @@ There is no OpenMP conformance claim. A direct printf call with supported scalar
 arguments can use the host libc. Other variadic and FTLC runtime calls remain restricted.
 Run `sh tests/native_openmp.sh ./linkcc` for an executable comparison with GCC.
 
+## Named module dependency scans
+
+`ftlc -std=c++26 -E -fmodules -fdeps-format=p1689r5 -fdeps-file=unit.json -fdeps-target=unit.o unit.cppm -o unit.ii`
+reports named module interfaces, partitions and imports from the preprocessed
+input. Use one input per scan. This does not build or load module interfaces,
+resolve header units or enable compilation of named modules.
+
 ## Language and target
 
 ```sh
