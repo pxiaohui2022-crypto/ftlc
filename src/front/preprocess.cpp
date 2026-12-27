@@ -392,7 +392,7 @@ bool builtin_header(StringView name, bool cxx, bool angled) {
     if (name.find_first_of("./") == StringView::npos)
         return cxx
             && (cxx_standard_header(name) || name == "codecvt" || name == "strstream" || name == "text_encoding"
-                || name == "debugging" || name == "contracts");
+                || name == "debugging" || name == "contracts" || (name == "meta" && lex_options.reflection));
     static constexpr StringView dirs[] = {"sys/", "linux/", "asm/", "net/", "netinet/", "netpacket/", "arpa/", "bits/",
                                        "gnu/", "ext/", "experimental/", "tr1/", "rpc/", "scsi/"};
     if (angled && any_of(dirs, [&](StringView d) { return name.starts_with(d); })) return true;

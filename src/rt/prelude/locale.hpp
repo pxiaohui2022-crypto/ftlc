@@ -932,6 +932,11 @@ template <class C> struct messages : locale::facet, messages_base {
   virtual string_type do_get(catalog, int, int, const string_type& dfault) const { return dfault; }
   virtual void do_close(catalog) const {}
 };
+//@section meta
+struct __ftl_member_offset {
+  ptrdiff_t bytes, bits;
+  constexpr ptrdiff_t total_bits() const { return bytes * 8 + bits; }
+};
 //@section source_location contracts
 struct source_location {
   const char* __file = "";

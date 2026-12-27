@@ -3434,7 +3434,7 @@ class Parser {
     Vec<Var*> scope_vars(usize from = 0);
     bool bypass_ill_formed(Var* v, bool dtor);
     void track_constructed(Expr*& seq, Expr* obj, Type* t, SrcLoc loc, bool sub = false);
-    Vec<usize> elem_temp_starts(const Vec<Expr*>& args);
+    Vec<usize> elem_temp_starts(const Vec<Expr*>& args, bool expansion = false);
     void first_temp(Expr* e, const UnorderedMap<Var*, usize>& at, usize& m);
     Expr* build_before_later_temps(usize later, Vec<usize>& starts, const Function<Expr*()>& build);
     void calls_in(Expr* e, Vec<Expr*>& out);
@@ -5347,6 +5347,34 @@ class Parser {
         bool c_fwd_packed = false;
     };
     UnorderedMap<const Type*, EnumDef> enums_;
+    // Reflection identities are stable only within this semantic context.
+    enum class MetaKind { Type, Member, Base, Enumerator };
+    struct MetaEntity {
+        MetaKind kind;
+        Type* owner;
+        usize index = 0;
+    };
+    Type *meta_info_ = nullptr, *meta_range_ = nullptr, *meta_access_ = nullptr;
+    Vec<MetaEntity> meta_entities_;
+    Vec<u32> meta_aliases_;
+    Vec<Vec<Expr*>> meta_ranges_;
+    Vec<AccessClasses> meta_contexts_;
+    usize reflection_queries_ = 0;
+    void init_reflection();
+    i64 alias_identity(u32 sym);
+    bool reflection_type(const Type* t) const {
+        return meta_info_ && (t == meta_info_ || t == meta_access_ || t == meta_range_);
+    }
+    StringView meta_name(usize k) const;
+    Expr* reflect_entity(MetaEntity item, SrcLoc loc);
+    MetaEntity reflected(Expr* e);
+    Expr* reflection_operand();
+    Expr* reflection_call();
+    Expr* reflection_subscript(Expr* e);
+    MetaEntity reflection_splice();
+    Type* reflection_offset_type();
+    Expr* splice_value(Expr* object);
+    bool reflection_elements(Expr* range, Vec<Expr*>& elements);
     u32 enum_count_ = 0;
     const EnumDef* enum_def(const Type* t) const {
         auto it = enums_.find(t);
@@ -5815,6 +5843,10 @@ class Parser {
     Stmt* statement_scoped();
     [[gnu::noinline]] void c_block_edge(bool enter);
     Stmt* statement_inner();
+    Stmt* list_expansion();
+    void expansion_elements(Expr* range, Vec<Expr*>& elements, Stmt* prefix, bool constant);
+    Func* expansion_fn_ = nullptr;
+    void extend_range_temps(usize tmark);
     void discarded_volatile_call(Stmt* s, usize e_from);
     Stmt* cond_decl_loop(Stmt* s, Stmt* init, Expr* c, u32 d0, SrcLoc loc);
     struct MoveSource {

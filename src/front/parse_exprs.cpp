@@ -1452,6 +1452,10 @@ Expr* Parser::unary() {
 
 Expr* Parser::unary_operand() {
     const Token& t0 = peek();
+    if (lex_options.reflection && cxx() && t0.kind == Tok::Caret && peek(1).kind == Tok::Caret)
+        return reflection_operand();
+    if (lex_options.reflection && cxx() && t0.kind == Tok::LBrack && peek(1).kind == Tok::Colon)
+        return postfix(splice_value(nullptr));
     if (t0.kind == Tok::Ident && t0.sym >= S_known_end && !has_coro_) return postfix(primary());
     Tok k = t0.kind;
     if (k == Tok::Ident && (peek().sym == S___real__ || peek().sym == S___imag__)) return real_imag();
@@ -2176,6 +2180,8 @@ Expr* Parser::array_prvalue(Type* ty, Expr* list, SrcLoc loc) {
 
 Expr* Parser::postfix(Expr* e) {
     Tok k = peek().kind;
+    if (meta_range_ && (k == Tok::LBrack || k == Tok::Dot) && Types::unqual(e->ty) == meta_range_)
+        return reflection_subscript(e);
     if (k != Tok::LBrack && k != Tok::LParen && k != Tok::Dot && k != Tok::Arrow && k != Tok::PlusPlus
         && k != Tok::MinusMinus)
         return e;
@@ -2251,6 +2257,10 @@ Expr* Parser::postfix_full(Expr* e) {
             bool arrow = next().kind == Tok::Arrow;
             bool of_prvalue = !arrow && cxx() && e->ty->is_struct() && is_rvalue(e);
             if (arrow) e = finish_arrow(e, loc);
+            if (lex_options.reflection && cxx() && is(Tok::LBrack) && peek(1).kind == Tok::Colon) {
+                e = splice_value(e);
+                continue;
+            }
             bool global_q = cxx() && is(Tok::ColonColon) && peek(1).kind == Tok::Ident;
             if (global_q) next();
             if (cxx() && is(Tok::Ident)) {
@@ -3175,6 +3185,8 @@ void Parser::warn_deprecated_class(Type* ty, SrcLoc loc) {
 
 Expr* Parser::primary() {
     Tok k = peek().kind;
+    if (lex_options.reflection && cxx() && is_ident(S_std) && peek(1).kind == Tok::ColonColon)
+        if (Expr* r = reflection_call()) return r;
     if (k == Tok::IntLit || k == Tok::FloatLit || k == Tok::CharLit) return number_literal();
     if (k == Tok::Ident && !cxx() && peek(1).kind != Tok::ColonColon)
         if (Expr* r = primary_c_ident()) return r;

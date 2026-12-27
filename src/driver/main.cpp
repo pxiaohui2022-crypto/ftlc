@@ -268,6 +268,7 @@ struct Options {
     bool native_object = false;
     bool native_cxx = false;
     bool native_omp = false;
+    bool reflection = false;
     bool output_set = false;
     bool deps = false;
     bool user_deps = false;
@@ -439,6 +440,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "\tnumber sequence (the standard leaves both open)\n"
      "-fno-gnuc-macros\tdo not define __GNUC__ and the other GCC macros\n"
      "-fcontracts\tC++26 contracts (experimental)\n"
+     "-freflection\tExperimental C++26 type, member and enumerator reflection\n"
      "-pthread\tdefine _REENTRANT (threads need nothing else)\n"},
     {"warnings",
      "-Wall\tmore warnings\n"
@@ -1036,6 +1038,7 @@ Options parse_args(int argc, char** argv) {
             Ftl::Backend::windows_gui = a == "-mwindows";
         else if (a == "-fx87-long-double" || a == "-fno-x87-long-double")
             o.x87_long_double = a == "-fx87-long-double" ? Options::Tri::On : Options::Tri::Off;
+        else if (a == "-freflection" || a == "-fno-reflection") o.reflection = a == "-freflection";
         else if (a == "-fcontracts" || a == "-fno-contracts")
             o.contracts_on = a == "-fcontracts" ? Options::Tri::On : Options::Tri::Off;
         else if (constexpr StringView flag = "-fcontract-evaluation-semantic="; a.starts_with(flag)) {
@@ -1733,6 +1736,7 @@ PreludeSelection prelude_selection(StringView src, TextScan* scanned, bool cxx) 
     }
     if (!cxx) return sel;
     if (Ftl::lex_options.contracts && names_contracts(src) && seen.insert("contracts").second) sel.headers.push_back("contracts");
+    if (Ftl::lex_options.reflection && seen.insert("string_view").second) sel.headers.push_back("string_view");
     if (!sel.all) add_implied_algorithm_header(src, sel.headers);
     if (!sel.all && !seen.contains("unordered_map") && !seen.contains("unordered_set") && seen.contains("functional")
         && (src.find("unordered_") != StringView::npos || src.find("boyer_moore") != StringView::npos))
@@ -1848,6 +1852,7 @@ struct Unit {
     bool cxx = true;
     bool strict_std = false;
     bool cxx26 = false;
+    bool reflection = false;
     bool no_warnings = false;
     LinkFlags link;
     bool summarized = false;
@@ -2054,6 +2059,7 @@ Unit unit_from_source(const Options& opt, const char* path, const Vec<String>* d
     u.x87_long_double = i8(opt.x87_long_double), u.zmm = opt.zmm, u.macro_prefix_map = opt.macro_prefix_map;
     u.strict_std = opt.strict_std;
     u.cxx26 = opt.cxx26, u.contracts = u.cxx ? opt.contracts : 0;
+    u.reflection = u.cxx && opt.reflection;
     u.opt_level = opt.opt_level;
     u.isa = opt.isa;
     u.link = opt.link;
@@ -2077,6 +2083,7 @@ String serialize_unit(const Unit& u) {
     put_field(out, "strict", u.strict_std ? "1" : "0");
     if (u.no_warnings) put_field(out, "nowarn", "1");
     if (u.cxx26) put_field(out, "cxx26", "1");
+    if (u.reflection) put_field(out, "reflection", "1");
     if (u.contracts) put_field(out, "contracts", std::to_string(u.contracts));
     for (const LinkFlagField& f : link_flag_fields)
         if (u.link.*f.flag != LinkFlags{}.*f.flag) put_field(out, f.key, u.link.*f.flag != f.inverted ? "1" : "0");
@@ -2117,6 +2124,7 @@ bool deserialize_unit(StringView in, Unit& u) {
         else if (key == "strict") u.strict_std = v == "1";
         else if (key == "nowarn") u.no_warnings = v == "1";
         else if (key == "cxx26") u.cxx26 = v == "1";
+        else if (key == "reflection") u.reflection = v == "1";
         else if (key == "contracts") u.contracts = u8(std::atoi(v.c_str()));
         else if (auto f = std::ranges::find(link_flag_fields, key, &LinkFlagField::key); f != std::end(link_flag_fields))
             u.link.*f->flag = (v == "1") != f->inverted;
@@ -2909,6 +2917,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Vec<Unit>* front_units = object && units && units->size() == 1 ? nullptr : units;
     using namespace Ftl;
     Ftl::loop_stats_on = opt.time_phases;
+    Ftl::lex_options.reflection = opt.reflection;
     auto stamp = [timed = opt.time_phases || opt.time_json] { return timed ? Clock::now() : Clock::time_point{}; };
     auto loops = [&opt] { return opt.time_phases ? Ftl::loop_stats() : Ftl::LoopStats{}; };
     Ftl::LoopStats l0 = loops();
@@ -2975,6 +2984,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             opt.isa |= pragma_program_isa(u.src, u.isa);
             if (u.strict_std) Ftl::lex_options.strict_std = true, opt.strict_std = true;
             if (u.cxx26) Ftl::lex_options.cxx26 = true;
+            if (u.reflection) Ftl::lex_options.reflection = true;
             Ftl::lex_options.contracts = max(Ftl::lex_options.contracts, u.contracts);
             for (const LinkFlagField& f : link_flag_fields)
                 if (u.link.*f.flag != LinkFlags{}.*f.flag) opt.link.*f.flag = u.link.*f.flag;

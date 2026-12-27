@@ -159,6 +159,10 @@ void Parser::check_placeholder_constraint(const DeclSpec& ds, Type* t) {
 
 bool Parser::is_type_start(usize k) const {
     const Token& t = peek(k);
+    if (lex_options.reflection && cxx() && is_ident(S_std, k)) {
+        StringView n = meta_name(k);
+        if (n == "info" || n == "access_context" || n == "member_offset") return true;
+    }
     switch (t.kind) {
         case Tok::KwStruct:
         case Tok::KwEnum:
@@ -583,6 +587,24 @@ DeclSpec Parser::decl_spec_impl(Type* base) {
     bool c_auto = false;
     for (;;) {
         const Token& t = peek();
+        if (lex_options.reflection && cxx() && !base) {
+            if (is_ident(S_std)) {
+                StringView n = meta_name(0);
+                if (n == "info" || n == "access_context" || n == "member_offset") {
+                    if (!contains(lx_.includes, "meta")) fatal(t.loc(), "reflection types require <meta>");
+                    init_reflection();
+                    base = n == "info" ? meta_info_ : n == "access_context" ? meta_access_ : reflection_offset_type();
+                    pos_ += 5;
+                    continue;
+                }
+            }
+            if (is(Tok::LBrack) && peek(1).kind == Tok::Colon && pos_ && toks_[pos_ - 1].kind == Tok::KwTypename) {
+                auto m = reflection_splice();
+                if (m.kind != MetaKind::Type) fatal(t.loc(), "a type splice requires a reflection of a type");
+                base = m.owner;
+                continue;
+            }
+        }
         if (c_auto && base == void_type
             && ((t.kind >= Tok::KwInt && t.kind <= Tok::KwFloat) || t.kind == Tok::KwStruct || t.kind == Tok::KwEnum
                 || (t.kind == Tok::Ident && peek(1).kind != Tok::Assign && is_type_start(0))))
@@ -2207,6 +2229,7 @@ void Parser::static_assertion() {
     bool sv_ice = exchange(ice_, true);
     Override wide(static_init_, static_init_ || !cxx());
     usize cond_end = 0;
+    usize queries = reflection_queries_;
     bool known = !in_pattern_ && accept(Tok::LParen) && softly([&] {
         Expr* e = fold(conditional());
         if (cxx() && e->ty->is_class() && !is_i128(e->ty))
@@ -2222,10 +2245,12 @@ void Parser::static_assertion() {
         cloc = e->loc;
         return false;
     }, true);
-    if (!known && sure_fail_ && !in_pattern_) {
+    // A failed immediate reflection query must not become an unchecked assertion.
+    if (!known && (sure_fail_ || queries != reflection_queries_) && !in_pattern_) {
         pos_ = start;
         next();
         conditional();
+        if (queries != reflection_queries_) fatal(loc, "non-constant reflection in static assertion");
     }
     fn_ = sv_fn, ice_ = sv_ice;
     if (temps_.size() > tmark) temps_.resize(tmark);
@@ -5654,7 +5679,7 @@ void Parser::top_level() {
             Type* t = alias_type();
             decl_types_lazy_ = false;
             expect(Tok::Semi);
-            declare(name, EntryKind::Type, t, 0, loc);
+            declare(name, EntryKind::Type, t, alias_identity(name), loc);
             return;
         }
         if (cxx() && accept(Tok::KwEnum)) {
@@ -6242,7 +6267,7 @@ void Parser::top_level() {
                 else if (n == "char32_t") ty = char32_type;
                 else if (n == "wchar_t") ty = wchar_type;
             }
-            declare(name, EntryKind::Type, typedef_type(ty), c_decl_const_ ? Entry::c_const_typedef : 0, dloc);
+            declare(name, EntryKind::Type, typedef_type(ty), c_decl_const_ ? Entry::c_const_typedef : alias_identity(name), dloc);
         } else if (ty->kind == TypeKind::Func) {
             bool cv = ty->fn_const || (cxx() && last_vol_qual_);
             if ((cv || ty->mref) && !in_runtime())
@@ -7449,6 +7474,26 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         fatal(loc, "call to deleted default constructor of '{}'", Types::display(ty));
     }
     if (dynamic && cxx()) flex_storage(g, ty, init);
+    // A namespace-scope constexpr initializer_list and its backing array
+    // both have static storage. Preserve the relocation so constant evaluation
+    // can read the same elements as the runtime range.
+    if (cxx() && ds.is_constexpr && init && init->kind == ExprKind::InitList && is_init_list(ty)
+        && ty->sd->tmpl->runtime && ty->sd->bindings[0].second.ty->is_scalar()) {
+        i64 count = i64(init->args().size());
+        if (count) {
+            Type* at = array(ty->sd->bindings[0].second.ty, count);
+            Vec<u8> data;
+            Vec<Var::Reloc> relocs;
+            if (!const_eval_data(check_init(at, init), at, data, &relocs)) constexpr_failed(name, loc);
+            Var* backing = constant_object(at, std::move(data), std::move(relocs), loc);
+            g->relocs.push_back({ty->sd->fields[0].offset, -1, backing});
+        }
+        const Field& size = ty->sd->fields[1];
+        write_const(g, size.ty, int_lit(count, size.ty, loc), size.offset);
+        g->has_init = g->const_agg = true;
+        g->ro_image = const_object(ty, ds);
+        return;
+    }
     auto based = [&](auto& self, Type* t) -> bool {
         while (t->kind == TypeKind::Array) t = t->base;
         if (!t->is_class() || !t->sd || has_user_ctor(t)) return false;

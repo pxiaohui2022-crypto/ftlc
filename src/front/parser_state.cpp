@@ -27,9 +27,9 @@ void Parser::track_constructed(Expr*& seq, Expr* obj, Type* t, SrcLoc loc, bool 
     live_.back().sub = sub;
 }
 
-Vec<usize> Parser::elem_temp_starts(const Vec<Expr*>& args) {
+Vec<usize> Parser::elem_temp_starts(const Vec<Expr*>& args, bool expansion) {
     Vec<usize> starts(args.size() + 1, temps_.size());
-    if (!has_exc_ || args.size() < 2) return starts;
+    if ((!has_exc_ && !expansion) || args.size() < 2) return starts;
     UnorderedMap<Var*, usize> at;
     for (usize i = stmt_temp_mark_; i < temps_.size(); ++i) at[temps_[i]] = i;
     for (usize k = args.size(); k-- > 0;) {

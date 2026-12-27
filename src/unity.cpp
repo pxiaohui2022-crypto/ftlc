@@ -31,6 +31,7 @@
 #include "front/sema_funcptr.cpp"
 #include "front/sema_exceptions.cpp"
 #include "front/sema_contracts.cpp"
+#include "front/sema_reflection.cpp"
 #include "front/sema_consteval.cpp"
 #include "front/sema_coroutines.cpp"
 #include "plugin/view.cpp"

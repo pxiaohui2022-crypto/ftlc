@@ -953,6 +953,9 @@ Expr* Parser::cplx_binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
 }
 
 Expr* Parser::explicit_cast(Expr* e, Type* to) {
+    if (meta_info_ && to->kind != TypeKind::Void && !same_type(e->ty, to)
+        && (reflection_type(Types::unqual(e->ty)) || reflection_type(Types::unqual(to))))
+        fatal(e->loc, "invalid cast involving a reflection value");
     if (sf_excess(e)) e->vec_elem = false;
     if (is_sf(to) && e->ty->is_enum) e = cast(e, promote(e->ty));
     if (!e->ty->is_class()) {

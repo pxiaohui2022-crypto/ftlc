@@ -1857,7 +1857,7 @@ Stmt* Parser::local_decl() {
                 group->list().push_back(expr_stmt(pre, dloc));
             if (cxx() && ds.align > ty->align && ty->kind != TypeKind::Void && ty->kind != TypeKind::Func)
                 ty = aligned_type(ty, ds.align);
-            declare(name, EntryKind::Type, typedef_type(ty), c_const ? Entry::c_const_typedef : 0, dloc);
+            declare(name, EntryKind::Type, typedef_type(ty), c_const ? Entry::c_const_typedef : alias_identity(name), dloc);
         } else if (ty->kind == TypeKind::Func) {
             if (!cxx() && is(Tok::LBrace)) fatal_unsupported(dloc, Unsupported::nested_functions);
             if (cxx() && is(Tok::LBrace) && !in_runtime()) [[unlikely]]
@@ -3532,10 +3532,182 @@ Stmt* Parser::cond_decl_loop(Stmt* s, Stmt* init, Expr* c, u32 d0, SrcLoc loc) {
     return b;
 }
 
+void Parser::expansion_elements(Expr* range, Vec<Expr*>& elements, Stmt* prefix, bool constant) {
+    if (reflection_elements(range, elements)) return;
+    SrcLoc loc = range->loc;
+    Type* rt = range->ty;
+    bool list = is_init_list(rt) && rt->sd->tmpl->runtime;
+    if (rt->kind != TypeKind::Array && !list && !lib_tuple_like(rt))
+        fatal(loc, "expected an array, library tuple or constant initializer_list in template for");
+
+    // A range expression is evaluated once, even for an empty tuple. Keep
+    // named objects intact so the constant evaluator sees their initializers.
+    if (range->kind != ExprKind::Var && range->kind != ExprKind::Str) {
+        if (range->is_lvalue()) {
+            Var* p = new_temp(obj_const(range) ? pointee_const_ptr(rt) : ptr(rt), loc);
+            prefix->list().push_back(expr_stmt(assign(var_ref(p, loc), addr_of(range)), loc));
+            range = deref(var_ref(p, loc), loc);
+        } else {
+            Var* holder = new_temp(rt, loc);
+            Expr* init = init_object(holder, range, loc);
+            if (constant && init && const_eval_into(holder, init, holder->data)) {
+                holder->const_agg = holder->is_const = true;
+                Var* image = constant_object(rt, holder->data, holder->relocs, loc);
+                init = bin(ExprKind::Assign, rt, var_ref(holder, loc), var_ref(image, loc));
+            }
+            prefix->list().push_back(expr_stmt(init, loc));
+            register_live(holder);
+            range = var_ref(holder, loc);
+        }
+    }
+    if (rt->is_struct() && !list && is_hook(rt->sd->tmpl->name, HookId::lib_array)) {
+        range = member(range, rt->sd->fields[0]);
+        rt = range->ty;
+    }
+    if (rt->kind == TypeKind::Array || list) {
+        i64 n = list ? const_int(member(range, rt->sd->fields[1])) : rt->count;
+        if (n < 0 || rt->vla || n > (i64{1} << 20))
+            fatal(loc, "template for requires a known extent of at most 1048576 elements");
+        if (list) range = member(range, rt->sd->fields[0]);
+        for (i64 i = 0; i < n; ++i)
+            elements.push_back(index(range, int_lit(i, long_type, loc), loc));
+    } else {
+        for (const Field& f : rt->sd->fields) {
+            Expr* el = member(range, f);
+            if (f.ty->kind == TypeKind::Ref) el = un(ExprKind::Deref, Types::pointee(f.ty), el);
+            elements.push_back(el);
+        }
+    }
+}
+
+Stmt* Parser::list_expansion() {
+    SrcLoc loc = next().loc();
+    expect(Tok::KwFor);
+    expect(Tok::LParen);
+    push_scope();
+    Stmt* prefix = mk_stmt(StmtKind::Block, loc);
+    for (usize k = pos_; !closes(toks_[k].kind) && toks_[k].kind != Tok::Eof; k = top_next(k))
+        if (toks_[k].kind == Tok::Semi) {
+            if (accept(Tok::Semi)) break;
+            if (starts_decl()) prefix->list().push_back(local_decl());
+            else if (is(Tok::KwUsing)) prefix->list().push_back(statement());
+            else {
+                usize mark = temps_.size();
+                prefix->list().push_back(expr_stmt(with_temps(mark, expression()), loc));
+                expect(Tok::Semi);
+            }
+            break;
+        }
+    usize spec = pos_;
+    DeclSpec ds = decl_spec();
+    SrcLoc dloc = peek().loc();
+    u32 name = 0;
+    Type* declared;
+    u8 cv;
+    Vec<u32> bindings;
+    if (ds.is_auto && (is(Tok::LBrack) || ((is(Tok::Amp) || is(Tok::AmpAmp)) && peek(1).kind == Tok::LBrack))) {
+        bool rref = is(Tok::AmpAmp);
+        bool by_ref = accept(Tok::Amp) || accept(Tok::AmpAmp);
+        bindings = binding_names();
+        name = interner().intern("__ftl_expand_sb." + std::to_string(hidden_counter_++));
+        cv = ds.const_kw ? Var::obj_const : 0;
+        declared = by_ref ? ref_cv(void_type, ds.const_kw ? Type::cv_const : 0) : void_type;
+        if (rref) declared->rref = true;
+    } else {
+        declared = declarator(ds, &name, nullptr);
+        cv = decl_cv_;
+    }
+    if (ds.is_constexpr && !ds.is_auto && declared->kind != TypeKind::Ref) cv |= Var::obj_const;
+    if (!name || ds.is_static || ds.is_extern || ds.is_typedef || ds.is_constinit || declared->kind == TypeKind::Func)
+        fatal(loc, "invalid template for variable declaration");
+    expect(Tok::Colon);
+    usize from = pos_, mark = temps_.size();
+    Vec<Expr*> elements;
+    Vec<Var*> staged;
+    Vec<usize> starts;
+    if (is(Tok::LBrace)) {
+        elements = std::move(initializer()->args());
+        // Each initializer is a separate full-expression. Later temporaries
+        // must never be destroyed if an earlier expansion exits the loop.
+        if (temps_.size() > mark) {
+            starts = elem_temp_starts(elements, true);
+            staged.assign(temps_.begin() + mark, temps_.end());
+            temps_.resize(mark);
+        }
+    } else {
+        expansion_elements(expression(), elements, prefix, ds.is_constexpr);
+        extend_range_temps(mark);
+    }
+    expect(Tok::RParen);
+    usize body = pos_;
+    Stmt* result = mk_stmt(StmtKind::Block, loc);
+    if (elements.empty()) {
+        skip_statement();
+        return close_scope_after(prefix, loc);
+    }
+    // One enclosing loop gives break a common exit. Continue must instead
+    // jump to the next expansion, after this iteration's cleanups.
+    break_depth_.push_back(depth());
+    cont_depth_.push_back(depth());
+    Override expanding(expansion_fn_, fn_);
+    for (usize i = 0; i < elements.size(); ++i) {
+        Expr* el = elements[i];
+        pos_ = body;
+        push_scope();
+        // Reuse local declaration semantics, including per-element deduction,
+        // reference binding, constant evaluation and destructor registration.
+        Stmt* init = mk_stmt(StmtKind::Block, dloc);
+        Type *ty = declared, *first = nullptr;
+        u8 dcv = cv;
+        Vec<Expr*> args;
+        bool paren = false;
+        usize tmark = temps_.size(), prv = ref_bound_prv_.size(), rb = usize(-1);
+        if (!staged.empty()) {
+            usize begin = i ? starts[i] - mark : 0, end = starts[i + 1] - mark;
+            temps_.insert(temps_.end(), staged.begin() + begin, staged.begin() + end);
+        }
+        if (!bindings.empty() && ty->kind != TypeKind::Ref && el->ty->kind == TypeKind::Array) {
+            // A structured binding copies a raw array instead of decaying it.
+            Var* hidden = add_local(name, Types::unqual(el->ty), dloc);
+            Stmt* d = decl_stmt(hidden, dloc);
+            d->expr = sb_array_copy(hidden, el, true, dloc);
+            register_live(hidden);
+            init->list().push_back(d);
+        } else {
+            finish_local({ds, ty, dcv, el, args, paren, spec, from, body - 2, tmark, prv, rb,
+                          nullptr, init, first, name, dloc, false, false});
+        }
+        const Entry* e = lookup(name);
+        if (!e || e->kind != EntryKind::Var) fatal(dloc, "invalid template for variable");
+        Var* v = static_cast<Var*>(e->p);
+        if (dcv) v->cv = dcv;
+        if (Expr* t = flush_temps(tmark)) init->list().push_back(expr_stmt(t, dloc));
+        if (!bindings.empty()) bind_names(v, bindings, init->list(), dloc);
+        ref_bound_prv_.resize(min(ref_bound_prv_.size(), prv));
+        Stmt* part = close_scope_after(block_of({init, cond_body()}, loc), loc);
+        result->list().push_back(part);
+        u32 l = interner().intern("__ftl_expand_cont." + std::to_string(for_cont_labels_++));
+        if (continues_to(part, l)) {
+            Stmt* lab = mk_stmt(StmtKind::Label, loc);
+            lab->label = l;
+            result->list().push_back(lab);
+        }
+    }
+    break_depth_.pop_back();
+    cont_depth_.pop_back();
+    Stmt* loop = mk_stmt(StmtKind::DoWhile, loc);
+    loop->body = result;
+    loop->expr = int_lit(0, cmp_type(), loc);
+    prefix->list().push_back(loop);
+    return close_scope_after(prefix, loc);
+}
+
 Stmt* Parser::statement_inner() {
     const Token& t = peek();
     SrcLoc loc = t.loc();
     u8 unroll = t.suffix;
+    if (lex_options.cxx26 && t.kind == Tok::KwTemplate && peek(1).kind == Tok::KwFor)
+        return list_expansion();
     if (t.kind == Tok::Ident && t.sym == sym_local_label_ && peek(1).kind == Tok::Ident) [[unlikely]] {
         next();
         do {
@@ -4133,7 +4305,7 @@ Stmt* Parser::statement_inner() {
             u32 name = next().sym;
             next();
             Type* ty = alias_type();
-            declare(name, EntryKind::Type, ty, 0, loc);
+            declare(name, EntryKind::Type, ty, alias_identity(name), loc);
             expect(Tok::Semi);
             return mk_stmt(StmtKind::Empty, loc);
         }
@@ -4536,24 +4708,25 @@ Stmt* Parser::range_for(Stmt* s, DeclSpec& ds, Type* decl_ty, u32 name, SrcLoc l
     return prefix;
 }
 
+void Parser::extend_range_temps(usize tmark) {
+    Vec<usize> ext;
+    for (usize i = tmark; i < temps_.size(); ++i)
+        if (Var* t = temps_[i]; !t->no_dtor && !t->alias && !t->in_return_slot) register_live(t), ext.push_back(i);
+    for (usize k = fn_exc_from(exc_calls_.size()); k < exc_calls_.size(); ++k)
+        if (ExcCall& r = exc_calls_[k]; r.fn == fn_) {
+            usize below = 0;
+            Override no_check(no_exc_check_, true);
+            for (usize i : ext)
+                if (r.temps > i)
+                    if (++below; Expr* d = temp_destroy(temps_[i])) r.call->b = comma(d, r.call->b);
+            r.temps -= below;
+        }
+    if (tmark < temps_.size()) temps_.resize(tmark);
+}
+
 Stmt* Parser::range_for_over(Stmt* s, DeclSpec& ds, Type* decl_ty, u32 name, SrcLoc loc, Expr* range) {
     bool init_list = exchange(range_init_list_, false);
     usize tmark = exchange(range_tmark_, ~usize(0));
-    auto extend_temps = [&] {
-        Vec<usize> ext;
-        for (usize i = tmark; i < temps_.size(); ++i)
-            if (Var* t = temps_[i]; !t->no_dtor && !t->alias && !t->in_return_slot) register_live(t), ext.push_back(i);
-        for (usize k = fn_exc_from(exc_calls_.size()); k < exc_calls_.size(); ++k)
-            if (ExcCall& r = exc_calls_[k]; r.fn == fn_) {
-                usize below = 0;
-                Override no_check(no_exc_check_, true);
-                for (usize i : ext)
-                    if (r.temps > i)
-                        if (++below; Expr* d = temp_destroy(temps_[i])) r.call->b = comma(d, r.call->b);
-                r.temps -= below;
-            }
-        if (tmark < temps_.size()) temps_.resize(tmark);
-    };
     Type* rt = range->ty;
     if (rt->is_struct() && lib_base_type(rt) && !class_declares(rt, interner().intern("begin"))) {
         range = lib_subobject(range);
@@ -4587,10 +4760,10 @@ Stmt* Parser::range_for_over(Stmt* s, DeclSpec& ds, Type* decl_ty, u32 name, Src
             Var* holder = new_temp(rt, loc);
             rv = new_temp(ptr(rt), loc);
             init = comma(init_object(holder, range, loc), assign(var_ref(rv, loc), addr_of(var_ref(holder, loc))));
-            extend_temps();
+            extend_range_temps(tmark);
             register_live(holder);
         }
-        extend_temps();
+        extend_range_temps(tmark);
         Vec<Expr*> none;
         auto obj = [&] { return by_ptr ? var_ref(rv, loc) : deref(var_ref(rv, loc), loc); };
         auto has_member = [&](u32 sym) {
@@ -4621,7 +4794,7 @@ Stmt* Parser::range_for_over(Stmt* s, DeclSpec& ds, Type* decl_ty, u32 name, Src
         bool elem_const = obj_const(el) || (el->kind == ExprKind::Call && el->fn && (el->fn->ret_cv & ~Var::obj_vol));
         return range_for_body(s, ds, decl_ty, name, el, elem_const, loc);
     }
-    extend_temps();
+    extend_range_temps(tmark);
     Type* elem;
     Expr* data;
     Expr* count;
@@ -4774,7 +4947,7 @@ void Parser::skip_discarded() {
 }
 
 void Parser::discarded_statement(bool in_init) {
-    bool plain = fn_ && !fn_->inst_depth && lambdas_.empty() && pos_ >= user_start_ && pos_ < prog_end_
+    bool plain = fn_ && fn_ != expansion_fn_ && !fn_->inst_depth && lambdas_.empty() && pos_ >= user_start_ && pos_ < prog_end_
         && !in_template_code();
     for (Type* k = fn_ ? (fn_->cls ? fn_->cls : fn_->friend_of) : nullptr; plain && k && k->sd; k = k->sd->outer)
         plain = !k->sd->tmpl && !k->sd->is_closure && !k->sd->local_id;
@@ -4863,6 +5036,7 @@ void Parser::skip_statement() {
         }
         return;
     }
+    if (lex_options.cxx26 && is(Tok::KwTemplate) && peek(1).kind == Tok::KwFor) next();
     if (is(Tok::KwFor) || is(Tok::KwWhile) || is(Tok::KwSwitch)) {
         next();
         skip_parens();
