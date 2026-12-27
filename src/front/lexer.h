@@ -341,6 +341,7 @@ struct LexOptions {
     u32 defer_line = 0;
     u8 contracts = 0;
     bool native_object = false;
+    bool gnu_string_abi = false;
     bool native_omp = false;
     bool reflection = false;
 };

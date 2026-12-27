@@ -271,6 +271,7 @@ struct Options {
     bool native_object = false;
     bool native_cxx = false;
     bool gnu_vector_abi = false;
+    bool gnu_string_abi = false;
     bool native_omp = false;
     bool reflection = false;
     bool output_set = false;
@@ -407,6 +408,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "--native-object\twrite an x86-64 Linux ELF object for C ABI kernels\n"
      "  -fnative-cxx\taccept simple Itanium C++ free functions and methods in native mode\n"
      "  -fgnu-vector-abi\tuse the libstdc++ vector layout for supported scalar elements\n"
+     "  -fgnu-string-abi\tuse the GNU C++11 std::string subset in native objects\n"
      "--native-link\tcompile C ABI sources with FTLC and link native inputs using system cc (first option)\n"
      "  -fopenmp\tenable a subset of C++ parallel and parallel for in the native modes\n"
      "-g\tadd debug information (-O0 unless -O is given)\n"
@@ -939,6 +941,7 @@ Options parse_args(int argc, char** argv) {
         else if (a == "--native-object") o.native_object = true;
         else if (a == "-fnative-cxx" && o.native_object) o.native_cxx = true;
         else if (a == "-fgnu-vector-abi") o.gnu_vector_abi = true;
+        else if (a == "-fgnu-string-abi" && o.native_object) o.gnu_string_abi = true;
         else if (a == "-fsyntax-only") o.syntax_only = true;
         else if (a.starts_with("-j") && (a.size() > 2 || i + 1 < argc)) {
             const char* n = a.size() > 2 ? a.c_str() + 2 : argv[++i];
@@ -3053,10 +3056,12 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         src = units ? (*units)[0].src : read_source(opt.input);
         Ftl::lex_options.cxx26 = opt.cxx26, Ftl::lex_options.contracts = opt.contracts;
         Ftl::lex_options.native_object = opt.native_object;
+        Ftl::lex_options.gnu_string_abi = opt.gnu_string_abi;
         Ftl::lex_options.native_omp = opt.native_omp;
         if (warn_requested(Warn::Include)) main_text = src, hygiene = true;
         code_flags(opt);
         cxx = input_lang(opt, opt.input) == Options::Lang::Cxx;
+        if (opt.gnu_string_abi && !cxx) fatal("-fgnu-string-abi requires C++");
         if (opt.native_omp && !cxx) fatal("native OpenMP currently requires C++");
         u64 macro_isa = pragma_target_isa(src, opt.isa);
         opt.isa &= macro_isa;
@@ -3414,6 +3419,13 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 if (sym == "__ftl_gnu_vec_delete") prog.native_cxx_names.emplace(f, "_ZdlPv");
                 if (sym == "__ftl_gnu_vec_length") prog.native_cxx_names.emplace(f, "_ZSt20__throw_length_errorPKc");
                 if (sym == "__ftl_gnu_vec_range") prog.native_cxx_names.emplace(f, "_ZSt20__throw_out_of_rangePKc");
+            }
+            if (opt.gnu_string_abi && f->runtime && !f->body && !f->user_def && !f->cls) {
+                StringView n = interner().name(f->name);
+                constexpr StringView prefix = "__ftl_gs_";
+                if (n.starts_with(prefix))
+                    prog.native_cxx_names.emplace(f, "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE"
+                                                    + String(n.substr(prefix.size())));
             }
             if (!f->runtime || f->in_class || f->tmpl_inst) continue;
             StringView name = interner().name(f->name);
@@ -3942,7 +3954,8 @@ int native_link(int argc, char** argv) {
     }
     if (!status) {
         // Terminating checks must honor the C++ host's std::set_terminate.
-        if (terminating_checks && (contracts == Options::Tri::On || (contracts == Options::Tri::Default && cxx26))
+        if ((contains(compile_args, "-fgnu-string-abi") ||
+             (terminating_checks && (contracts == Options::Tri::On || (contracts == Options::Tri::Default && cxx26))))
             && !contains(link_args, "-lstdc++")) link_args.push_back("-lstdc++");
         if (omp && !contains(link_args, "-liomp5") && !contains(link_args, "-lomp") && !contains(link_args, "-lgomp"))
             link_args.push_back("-lgomp");

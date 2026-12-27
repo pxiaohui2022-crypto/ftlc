@@ -15,7 +15,8 @@ template <class T> [[nodiscard]] constexpr T&& forward(typename remove_reference
 template <class F, class... A> constexpr decltype(auto) invoke(F&& f, A&&... a) {
   return invoke(static_cast<F&&>(f), static_cast<A&&>(a)...);
 }
-[[ftl::hooks(lib_vector = vector, lib_basic_string = basic_string, lib_char_traits = char_traits)]];
+[[ftl::hooks(lib_vector = vector, lib_basic_string = basic_string, lib_char_traits = char_traits,
+             lib_gnu_string = __ftl_gnu_string)]];
 template <class T, class A = allocator<T>> class vector;
 template <class C, class Tr = char_traits<C>, class A = allocator<C>> class basic_string;
 typedef basic_string<char> string;

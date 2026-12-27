@@ -8092,6 +8092,7 @@ String Parser::mangle_plain(Type* t) {
             return r + (t->variadic ? "z" : t->params.empty() ? "v" : "") + "E";
         }
         case TypeKind::Struct: {
+            if (t->sd && t->sd->gnu_string) return "NSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE";
             if (Type* elem = t->is_vector() ? t->base : native_vector_element(t)) {
                 String e = mangle_plain(elem);
                 return "St6vectorI" + e + "SaI" + e + "EE";
@@ -8485,17 +8486,23 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
             StringView id = interner().name(nss_[n].sym);
             if (!ident(id) || id == "std") return false;
         }
-        // Only share natural layouts made of scalar fields; access control
-        // and default member initializers do not change their ABI.
+        // Share natural layouts via pointers and references. An opt-in
+        // GNU string has the host layout, but still needs host lifetime calls.
         u32 align = 1;
         for (const Field& field : sd->fields) {
-            if (!scalar(field.ty) || field.ty->kind == TypeKind::Ref || field.bit_width || field.no_unique
+            bool str = field.ty->is_struct() && field.ty->sd && field.ty->sd->gnu_string;
+            if ((!str && !scalar(field.ty)) || field.ty->kind == TypeKind::Ref || field.bit_width || field.no_unique
                 || field.in_union || field.anon_of || field.align || field.packed_align) return false;
             align = max(align, field.ty->align);
         }
         return t->align == align;
     };
+    auto string_ref = [](const Type* t) {
+        return (t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref) && !t->copy_in && !t->mem_of
+            && !t->nullp && t->base && t->base->is_struct() && t->base->sd && t->base->sd->gnu_string;
+    };
     auto simple = [&](Type* t) {
+        if (string_ref(t)) return true;
         if (scalar(t)) return true;
         if ((t->kind != TypeKind::Ptr && t->kind != TypeKind::Ref) || t->mem_of || t->copy_in || t->nullp) return false;
         Type* p = t->base;
@@ -8549,6 +8556,7 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
     else {
         result += std::to_string(name.size());
         result += name;
+        if (string_ref(f->ty->base) && none_of(f->ty->params, string_ref)) result += "B5cxx11";
     }
     if (!scopes.empty()) result += 'E';
     if (f->ty->params.size() == f->hidden) result += 'v';

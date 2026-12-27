@@ -4,8 +4,9 @@
 # The C++ prelude (prelude_source) is these files joined in this order (the build joins them): the prelude
 # depends on declaration order, and the joined text is what the library image is built from. One name per line;
 # a second word names the one OS whose prelude has the file; blank lines and lines starting with # are ignored.
-core.hpp
 iosfwd.hpp
+gnu_string.hpp
+core.hpp
 utility.hpp
 adaptors.hpp
 map_set.hpp

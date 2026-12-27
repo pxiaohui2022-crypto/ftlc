@@ -258,6 +258,7 @@ struct StructDef {
     bool std_vector = false;
     bool std_string = false;
     bool std_array = false;
+    bool gnu_string = false;
     bool std_span = false;
     bool vec_members = false;
     bool dtor_observable = false;

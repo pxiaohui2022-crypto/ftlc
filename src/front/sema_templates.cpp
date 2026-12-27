@@ -5775,8 +5775,22 @@ Type* Parser::string_instance(const Vec<TArg>& args) {
         if (TemplateDef* aware = program_allocator(args[2].ty) ? hook_template(HookId::lib_astring) : nullptr)
             return instantiate_class(aware, args);
     if (args[0].ty->kind == TypeKind::Char && (args.size() < 2 || (args[1].ty && char_traits_of_char(args[1].ty)))
-        && (args.size() < 3 || !args[2].ty || !is_dependent(args[2].ty)))
+        && (args.size() < 3 || !args[2].ty || !is_dependent(args[2].ty))) {
+        if (lex_options.gnu_string_abi) {
+            if (args[0].ty != char_type) return nullptr;
+            if (args.size() >= 3) {
+                TemplateDef* alloc = named_template("allocator");
+                if (!alloc || args[2].ty != instantiate_class(alloc, {{char_type, 0}})) return nullptr;
+            }
+            const Entry* e = hook_entry(HookId::lib_gnu_string);
+            if (!e || e->kind != EntryKind::Type) fatal("-fgnu-string-abi requires GNU string library support");
+            Type* t = static_cast<Type*>(e->p);
+            if (t->size != 32 || t->align != 8) fatal("unsupported target layout for -fgnu-string-abi");
+            t->sd->gnu_string = true;
+            return t;
+        }
         return string_type;
+    }
     return nullptr;
 }
 

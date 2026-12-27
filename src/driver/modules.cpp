@@ -66,7 +66,8 @@ struct NativeModules {
         return "ftlc-interface 1 " + target_name() + (opt.cxx26 ? " 26 " : " 23 ")
              + std::to_string(opt.contracts) + " " + std::to_string(int(opt.x87_long_double))
              + (opt.gnu_vector_abi ? " gnu-vector" : "")
-             + (opt.reflection ? " r" : " -") + (opt.link.unsigned_char ? " u\n" : " s\n");
+             + (opt.reflection ? " r" : " -") + (opt.gnu_string_abi ? " gnu-string" : "")
+             + (opt.link.unsigned_char ? " u\n" : " s\n");
     }
     static bool valid(StringView name) {
         if (name.empty()) return false;

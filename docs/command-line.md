@@ -162,6 +162,29 @@ sh tests/native_stdarray.sh ./ftlc
 sh tests/native_span.sh ./ftlc
 ```
 
+On x86-64 Linux, `-fgnu-string-abi` selects an experimental native
+`std::string` subset for the libstdc++ C++11 ABI. Use the same mode in
+all FTLC translation units and module interfaces sharing these types.
+The host must use `_GLIBCXX_USE_CXX11_ABI=1`. The native linker adds
+`-lstdc++`, or link the resulting objects with the host C++ driver.
+
+```sh
+ftlc --native-link -fnative-cxx -fgnu-string-abi -O3 -c text.cpp -o text.o
+g++ main.cpp text.o -o run
+sh tests/native_gnu_string.sh ./ftlc
+```
+
+The supported type uses `char`, `std::char_traits<char>` and
+`std::allocator<char>`. It stores a data pointer, a length and a union
+of the 16-byte local buffer and allocated capacity. Construction,
+copying, moving, growth and destruction call libstdc++. The subset
+includes data access, indexing, size, capacity, reserve, resize, assign,
+append, push_back, clear, swap and shrink_to_fit. C++ functions may
+exchange pointers and references to strings and simple records containing
+strings. Passing or returning these objects by value, other string
+specializations and exception propagation through native FTLC frames
+are outside this interface. The standalone runtime retains its own ABI.
+
 Free functions can pass and return the same trivial structs by value.
 Classes with non-trivial or deleted copy/move constructors, explicit
 destructors, base classes or virtual methods are outside this subset.
