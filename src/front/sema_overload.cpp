@@ -44,6 +44,7 @@ Var* Parser::new_var(u32 name, Type* ty) {
 
 Func* Parser::internal_func(u32 name, Type* ret, const Vec<Type*>& ps, InitList<const char*> names) {
     Func* f = arena().make<Func>();
+    f->compiler_helper = true;
     f->name = name;
     f->ty = func(ret, ps, false);
     prog_.funcs.push_back(f);

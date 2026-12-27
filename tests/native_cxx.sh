@@ -6,7 +6,10 @@ trap 'rm -rf "$d"' EXIT
 cd "$d"
 cat > api.cpp <<'EOF'
 namespace outer::inner {
-double scale(double x, double y) { return x*y; }
+double scale(double x, double y) {
+    auto product = [x](double a) { return x*a; };
+    return product(y);
+}
 double scale(int x, double y) { return x*y+1; }
 double dot(const double* a, const double* b, int n, double& sum, double& last) {
     sum = 0;
@@ -69,4 +72,17 @@ done
 echo 'struct P{int n;}; int bad(P p){return p.n;} int ok(){return 1;}' > bad.cpp
 if "$c" --native-link -fnative-cxx -c bad.cpp -o bad.o 2>err; then exit 1; fi
 grep -q 'unsupported exported C++ definition' err
+cat > team.cpp <<'EOF'
+namespace work {
+int count(int n) {
+    int sum = 0;
+    #pragma omp parallel for reduction(+:sum) num_threads(2)
+    for (int i=0; i<n; ++i) { sum += i; }
+    return sum;
+}
+}
+EOF
+echo 'namespace work { int count(int); } int main() { return work::count(101)!=5050; }' > main.cpp
+"$c" --native-link -fnative-cxx -fopenmp -O3 team.cpp main.cpp -o team
+./team
 echo 'native C++ tests passed'

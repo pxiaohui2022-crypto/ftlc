@@ -246,9 +246,12 @@ Program Parser::run() {
     prog_.fn_ids = first_func_id + i64(func_by_id_.size()) - 1;
     if (parse_setup.native_cxx && cxx())
         for (Func* f : prog_.funcs) {
-            if (f == global_init_ || f->extern_c || f == prog_.main || f->runtime || f->implicit || f->tmpl_inst
+            if (f == global_init_ || f->compiler_helper || f->extern_c || f == prog_.main || f->runtime || f->implicit || f->tmpl_inst
                 || f->dispatcher || f->declared_inline || f->is_static || (f->attrs & FnAttr::Internal))
                 continue;
+            // Local classes and closure call operators have no external ABI
+            // even when the enclosing free function is externally visible.
+            if (f->cls && f->cls->sd && (f->cls->sd->is_closure || f->cls->sd->local_class)) continue;
             if (f->ns && ns_prefix(f->ns).find("(anonymous") != String::npos) continue;
             String n = f->in_class || f->method ? String{} : native_cxx_name(f);
             if (n.empty() && f->body && !f->lazy)
