@@ -122,6 +122,15 @@ global constructors, TLS and exceptions off this boundary. Do not let an
 exception unwind through a native frame. This subset does not offer a
 compatible C++ standard library or the full Itanium ABI.
 
+### Native C++26 contracts
+
+Use `--native-link -std=c++26` or `--native-link -fcontracts` with
+nonthrowing predicates and the default violation handler. Native objects
+support ignore, observe, enforce and quick_enforce. Terminating checks call
+the host's `std::terminate`. Link prebuilt contract objects with the host C++
+driver or supply `-lstdc++`. Custom contract violation handlers and predicates
+requiring exception handling are unsupported.
+
 ### Experimental C++ OpenMP subset
 
 Pass `--native-link -fopenmp` or `--native-object -fopenmp` in this order. The native

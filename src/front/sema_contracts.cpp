@@ -224,6 +224,31 @@ Stmt* Parser::contract_check(ContractKind kind, usize at) {
                  int_lit(int(kind) | sem << 4 | mode << 8, int_type, loc)}, loc), loc));
         }
         if (sem != ContractObserve) b->list().push_back(expr_stmt(rt_call(HookId::rt_contract_stop, {}, loc), loc));
+        if (lex_options.native_object) {
+            if (mode != 1) fatal(loc, "--native-object: potentially throwing contract predicates are unsupported");
+            Stmt* host = mk_stmt(StmtKind::Block, loc);
+            // The source, predicate and default evaluation semantic are
+            // constant per check. Avoid pulling FTLC's I/O runtime into PIC.
+            if (sem != ContractQuickEnforce) {
+                String file;
+                u32 line = presumed_line_file(loc, &file);
+                static constexpr const char* kinds[] = {"", "pre", "post", "assert"};
+                String msg = "contract violation in function " + pretty_name(fn_) + " at " + file + ":"
+                    + std::to_string(line) + ": " + contract_text(first, end) + "\n[assertion_kind: "
+                    + kinds[int(kind)] + ", semantic: " + (sem == ContractObserve ? "observe" : "enforce")
+                    + ", mode: predicate_false, terminating: " + (sem == ContractObserve ? "no" : "yes") + "]\n";
+                Func* write = internal_func(interner().intern("write"), long_type, {int_type, ptr(void_type), ulong_type});
+                write->extern_c = write->strict_noexcept = true;
+                host->list().push_back(expr_stmt(call(write, {int_lit(2, int_type, loc), str_literal(msg, loc),
+                    int_lit(i64(msg.size()), ulong_type, loc)}, loc), loc));
+            }
+            if (sem != ContractObserve) {
+                Func* stop = internal_func(interner().intern("_ZSt9terminatev"), void_type, {});
+                stop->extern_c = stop->strict_noexcept = true;
+                host->list().push_back(expr_stmt(call(stop, {}, loc), loc));
+            }
+            native_contracts_.push_back({b, host});
+        }
         return b;
     };
     if (!has_exc_check(c)) return branch(un(ExprKind::LogNot, cmp_type(), c), violation(1));

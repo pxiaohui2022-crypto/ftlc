@@ -6739,6 +6739,8 @@ void Parser::declare_params(Func* f, const Vec<Var*>& params, const Var* lambda_
 
 void Parser::function_body(Func* f, Vec<Var*>& params) {
     if (!f->def_loc.line) f->def_loc = peek().loc();
+    if (lex_options.native_object && !in_runtime() && f->runtime && f->name == S_handle_contract_violation)
+        fatal(f->def_loc, "--native-object: custom contract violation handlers are unsupported");
     if (f->runtime && !in_runtime()) f->user_def = true;
     if (!cxx()) f->constexpr_kind = 0;
     Override saved_class(cur_class_, cur_class_);

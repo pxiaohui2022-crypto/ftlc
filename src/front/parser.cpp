@@ -216,6 +216,9 @@ Program Parser::run() {
     }
     drain_lazy();
     finish_gates();
+    // Constant evaluation uses the ordinary contract hooks. Only runtime
+    // checks in native objects should reference the host diagnostic path.
+    for (auto [check, host] : native_contracts_) check->list().swap(host->list());
     if (!fp_cast_sites_.empty()) [[unlikely]]
         warn_fp_casts();
     if (lex_options.native_object && global_init_ && !global_init_->body->list().empty())

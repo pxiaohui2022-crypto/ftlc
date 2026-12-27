@@ -3668,6 +3668,8 @@ int native_link(int argc, char** argv) {
     Vec<String> compile_args{argv[0], "--native-object"}, link_args{"cc"};
     Vec<usize> sources;
     bool compile_only = false, output_set = false, inputs = false, dep = false, omp = false;
+    bool cxx26 = false, terminating_checks = true;
+    Options::Tri contracts = Options::Tri::Default;
     String output;
     for (int i = 2; i < argc; ++i) {
         StringView a(argv[i]);
@@ -3695,6 +3697,11 @@ int native_link(int argc, char** argv) {
             option_error("--native-link: unsupported option '%s'", argv[i]);
         } else if (a.starts_with("-")) {
             if (a == "-pthread") link_args.emplace_back(a);
+            if (a.starts_with("-std=") && a.find("++") != StringView::npos) cxx26 = std_version(a.substr(5)) >= 2026;
+            if (a == "-fcontracts" || a == "-fno-contracts")
+                contracts = a == "-fcontracts" ? Options::Tri::On : Options::Tri::Off;
+            if (a.starts_with("-fcontract-evaluation-semantic="))
+                terminating_checks = a.ends_with("enforce");
             if (a == "-MD" || a == "-MMD" || a == "-MF") dep = true;
             compile_args.emplace_back(a);
             if (takes_value(a)) compile_args.push_back(value());
@@ -3734,6 +3741,9 @@ int native_link(int argc, char** argv) {
         link_args[slot] = objects.back();
     }
     if (!status) {
+        // Terminating checks must honor the C++ host's std::set_terminate.
+        if (terminating_checks && (contracts == Options::Tri::On || (contracts == Options::Tri::Default && cxx26))
+            && !contains(link_args, "-lstdc++")) link_args.push_back("-lstdc++");
         if (omp && !contains(link_args, "-liomp5") && !contains(link_args, "-lomp") && !contains(link_args, "-lgomp"))
             link_args.push_back("-lgomp");
         if (output_set) link_args.push_back("-o"), link_args.push_back(output);
