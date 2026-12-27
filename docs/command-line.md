@@ -154,7 +154,9 @@ The supported forms are braced parallel blocks and parallel for loops with a
 declared int or named integral index up to 64 bits, literal or variable bounds
 representable by the index type, < or <=, and unit increment. Simple member upper
 bounds (including zero-argument accessors) and single assignment
-loop bodies are also accepted. Use static, static with chunk size 1, or dynamic
+loop bodies are also accepted. Use `collapse(2)` with two directly nested
+rectangular loops using distinct indices. Their combined trip count must
+fit in an unsigned 64-bit integer. Use static, static with chunk size 1, or dynamic
 with an optional positive integer chunk size. Dynamic scheduling assigns work
 using a per-loop atomic counter. Clauses include if, num_threads (a positive
 integer or variable), and scalar reductions using +, |, min or max. Other variables

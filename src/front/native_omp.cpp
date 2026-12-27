@@ -63,6 +63,7 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
         if (in_team && loop == single) fatal(loc, "expected OpenMP for, single or barrier in parallel block");
         if (loop) ++i;
         bool scheduled = false, cyclic = false, team = false, dynamic = false;
+        bool collapse = false;
         i64 chunk = 1;
         enum Op { Add, BitOr, Maximum, Minimum };
         struct Reduction { Token var; Op op; String type, result; };
@@ -70,7 +71,7 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
         Token nt{};
         Vec<Token> condition;
         while (!marker(i, end)) {
-            if (in_team && (!loop || !word("schedule"))) fatal(loc, "unsupported OpenMP worksharing clause");
+            if (in_team && (!loop || (!word("schedule") && !word("collapse")))) fatal(loc, "unsupported OpenMP worksharing clause");
             if (word("num_threads") && !team) {
                 team = true;
                 ++i;
@@ -87,6 +88,11 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
                     condition.push_back(in[i++]);
                 }
                 if (condition.empty()) fatal(loc, "empty OpenMP condition");
+            } else if (loop && word("collapse") && !collapse) {
+                ++i;
+                take(Tok::LParen);
+                if (take(Tok::IntLit).ival != 2) fatal(loc, "expected OpenMP collapse(2)");
+                collapse = true;
             } else if (loop && word("schedule") && !scheduled) {
                 scheduled = true;
                 ++i;
@@ -132,9 +138,9 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
             out.push_back(r.var);
             emit(";");
         }
-        Token index{};
+        Token index{}, inner{};
         bool inclusive = false;
-        if (loop) {
+        auto dimension = [&](Token& var, bool second) {
             if (!word("for")) fatal(loc, "expected canonical OpenMP for loop");
             ++i;
             take(Tok::LParen);
@@ -146,17 +152,25 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
                     take(Tok::Ident);
                 }
             } else take(Tok::KwInt);
-            emit("using __ftl_index = ");
+            String type = second ? "__ftl_inner" : "__ftl_index";
+            String lower = second ? "__ftl_inner_lo" : "__ftl_lo";
+            String upper = second ? "__ftl_inner_hi" : "__ftl_hi";
+            String count = second ? "__ftl_cols" : collapse ? "__ftl_rows" : "__ftl_n";
+            emit("using " + type + " = ");
             out.insert(out.end(), in.begin() + type_at, in.begin() + i);
-            emit("; static_assert(std::is_integral_v<__ftl_index> && sizeof(__ftl_index) <= 8, \"expected integral OpenMP index\");");
-            index = take(Tok::Ident);
+            emit("; static_assert(std::is_integral_v<" + type + "> && sizeof(" + type + ") <= 8, \"expected integral OpenMP index\");");
+            var = take(Tok::Ident);
             take(Tok::Assign);
             Token lo = scalar();
             take(Tok::Semi);
-            if (take(Tok::Ident).sym != index.sym) fatal(loc, "expected the OpenMP loop index");
-            inclusive = kind() == Tok::Le;
-            take(inclusive ? Tok::Le : Tok::Lt);
+            if (take(Tok::Ident).sym != var.sym) fatal(loc, "expected the OpenMP loop index");
+            bool closed = kind() == Tok::Le;
+            if (!second) inclusive = closed;
+            take(closed ? Tok::Le : Tok::Lt);
             Vec<Token> hi{scalar()};
+            if (second && (var.sym == index.sym || (lo.kind == Tok::Ident && lo.sym == index.sym)
+                           || (hi[0].kind == Tok::Ident && hi[0].sym == index.sym)))
+                fatal(loc, "expected rectangular OpenMP collapse(2) with distinct indices");
             while (kind() == Tok::Dot || kind() == Tok::Arrow) {
                 hi.push_back(in[i++]);
                 hi.push_back(take(Tok::Ident));
@@ -168,17 +182,23 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
             take(Tok::Semi);
             bool prefix = kind() == Tok::PlusPlus;
             if (prefix) ++i;
-            if (take(Tok::Ident).sym != index.sym) fatal(loc, "expected the OpenMP loop index");
+            if (take(Tok::Ident).sym != var.sym) fatal(loc, "expected the OpenMP loop index");
             if (!prefix) take(Tok::PlusPlus);
             take(Tok::RParen);
-            emit("const __ftl_index __ftl_lo{");
+            emit("const " + type + " " + lower + "{");
             out.push_back(lo);
-            emit("}; const __ftl_index __ftl_hi{");
+            emit("}; const " + type + " " + upper + "{");
             out.insert(out.end(), hi.begin(), hi.end());
-            emit("}; const unsigned long long __ftl_n = __ftl_hi");
-            emit(inclusive ? ">=" : ">");
-            emit("__ftl_lo ? (unsigned long long)__ftl_hi - (unsigned long long)__ftl_lo");
-            emit(inclusive ? "+ 1 : 0;" : ": 0;");
+            emit("}; const unsigned long long " + count + " = " + upper);
+            emit(closed ? ">=" : ">");
+            emit(lower + " ? (unsigned long long)" + upper + " - (unsigned long long)" + lower);
+            emit(closed ? "+ 1 : 0;" : ": 0;");
+        };
+        if (loop) dimension(index, false);
+        if (collapse) {
+            dimension(inner, true);
+            emit("if (__ftl_cols && __ftl_rows > ~0ULL / __ftl_cols) __builtin_trap();");
+            emit("const unsigned long long __ftl_n = __ftl_rows * __ftl_cols;");
         }
         if (!in_team) {
             emit("__ftl_omp_run(");
@@ -190,7 +210,8 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
             if (team) out.push_back(nt);
             else emit("0");
             if (!condition.empty()) emit(": 1");
-            if (loop) emit(", [&, __ftl_lo, __ftl_n]() {");
+            if (collapse) emit(", [&, __ftl_lo, __ftl_inner_lo, __ftl_cols, __ftl_n]() {");
+            else if (loop) emit(", [&, __ftl_lo, __ftl_n]() {");
             else emit(", [&]() {");
         } else if (single) {
             // A single region may choose any team member. All members
@@ -245,7 +266,17 @@ unsigned long long __ftl_b = __ftl_tid * __ftl_q + (__ftl_tid < __ftl_r ? __ftl_
 unsigned long long __ftl_e = __ftl_b + __ftl_q + (__ftl_tid < __ftl_r);
 )");
             }
-            if (dynamic && chunk == 1) {
+            if (collapse) {
+                // Schedule the row-major iteration space. Empty dimensions
+                // yield no tickets, so no division by zero is evaluated.
+                if (dynamic && chunk == 1) emit("{ unsigned long long __ftl_i = __ftl_ticket;");
+                else if (!cyclic) emit("for (unsigned long long __ftl_i = __ftl_b; __ftl_i < __ftl_e; ++__ftl_i) {");
+                emit("__ftl_index");
+                out.push_back(index);
+                emit("= (__ftl_index)(__ftl_lo + __ftl_i / __ftl_cols); __ftl_inner");
+                out.push_back(inner);
+                emit("= (__ftl_inner)(__ftl_inner_lo + __ftl_i % __ftl_cols);");
+            } else if (dynamic && chunk == 1) {
                 emit("{ __ftl_index");
                 out.push_back(index);
                 emit("= (__ftl_index)(__ftl_lo + __ftl_ticket);");
