@@ -330,7 +330,6 @@ struct LexOptions {
     bool optimize = false;
     bool optimize_size = false;
     bool cxx26 = false;
-    bool reflection = false;
     bool hardened = false;
     bool spellings = false;
     bool plugin_trace = false;
@@ -343,6 +342,7 @@ struct LexOptions {
     u8 contracts = 0;
     bool native_object = false;
     bool native_omp = false;
+    bool reflection = false;
 };
 extern LexOptions lex_options;
 enum : u8 { ContractIgnore = 1, ContractObserve, ContractEnforce, ContractQuickEnforce };

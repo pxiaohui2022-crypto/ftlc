@@ -453,11 +453,11 @@ struct Function {
     bool undefined = false;
     i8 native_return_bytes = 0; // Signedness of the width selects sign/zero extension.
     i32 native_tls_index = -1; // __tls_get_addr uses a linker-generated descriptor.
-    bool native_aggregate = false;
     // A nonzero entry denotes a stack object, represented by its address
     // in IR. Indices follow the final register-expanded parameter list.
     Vec<u32> native_byval;
     u32 byval_size(usize k) const { return k < native_byval.size() ? native_byval[k] : 0; }
+    bool native_aggregate = false;
     bool undefined_called = false;
     bool may_rem = false;
     bool may_div = false;

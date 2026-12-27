@@ -240,7 +240,6 @@ struct Options {
     Vec<Lang> input_langs;
     String facts;
     String p1689_file, p1689_target;
-    bool modules = false;
     String module_output, module_dir = ".ftlc-modules";
     UnorderedMap<String, String> module_paths;
     String plugin_out;
@@ -248,6 +247,7 @@ struct Options {
     int opt_level = 0;
     u32 quote_count = 0;
     u32 system_from = 0;
+    bool modules = false;
     bool level_default = false;
     bool deps_only = false;
     Lang lang = Lang::ByExtension;
