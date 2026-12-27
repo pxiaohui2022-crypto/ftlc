@@ -91,8 +91,9 @@ fields, empty structs and alignment above 8 bytes are unsupported.
 Run `sh tests/native_aggregates.sh ./ftlc` for C and C++ examples.
 Function pointers with supported scalar signatures use native addresses, including
 in static callback tables. Run `sh tests/native_callback.sh ./build/stage1` for examples.
-Keep storage ownership, exceptions and runtime initialization on the host. Do not pass C++ library objects
-or FTLC function IDs across this interface. Ordinary static storage with constant initializers,
+Keep storage ownership, exceptions and runtime initialization on the host. Apart from
+the supported `std::array` layouts below, keep C++ library objects and FTLC function IDs
+off this interface. Ordinary static storage with constant initializers,
 zero-initialized arrays and data pointers is supported. Public data symbols use the GOT for
 inter-object reads and writes. Use matching layouts and declarations in all translation units.
 Avoid weak definitions, aliases, mutable inline variables and dynamic initialization.
@@ -139,12 +140,17 @@ g++ -O3 main.cpp math.o -o run
 sh tests/native_cxx.sh ./ftlc
 sh tests/native_members.sh ./ftlc
 sh tests/native_lifetime.sh ./ftlc
+sh tests/native_stdarray.sh ./ftlc
 ```
 
 Free functions can pass and return the same trivial structs by value.
 Classes with non-trivial or deleted copy/move constructors, explicit
 destructors, base classes or virtual methods are outside this subset.
-Keep templates, member pointers, variadic functions,
+Free functions can also pass and return `std::array<T, N>` by value,
+pointer or reference when `N > 0` and `T` is a supported arithmetic type
+or another such array. The native interface checks the contiguous `T[N]`
+layout. User-defined class templates named `array` do not qualify.
+Keep other templates, member pointers, variadic functions,
 global constructors, dynamic TLS initialization and exceptions off this boundary. Do not let an
 exception unwind through a native frame. This subset does not offer a
 compatible C++ standard library or the full Itanium ABI.

@@ -2261,6 +2261,7 @@ Type* Parser::class_body(Type* st, u32 name) {
           mark_using = sd->using_members.size(), mark_tmpls = sd->member_templates.size(),
           mark_ntmpls = sd->nested_templates.size();
     sd->user_class = cxx() && !in_runtime();
+    sd->std_array = !sd->user_class && sd->tmpl && sd->tmpl->runtime && is_hook(sd->tmpl->name, HookId::lib_array);
     sd->local_class = fn_ != nullptr;
     auto flush_access = [&] {
         if (acc && sd->user_class) {
@@ -8478,8 +8479,11 @@ String Parser::native_cxx_name(Func* f) {
         return t->align == align;
     };
     auto simple = [&](Type* t) {
-        return scalar(t) || ((t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref)
-            && !t->mem_of && !t->copy_in && !t->nullp && plain_class(t->base));
+        if (scalar(t)) return true;
+        if ((t->kind != TypeKind::Ptr && t->kind != TypeKind::Ref) || t->mem_of || t->copy_in || t->nullp) return false;
+        Type* p = t->base;
+        if (p->is_struct() && p->sd && p->sd->std_array) return native_aggregate_type(p);
+        return plain_class(p);
     };
     bool special = f->is_ctor || f->method == S_dtor;
     if (special ? !has_this || f->ty->base->kind != TypeKind::Void : !ident(name)) return {};
@@ -8530,8 +8534,9 @@ String Parser::native_cxx_name(Func* f) {
     for (usize j = f->hidden; j < f->ty->params.size(); ++j) {
         Type* p = f->ty->params[j];
         if (p->copy_in) {
-            if (method || !native_aggregate_type(p->base) || !ident(interner().name(p->base->sd->name))) return {};
+            if (method || !native_aggregate_type(p->base)) return {};
             p = p->base;
+            if (!p->sd->std_array && !ident(interner().name(p->sd->name))) return {};
         } else if (!simple(p)) return {};
         plain += mangle_plain(p->cv ? p->unq : p);
     }
@@ -9555,8 +9560,19 @@ bool native_aggregate_type(Type* t) {
     if (!sd.complete || sd.is_union || sd.fields.empty() || !sd.bases.empty() || sd.polymorphic
         || sd.dtor || sd.dtor_hidden || sd.sm.del(SmCopyCtor | SmMoveCtor) || sd.deleted_members
         || sd.lib_base || sd.outer || sd.local_class || sd.is_closure
-        || sd.tmpl || sd.packed_layout || sd.pragma_pack || !sd.unnamed_bits.empty()
+        || (sd.tmpl && !sd.std_array) || sd.packed_layout || sd.pragma_pack || !sd.unnamed_bits.empty()
         || interner().name(sd.name).starts_with("__ftl_") || !trivially_copyable(t)) return false;
+    if (sd.std_array) {
+        // Share only the runtime template's non-empty, contiguous T[N]
+        // representation. The zero-sized specialization has its own ABI.
+        if (sd.fields.size() != 1 || sd.bindings.size() != 2 || sd.fields[0].offset || !sd.primary_args.empty()) return false;
+        Type* data = sd.fields[0].ty;
+        Type* elem = sd.bindings[0].second.ty;
+        i64 n = sd.bindings[1].second.value;
+        if (!elem || !data || n <= 0 || data->kind != TypeKind::Array || data->base != elem || data->count != n
+            || data->size != t->size || elem->align != t->align || u64(n) * elem->size != t->size) return false;
+        if (!elem->is_arith() && !(elem->is_struct() && elem->sd && elem->sd->std_array)) return false;
+    }
     u32 align = 1;
     for (const Field& field : sd.fields) {
         Type* p = field.ty;

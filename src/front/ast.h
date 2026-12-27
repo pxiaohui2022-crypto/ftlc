@@ -244,6 +244,7 @@ struct StructDef {
     bool deprecated = false, nodiscard = false;
     bool std_vector = false;
     bool std_string = false;
+    bool std_array = false;
     bool vec_members = false;
     bool dtor_observable = false;
     bool dtor_hidden = false;
