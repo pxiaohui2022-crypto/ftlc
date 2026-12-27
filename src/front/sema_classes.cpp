@@ -2262,6 +2262,7 @@ Type* Parser::class_body(Type* st, u32 name) {
           mark_ntmpls = sd->nested_templates.size();
     sd->user_class = cxx() && !in_runtime();
     sd->std_array = !sd->user_class && sd->tmpl && sd->tmpl->runtime && is_hook(sd->tmpl->name, HookId::lib_array);
+    sd->std_span = !sd->user_class && sd->tmpl && sd->tmpl->runtime && interner().name(sd->tmpl->name) == "span";
     sd->local_class = fn_ != nullptr;
     auto flush_access = [&] {
         if (acc && sd->user_class) {
@@ -8482,7 +8483,7 @@ String Parser::native_cxx_name(Func* f) {
         if (scalar(t)) return true;
         if ((t->kind != TypeKind::Ptr && t->kind != TypeKind::Ref) || t->mem_of || t->copy_in || t->nullp) return false;
         Type* p = t->base;
-        if (p->is_struct() && p->sd && p->sd->std_array) return native_aggregate_type(p);
+        if (p->is_struct() && p->sd && (p->sd->std_array || p->sd->std_span)) return native_aggregate_type(p);
         return plain_class(p);
     };
     bool special = f->is_ctor || f->method == S_dtor;
@@ -8536,7 +8537,7 @@ String Parser::native_cxx_name(Func* f) {
         if (p->copy_in) {
             if (method || !native_aggregate_type(p->base)) return {};
             p = p->base;
-            if (!p->sd->std_array && !ident(interner().name(p->sd->name))) return {};
+            if (!p->sd->std_array && !p->sd->std_span && !ident(interner().name(p->sd->name))) return {};
         } else if (!simple(p)) return {};
         plain += mangle_plain(p->cv ? p->unq : p);
     }
@@ -9560,8 +9561,21 @@ bool native_aggregate_type(Type* t) {
     if (!sd.complete || sd.is_union || sd.fields.empty() || !sd.bases.empty() || sd.polymorphic
         || sd.dtor || sd.dtor_hidden || sd.sm.del(SmCopyCtor | SmMoveCtor) || sd.deleted_members
         || sd.lib_base || sd.outer || sd.local_class || sd.is_closure
-        || (sd.tmpl && !sd.std_array) || sd.packed_layout || sd.pragma_pack || !sd.unnamed_bits.empty()
+        || (sd.tmpl && !sd.std_array && !sd.std_span) || sd.packed_layout || sd.pragma_pack || !sd.unnamed_bits.empty()
         || interner().name(sd.name).starts_with("__ftl_") || !trivially_copyable(t)) return false;
+    if (sd.std_span) {
+        // Linux x86-64 libstdc++ dynamic spans contain a pointer followed
+        // by a whole size word. The no_unique_address extent is not empty.
+        if (sd.fields.size() != 2 || sd.bindings.size() != 2 || !sd.primary_args.empty()
+            || sd.bindings[1].second.value != -1 || t->size != 16 || t->align != 8
+            || sd.fields[0].offset || sd.fields[1].offset != 8) return false;
+        Type* elem = sd.bindings[0].second.ty;
+        Type* ptr = sd.fields[0].ty;
+        Type* len = sd.fields[1].ty;
+        if (!elem || !elem->is_arith() || elem->is_enum || elem->atomic || elem->bitw || elem->size > 8
+            || !ptr || !ptr->is_ptr() || ptr->size != 8 || ptr->base != Types::unqual(elem) || ptr->pcv != elem->cv
+            || !len || len->kind != TypeKind::Long || len->size != 8) return false;
+    }
     if (sd.std_array) {
         // Share only the runtime template's non-empty, contiguous T[N]
         // representation. The zero-sized specialization has its own ABI.
@@ -9576,7 +9590,8 @@ bool native_aggregate_type(Type* t) {
     u32 align = 1;
     for (const Field& field : sd.fields) {
         Type* p = field.ty;
-        if (!p || !p->size || field.bit_width || field.no_unique || field.in_union || field.anon_of
+        if (!p || !p->size || field.bit_width || (field.no_unique && !(sd.std_span && field.offset == 8))
+            || field.in_union || field.anon_of
             || field.align || field.packed_align || field.is_volatile || field.offset % p->align) return false;
         align = max(align, p->align);
         while (p->kind == TypeKind::Array && p->count > 0) p = p->base;
