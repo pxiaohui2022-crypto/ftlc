@@ -8546,8 +8546,8 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
     };
     bool special = f->is_ctor || f->method == S_dtor;
     if (special ? !has_this || f->ty->base->kind != TypeKind::Void : !ident(name)) return {};
-    auto by_value = [&](Type* p) {
-        return native_aggregate_type(p) || (!method && native_owned_type(p));
+    auto by_value = [](Type* p) {
+        return native_aggregate_type(p) || native_owned_type(p);
     };
     // A non-template function's return type is not part of a local name.
     if (!local_scope && (sret ? !by_value(f->ty->base) : !simple(f->ty->base))) return {};
@@ -9695,8 +9695,13 @@ bool native_owned_type(Type* t) {
         || sd.is_closure || sd.polymorphic || !sd.bases.empty() || sd.lib_base || sd.packed_layout
         || sd.pragma_pack || !sd.unnamed_bits.empty() || sd.deleted_members || sd.dtor_hidden
         || (sd.dtor && !sd.dtor->implicit)) return false;
+    // Ordinary constructors do not affect the invisible-reference ABI.
+    // A user-provided copy or move still needs its own verified semantics.
     for (Func* m : sd.methods)
-        if (m->is_ctor && !m->implicit) return false;
+        if (m->is_ctor && !m->implicit && m->ty->params.size() > m->hidden) {
+            Type* p = m->ty->params[m->hidden];
+            if (p->kind == TypeKind::Ref && p->base->is_struct() && p->base->sd == t->sd) return false;
+        }
     bool owns = false;
     u64 off = 0;
     for (const Field& field : sd.fields) {

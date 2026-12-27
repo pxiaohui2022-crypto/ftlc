@@ -3391,7 +3391,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         auto argument = [&](Type* t) {
             if (t->is_struct() || (t->kind == TypeKind::Ref && t->copy_in)) {
                 Type* p = t->is_struct() ? t : t->base;
-                return native_aggregate_type(p) || (!f->method && cpp && native_owned_type(p));
+                return native_aggregate_type(p) || (cpp && native_owned_type(p));
             }
             return scalar(t) || (cpp && t->kind == TypeKind::Ref) || (t->is_integer() && t->size < 4);
         };
