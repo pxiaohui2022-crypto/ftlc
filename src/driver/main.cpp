@@ -3458,6 +3458,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             }
             if (!f->runtime || f->in_class || f->tmpl_inst) continue;
             StringView name = interner().name(f->name);
+            if (name == "__ftl_pure_virtual" && !f->user_def && !f->ns && !f->method) {
+                f->body = nullptr;
+                prog.native_cxx_names.emplace(f, "__cxa_pure_virtual");
+                continue;
+            }
             if (!f->body) {
                 if (!f->user_def && !f->ns && !f->method
                     && (name == "mallinfo2" || name == "malloc_trim")) f->extern_c = true;
@@ -3543,7 +3548,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         for (const auto* f : mod.funcs) {
             // These helpers use only arithmetic and local data. Keep their
             // definitions private to each object.
-            bool local_helper = f->name == "isfinite" || f->name == "isinf" || f->name == "isnan"
+            bool simd = f->declared_inline && (f->name.starts_with("_mm_") || f->name.starts_with("_mm256_")
+                                               || f->name.starts_with("_mm512_"));
+            bool local_helper = simd || f->name == "isfinite" || f->name == "isinf" || f->name == "isnan"
                              || f->name == "isnormal" || f->name == "signbit"
                              || f->name == "__builtin_clzl" || f->name == "__builtin_clzll"
                              || f->name == "__builtin_is_constant_evaluated" || f->name == "is_constant_evaluated";

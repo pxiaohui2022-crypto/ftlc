@@ -37,6 +37,24 @@ for opt in -O0 -O3; do
     grep -q 'assertion_kind: assert, semantic: enforce' err
 done
 
+cat > vector.cpp <<'EOF'
+#include <immintrin.h>
+int main(){
+    double a[256];
+    for(int i=0;i<256;i++)a[i]=i;
+    #pragma omp parallel for
+    for(int i=0;i<128;i++) {
+        __m128d v = _mm_loadu_pd(a+2*i);
+        _mm_storeu_pd(a+2*i,_mm_add_pd(v,v));
+    }
+    for(int j=0;j<256;j++) if(a[j]!=2*j)return 1;
+}
+EOF
+for opt in -O0 -O3; do
+    "$c" --native-link -std=c++23 -fnative-cxx -fopenmp "$opt" vector.cpp -o vector
+    OMP_NUM_THREADS=3 ./vector
+done
+
 reject() {
     if "$c" --native-link -fnative-cxx -std=c++26 -fcontracts -fopenmp -O3 -c bad.cpp -o bad.o 2>err; then
         cat bad.cpp >&2

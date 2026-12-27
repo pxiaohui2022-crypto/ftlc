@@ -90,4 +90,22 @@ for decl in 'struct A { virtual int get(); };' 'struct Base { int x; }; struct A
     if "$c" --native-link -fnative-cxx -c bad.cpp -o bad.o 2>err; then exit 1; fi
     grep -q 'unsupported exported C++ definition' err
 done
+# A private compiler-generated dispatch helper has no host ABI.
+cat > closed.cpp <<'EOF'
+struct Base {virtual int get() const = 0;};
+struct Impl : Base {int get()const override { return 6; }};
+struct More : Base {int get()const override { return 4; }};
+extern "C" int read_it(int n){More b; Impl i;return (n ? static_cast<Base*>(&i) : &b)->get();}
+EOF
+cat > client.c <<'EOF'
+int read_it(int);
+int main(void) { return read_it(0)!=4 || read_it(1)!=6; }
+EOF
+for opt in -O0 -O3; do
+    "$c" --native-link -fnative-cxx "$opt" -c closed.cpp -o closed.o
+    if nm -g --defined-only closed.o | grep -q dispatch; then exit 1; fi
+    cc -c client.c -o client.o
+    "$host" client.o closed.o -o closed
+    ./closed
+done
 echo 'native C++ member tests passed'

@@ -696,6 +696,19 @@ Func* Parser::native_unwind_target(Func* root, bool worker, UnorderedSet<Func*>&
             return f;
         if (!f->body) {
             if (f->strict_noexcept) continue;
+            // These runtime declarations lower directly to vector operations
+            // (Lower::vector_builtin). An ordinary external function, even
+            // one with a similar name, is not a compiler intrinsic.
+            if (f->runtime && !f->user_def && !f->cls && !f->ns) {
+                StringView n = interner().name(f->name);
+                if (n == "__builtin_ftl_vop" || n == "__builtin_ftl_vop3" || n == "__builtin_ftl_vopk"
+                    || n == "__builtin_ftl_vmov" || n == "__builtin_ftl_ymov" || n == "__builtin_ftl_zmov"
+                    || n == "__builtin_ftl_vsplat" || n == "__builtin_ftl_vsplatf" || n == "__builtin_ftl_vtoint"
+                    || n == "__builtin_ftl_vtest" || n == "__builtin_ftl_vgop" || n == "__builtin_ftl_vtof"
+                    || n == "__builtin_ftl_vstr" || n == "__builtin_ftl_vprefetch" || n == "__builtin_ftl_vmload"
+                    || n == "__builtin_ftl_vmstore" || n == "__builtin_ftl_vmaskload" || n == "__builtin_ftl_vmaskstore")
+                    continue;
+            }
             // The generated worker also calls the host team and lock API.
             // Ordinary external C linkage alone provides no such guarantee.
             if (worker && f->extern_c) {
