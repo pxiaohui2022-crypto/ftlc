@@ -19,6 +19,14 @@ namespace Ftl {
 enum class Arch : u8 { X64, A64, Wasm };
 enum class LongDouble : u8 { X87, Double };
 
+// Compact codes in native LSDA call sites. Ordinary Itanium fundamental
+// type codes occupy ASCII, 0 is cleanup only and 255 is catch-all.
+inline constexpr u8 native_std_exception_base = 128;
+inline constexpr StringView native_std_exceptions[] = {
+    "exception", "logic_error", "domain_error", "invalid_argument", "length_error", "out_of_range",
+    "runtime_error", "range_error", "overflow_error", "underflow_error"
+};
+
 struct ArchInfo {
     StringView name;
     Arch arch;

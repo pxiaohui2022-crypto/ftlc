@@ -3913,6 +3913,7 @@ Expr* Parser::named_fn_ref(Func* f, u32 adl_sym, SrcLoc loc) {
 }
 
 Expr* Parser::var_value(Var* v, SrcLoc loc, i64 entry_value) {
+    if (v == native_std_caught_) [[unlikely]] return native_std_what(v, loc);
     auto address_of = [&] {
         usize b = pos_ - 1;
         while (b > 0 && toks_[b - 1].kind == Tok::LParen) --b;

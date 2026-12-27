@@ -172,11 +172,7 @@ Expr* Parser::throw_expr(SrcLoc loc) {
             Type* type = entry && entry->rt && entry->kind == EntryKind::Type ? static_cast<Type*>(entry->p) : nullptr;
             if (type && type->is_class() && type->sd && !type->sd->user_class) {
                 StringView name = interner().name(type->sd->name);
-                static constexpr StringView supported[] = {
-                    "logic_error", "domain_error", "invalid_argument", "length_error", "out_of_range",
-                    "runtime_error", "range_error", "overflow_error", "underflow_error"
-                };
-                if (contains(supported, name)) {
+                if (name != "exception" && contains(native_std_exceptions, name)) {
                     String fn = "__throw_" + String(name);
                     helper = "_ZSt" + std::to_string(fn.size()) + fn + "PKc";
                     pos_ += id + 2;
@@ -290,6 +286,25 @@ Expr* Parser::throw_expr(SrcLoc loc) {
     return comma(seq, point);
 }
 
+Expr* Parser::native_std_what(Var* v, SrcLoc loc) {
+    // The host's exception object is opaque. No copies, field access or
+    // standalone-prelude vtable dispatch are valid across this boundary.
+    if (fn_ != native_try_fn_ || !is(Tok::Dot) || !is_ident(interner().intern("what"), 1)
+        || peek(2).kind != Tok::LParen || peek(3).kind != Tok::RParen)
+        fatal(loc, "--native-object: standard exception reference only supports direct what()");
+    pos_ += 4;
+    v->referenced = true;
+    Type* vp = ptr(void_type);
+    // __cxa_begin_catch has already adjusted 'this' to the matching base.
+    // In the GNU Itanium ABI what() follows the two destructor entries.
+    Expr* vptr = deref(cast(var_node(v, vp, loc), ptr(ptr(long_type))), loc);
+    Expr* fn = index(vptr, int_lit(2, long_type, loc), loc);
+    Func* what = internal_func(interner().intern("__ftl_native_indirect"),
+                               ptr(Types::qual(char_type, Type::cv_const)), {long_type, vp});
+    what->extern_c = what->native_indirect = what->strict_noexcept = true;
+    return call(what, {fn, var_node(v, vp, loc)}, loc);
+}
+
 Stmt* Parser::native_try_stmt(SrcLoc loc) {
     if (!fn_ || native_try_fn_ == fn_ || fn_->strict_noexcept)
         fatal(loc, "--native-object: unsupported nested or noexcept try block");
@@ -311,7 +326,8 @@ Stmt* Parser::native_try_stmt(SrcLoc loc) {
     push_scope();
     Stmt* h = mk_stmt(StmtKind::Block, hl);
     u32 name = 0;
-    u8 type = 255; // Catch-all. Other values are fundamental Itanium type codes.
+    u8 type = 255; // Catch-all.
+    bool standard = false;
     Type* ty = nullptr;
     Type* base = nullptr;
     bool by_ref = false, constant = false;
@@ -321,11 +337,20 @@ Stmt* Parser::native_try_stmt(SrcLoc loc) {
         by_ref = ty->kind == TypeKind::Ref;
         base = by_ref ? ty->base : ty;
         constant = ds.is_const || ((ty->pcv | base->cv) & Type::cv_const);
+        bool vol = (ds.cv | ty->pcv | base->cv) & Type::cv_volatile;
         base = Types::unqual(base);
-        if (ty->rref || !(base->is_integer() || base->is_float()) || base->is_enum || base->bitw
-            || base->size > 8 || mangle_plain(base).size() != 1)
+        if (by_ref && !ty->rref && !vol && base->is_class() && base->sd && !base->sd->user_class) {
+            auto* entry = lookup_q(qual_std, base->sd->name);
+            if (entry && entry->rt && entry->kind == EntryKind::Type && entry->p == base) {
+                StringView n = interner().name(base->sd->name);
+                for (usize k = 0; k < std::size(native_std_exceptions); ++k)
+                    if (n == native_std_exceptions[k]) type = native_std_exception_base + u8(k), standard = true;
+            }
+        }
+        if (!standard && (ty->rref || !(base->is_integer() || base->is_float()) || base->is_enum || base->bitw
+            || base->size > 8 || mangle_plain(base).size() != 1))
             fatal(hl, "--native-object: unsupported native catch type");
-        type = u8(mangle_plain(base)[0]);
+        if (!standard) type = u8(mangle_plain(base)[0]);
     }
     expect(Tok::RParen);
     h->expr = int_lit(type, int_type, hl);
@@ -336,8 +361,10 @@ Stmt* Parser::native_try_stmt(SrcLoc loc) {
         native_end_catch_->extern_c = true;
     }
     Expr* payload = call(begin, {var_ref(exception, hl)}, hl);
+    Override caught(native_std_caught_, static_cast<Var*>(nullptr));
     if (name) {
         Var* v = add_local(name, ty, hl);
+        if (standard) native_std_caught_ = v;
         if (constant) v->cv |= Var::obj_const;
         Expr* obj = cast(payload, ptr(base));
         Stmt* d = mk_stmt(StmtKind::Decl, hl);

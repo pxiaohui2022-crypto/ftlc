@@ -621,7 +621,13 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
         put(frame_rela, u64(at), (u64(table ? table_sym : text_sym) << 32) | Pc32, i64(pos));
     String except_rela;
     for (auto [at, type] : eh.types) {
-        String rtti = String("_ZTI") + char(type);
+        String rtti = "_ZTI";
+        if (type >= native_std_exception_base) {
+            usize i = type - native_std_exception_base;
+            if (i >= std::size(native_std_exceptions)) fatal("invalid standard exception type");
+            StringView name = native_std_exceptions[i];
+            rtti += "St" + std::to_string(name.size()) + String(name);
+        } else rtti += char(type);
         auto [it, fresh] = external.try_emplace(rtti, 0);
         if (fresh) it->second = symbol(rtti, 0x11, 0, 0);
         put(except_rela, u64(at), (u64(it->second) << 32) | GotPcRel, i64{0});
