@@ -3278,10 +3278,15 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     IR::Module mod = IR::lower(prog, lo);
     if (opt.native_object) {
         for (const auto& u : undefined_uses) native_signature(u.fn);
-        for (const auto* f : mod.funcs)
-            if ((f->is_runtime && !f->tmpl_inst && !f->in_class)
+        for (const auto* f : mod.funcs) {
+            // These scalar classifiers in runtime/math.c use only arithmetic
+            // and local data. Keep their definitions private to each object.
+            bool classifier = f->name == "isfinite" || f->name == "isinf" || f->name == "isnan"
+                           || f->name == "isnormal" || f->name == "signbit";
+            if ((f->is_runtime && !f->tmpl_inst && !f->in_class && !classifier)
                 || f->fnptr_thunk || f->dispatch_arg >= 0 || f->naked_asm)
                 fatal("--native-object: unsupported runtime or indirect call '{}'", f->name);
+        }
     }
     if (opt.pgo != Options::Pgo::None) {
         String path = opt.profile.empty() ? opt.output + ".ftlprof" : opt.profile;

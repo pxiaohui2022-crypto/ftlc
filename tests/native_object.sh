@@ -60,4 +60,31 @@ reject 'extern "C" void f(int *x) {
     for (int j = 0; j < 3; ++j) x[j]++;
 }' 'OpenMP directives'
 reject 'int n; extern "C" int f() { return ++n; }' 'unsupported global'
+cat > classify.cpp <<'EOF'
+#include <cmath>
+extern "C" int classify(double x) {
+    return !!std::isfinite(x) + 2*!!std::isnormal(x) + 4*!!std::isnan(x)
+         + 8*!!std::isinf(x) + 16*!!std::signbit(x);
+}
+EOF
+cat > check_class.c <<'EOF'
+#include <math.h>
+#include <float.h>
+extern int classify(double);
+int main(void) {
+    const double values[] = {0., -0., DBL_TRUE_MIN, DBL_MIN, -DBL_MAX, INFINITY, -INFINITY, NAN, -NAN};
+    for (int i = 0; i < 9; ++i) {
+        double x = values[i];
+        int ref = !!isfinite(x) + 2*!!isnormal(x) + 4*!!isnan(x) + 8*!!isinf(x) + 16*!!signbit(x);
+        if (classify(x) != ref) return i+1;
+    }
+    return 0;
+}
+EOF
+for opt in -O0 -O3; do
+    "$cc" --native-object "$opt" -c classify.cpp -o classify.o
+    if nm -g classify.o | grep -Eq ' (isfinite|isinf|isnan|isnormal|signbit)$'; then exit 1; fi
+    cc check_class.c classify.o -o check_class
+    ./check_class
+done
 echo 'native object tests passed'
