@@ -5574,6 +5574,18 @@ Type* Parser::vector_instance(const TemplateDef* td, const Vec<TArg>& args) {
     if (args[0].ty->kind == TypeKind::Ref) [[unlikely]]
         fatal(toks_[pos_ ? pos_ - 1 : 0].loc(), "forming pointer to reference type '{}' (std::vector<{}>)",
               Types::display(args[0].ty), Types::display(args[0].ty));
+    Type* elem = args[0].ty;
+    if (parse_setup.gnu_vector_abi && elem->is_arith() && elem->kind != TypeKind::Bool && !elem->cv
+        && !elem->is_enum && !elem->bitw && !elem->atomic && elem->size <= 8 && !(elem->is_float() && elem->alt)) {
+        if (args.size() > 1 && args[1].ty) {
+            Type* a = args[1].ty;
+            if (!a->is_struct() || !a->sd || !a->sd->tmpl || !a->sd->tmpl->runtime
+                || interner().name(a->sd->tmpl->name) != "allocator" || a->sd->bindings.size() != 1
+                || a->sd->bindings[0].second.ty != elem) return nullptr;
+        }
+        if (TemplateDef* vec = named_template("__ftl_gnu_vector"); vec && vec->runtime)
+            return instantiate_class(vec, {{elem, 0}});
+    }
     Type* t = Types::vector(args[0].ty);
     if (!t->sd->tmpl) {
         t->sd->tmpl = const_cast<TemplateDef*>(td);

@@ -270,6 +270,7 @@ struct Options {
     bool assembly = false;
     bool native_object = false;
     bool native_cxx = false;
+    bool gnu_vector_abi = false;
     bool native_omp = false;
     bool reflection = false;
     bool output_set = false;
@@ -405,6 +406,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-S\twrite an assembly listing (.s)\n"
      "--native-object\twrite an x86-64 Linux ELF object for C ABI kernels\n"
      "  -fnative-cxx\taccept simple Itanium C++ free functions and methods in native mode\n"
+     "  -fgnu-vector-abi\tuse the libstdc++ vector layout for supported scalar elements\n"
      "--native-link\tcompile C ABI sources with FTLC and link native inputs using system cc (first option)\n"
      "  -fopenmp\tenable a subset of C++ parallel and parallel for in the native modes\n"
      "-g\tadd debug information (-O0 unless -O is given)\n"
@@ -936,6 +938,7 @@ Options parse_args(int argc, char** argv) {
         else if (a == "-S") o.assembly = true;
         else if (a == "--native-object") o.native_object = true;
         else if (a == "-fnative-cxx" && o.native_object) o.native_cxx = true;
+        else if (a == "-fgnu-vector-abi") o.gnu_vector_abi = true;
         else if (a == "-fsyntax-only") o.syntax_only = true;
         else if (a.starts_with("-j") && (a.size() > 2 || i + 1 < argc)) {
             const char* n = a.size() > 2 ? a.c_str() + 2 : argv[++i];
@@ -1274,6 +1277,7 @@ Options parse_args(int argc, char** argv) {
     if (o.modules && !o.preprocess && !o.native_object && !o.syntax_only)
         option_error("-fmodules requires the native driver");
     if (o.modules && o.native_object) o.native_cxx = true;
+    if (o.gnu_vector_abi && !o.native_cxx) option_error("-fgnu-vector-abi requires native C++ mode");
     if (!o.modules && (!o.module_output.empty() || !o.module_paths.empty() || o.module_dir != ".ftlc-modules"))
         option_error("module file options require -fmodules");
     if (o.module_dir.empty()) option_error("empty module cache path");
@@ -3111,6 +3115,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
 
     LexResult lx;
     PreludeSelection sel = prelude_selection(src, spliced_known ? &spliced : nullptr, cxx || mixed);
+    if (opt.gnu_vector_abi) sel.headers.push_back("@gnu-vector");
     sel.all |= every_header || (opt.modules && !opt.preprocess);
     auto [img, img_size] = library_image();
     const char* lib_from = Ftl::debug_env().libimage ? "image (FTLC_LIBIMAGE)" : "image (embedded)";
@@ -3278,6 +3283,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Plugin::whole_program = !object;
     parse_setup.main_optional = opt.assembly || object || opt.reactor || opt.native_object;
     parse_setup.native_cxx = opt.native_cxx;
+    parse_setup.gnu_vector_abi = opt.gnu_vector_abi;
     if (opt.modules) modules.activate();
     Program prog = parse(lx, user_start, cxx);
     if (opt.modules) modules.deactivate();
@@ -3348,8 +3354,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         };
         bool cpp = prog.native_cxx_names.contains(f);
         auto argument = [&](Type* t) {
-            if (t->is_struct()) return !f->method && native_aggregate_type(t);
-            if (t->kind == TypeKind::Ref && t->copy_in) return !f->method && native_aggregate_type(t->base);
+            if (t->is_struct() || (t->kind == TypeKind::Ref && t->copy_in)) {
+                Type* p = t->is_struct() ? t : t->base;
+                return !f->method && (native_aggregate_type(p)
+                    || (opt.gnu_vector_abi && cpp && native_owned_vector_type(p)));
+            }
             return scalar(t) || (cpp && t->kind == TypeKind::Ref) || (t->is_integer() && t->size < 4);
         };
         if ((cxx && !f->extern_c && f != prog.main && !cpp) || f->ty->variadic || f->va
@@ -3394,6 +3403,18 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         // without an explicit <cstring> include. Import the host C definitions
         // instead of pulling FTLC's standalone assembly into a PIC object.
         for (Func* f : prog.funcs) {
+            if (opt.native_cxx && f->runtime && !f->body && !f->user_def) {
+                StringView sym = interner().name(f->name);
+                if (sym == "__ftl_sort_scratch") prog.native_cxx_names.emplace(f, "malloc");
+                if (sym == "__ftl_sort_release") prog.native_cxx_names.emplace(f, "free");
+            }
+            if (opt.gnu_vector_abi && f->runtime && !f->body && !f->user_def) {
+                StringView sym = interner().name(f->name);
+                if (sym == "__ftl_gnu_vec_new") prog.native_cxx_names.emplace(f, "_Znwm");
+                if (sym == "__ftl_gnu_vec_delete") prog.native_cxx_names.emplace(f, "_ZdlPv");
+                if (sym == "__ftl_gnu_vec_length") prog.native_cxx_names.emplace(f, "_ZSt20__throw_length_errorPKc");
+                if (sym == "__ftl_gnu_vec_range") prog.native_cxx_names.emplace(f, "_ZSt20__throw_out_of_rangePKc");
+            }
             if (!f->runtime || f->in_class || f->tmpl_inst) continue;
             StringView name = interner().name(f->name);
             if (!f->body) {
@@ -3483,6 +3504,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             // definitions private to each object.
             bool local_helper = f->name == "isfinite" || f->name == "isinf" || f->name == "isnan"
                              || f->name == "isnormal" || f->name == "signbit"
+                             || f->name == "__builtin_clzl" || f->name == "__builtin_clzll"
                              || f->name == "__builtin_is_constant_evaluated";
             if ((f->is_runtime && !f->tmpl_inst && !f->in_class && !local_helper)
                 || f->fnptr_thunk || f->dispatch_arg >= 0 || f->naked_asm)

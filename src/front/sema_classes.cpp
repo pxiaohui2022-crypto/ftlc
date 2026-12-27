@@ -8009,6 +8009,21 @@ bool Parser::pod_layout_type(Type* t) {
     return t->is_scalar() || t->kind == TypeKind::Func;
 }
 
+static Type* native_vector_element(Type* t) {
+    if (!t->is_struct() || !t->sd || t->size != 24 || t->align != 8) return nullptr;
+    const StructDef& sd = *t->sd;
+    if (!sd.complete || sd.user_class || !sd.tmpl || !sd.tmpl->runtime || sd.bindings.size() != 1
+        || interner().name(sd.tmpl->name) != "__ftl_gnu_vector" || sd.fields.size() != 3) return nullptr;
+    Type* elem = sd.bindings[0].second.ty;
+    if (!elem || !elem->is_arith() || elem->kind == TypeKind::Bool || elem->cv || elem->is_enum
+        || elem->atomic || elem->bitw || elem->size > 8 || (elem->is_float() && elem->alt)) return nullptr;
+    for (usize i = 0; i < 3; ++i) {
+        const Field& f = sd.fields[i];
+        if (!f.ty->is_ptr() || f.ty->base != elem || f.ty->size != 8 || f.offset != i * 8) return nullptr;
+    }
+    return elem;
+}
+
 String Parser::mangle_plain(Type* t) {
     if (t->cv) return String(t->cv & Type::cv_volatile ? "V" : "") + (t->cv & Type::cv_const ? "K" : "") + mangle_plain(t->unq);
     if (t->chr) return t->chr == 1 ? "Du" : t->chr == 2 ? "Ds" : t->chr == 3 ? "Di" : "w";
@@ -8078,8 +8093,8 @@ String Parser::mangle_plain(Type* t) {
             return r + (t->variadic ? "z" : t->params.empty() ? "v" : "") + "E";
         }
         case TypeKind::Struct: {
-            if (t->is_vector()) {
-                String e = mangle_plain(t->base);
+            if (Type* elem = t->is_vector() ? t->base : native_vector_element(t)) {
+                String e = mangle_plain(elem);
                 return "St6vectorI" + e + "SaI" + e + "EE";
             }
             if (is_function_wrapper(t))
@@ -8485,12 +8500,16 @@ String Parser::native_cxx_name(Func* f) {
         if (scalar(t)) return true;
         if ((t->kind != TypeKind::Ptr && t->kind != TypeKind::Ref) || t->mem_of || t->copy_in || t->nullp) return false;
         Type* p = t->base;
+        if (parse_setup.gnu_vector_abi && native_owned_vector_type(p)) return true;
         if (p->is_struct() && p->sd && (p->sd->std_array || p->sd->std_span)) return native_aggregate_type(p);
         return plain_class(p);
     };
     bool special = f->is_ctor || f->method == S_dtor;
     if (special ? !has_this || f->ty->base->kind != TypeKind::Void : !ident(name)) return {};
-    if (sret ? !native_aggregate_type(f->ty->base) : !simple(f->ty->base)) return {};
+    auto by_value = [](Type* p) {
+        return native_aggregate_type(p) || (parse_setup.gnu_vector_abi && native_owned_vector_type(p));
+    };
+    if (sret ? !by_value(f->ty->base) : !simple(f->ty->base)) return {};
     String result = "_Z";
     Vec<StringView> scopes;
     if (method) {
@@ -8537,9 +8556,10 @@ String Parser::native_cxx_name(Func* f) {
     for (usize j = f->hidden; j < f->ty->params.size(); ++j) {
         Type* p = f->ty->params[j];
         if (p->copy_in) {
-            if (method || !native_aggregate_type(p->base)) return {};
+            if (method || !by_value(p->base)) return {};
             p = p->base;
-            if (!p->sd->std_array && !p->sd->std_span && !ident(interner().name(p->sd->name))) return {};
+            if (!p->sd->std_array && !p->sd->std_span && !native_vector_element(p)
+                && !ident(interner().name(p->sd->name))) return {};
         } else if (!simple(p)) return {};
         plain += mangle_plain(p->cv ? p->unq : p);
     }
@@ -9553,6 +9573,33 @@ Pair<Var*, Var*>* Parser::field_static() {
 }
 
 bool trivially_copyable(Type* t) { return trivial_copy(t); }
+
+// The Itanium caller owns the temporary for an indirectly passed
+// non-trivial value. Do not flatten it as an ordinary SysV stack object.
+bool native_owned_vector_type(Type* t) {
+    if (native_vector_element(t)) return true;
+    if (!t->is_struct() || !t->sd || t->align != 8) return false;
+    const StructDef& sd = *t->sd;
+    if (!sd.complete || !sd.user_class || sd.tmpl || sd.outer || sd.local_class || sd.is_union
+        || sd.is_closure || sd.polymorphic || !sd.bases.empty() || sd.lib_base || sd.packed_layout
+        || sd.pragma_pack || !sd.unnamed_bits.empty() || sd.deleted_members || sd.dtor_hidden
+        || (sd.dtor && !sd.dtor->implicit)) return false;
+    for (Func* m : sd.methods)
+        if (m->is_ctor && !m->implicit) return false;
+    bool owns = false;
+    u64 off = 0;
+    for (const Field& field : sd.fields) {
+        Type* p = field.ty;
+        if (field.align || field.packed_align || field.bit_width || field.no_unique || field.in_union
+            || field.anon_of || field.is_volatile || !p || !p->size || p->align > 8) return false;
+        if (native_vector_element(p)) owns = true;
+        else if (!p->is_arith() || p->atomic || p->is_enum || p->bitw || p->size > 8) return false;
+        off = (off + p->align - 1) & -u64(p->align);
+        if (field.offset != off) return false;
+        off += p->size;
+    }
+    return owns && ((off + 7) & ~u64(7)) == t->size;
+}
 
 // Only admit layouts whose complete object representation is shared with
 // the host. In particular, a non-trivial C++ copy or destructor would need

@@ -597,6 +597,21 @@ template <class T, class C> void __ftl_insert_sort(T* lo, T* hi, C& cmp) {
     *gap = static_cast<T&&>(v);
   }
 }
+// The native numeric sort has no standalone heap. Keep the same stable
+// merge and use insertion sort when host scratch space is unavailable.
+void* __ftl_sort_scratch(unsigned long);
+void __ftl_sort_release(void*);
+template <class T, class C> void __ftl_native_stable_cmp(T* first, T* last, C cmp) {
+  long n = last - first;
+  if (n < 2) return;
+  T* tmp = n <= 16 ? nullptr : (T*)__ftl_sort_scratch((unsigned long)n * sizeof(T));
+  if (!tmp) { __ftl_insert_sort(first, last, cmp); return; }
+  __ftl_merge_sort(first, n, cmp, tmp);
+  __ftl_sort_release(tmp);
+}
+template <class T> void __ftl_native_stable_lt(T* first, T* last) {
+  __ftl_native_stable_cmp(first, last, less<T>());
+}
 template <class T, class C> void __ftl_order3(T* a, T* b, T* c, C& cmp) {
   if (cmp(*b, *a)) __ftl_adl_swap(*a, *b);
   if (cmp(*c, *b)) {

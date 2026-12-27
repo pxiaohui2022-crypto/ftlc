@@ -21,6 +21,7 @@ struct ParseSetup {
     usize c_lib_begin = 0, c_lib_end = 0;
     bool main_optional = false;
     bool native_cxx = false;
+    bool gnu_vector_abi = false;
     // The driver owns the module names until parse() returns. Empty denotes
     // the global module, including declarations before a module declaration.
     StringView (*native_module_at)(SrcLoc) = nullptr;

@@ -1,0 +1,132 @@
+// MIT License, see LICENSE
+
+//@section @gnu-vector
+void* __ftl_gnu_vec_new(unsigned long);
+void __ftl_gnu_vec_delete(void*) noexcept;
+[[noreturn]] void __ftl_gnu_vec_length(const char*);
+[[noreturn]] void __ftl_gnu_vec_range(const char*);
+
+// Native libstdc++ objects own three pointers. Only arithmetic elements
+// using the default allocator are admitted by the frontend.
+template <class T> class __ftl_gnu_vector {
+  T* __b = nullptr;
+  T* __e = nullptr;
+  T* __c = nullptr;
+
+  void __release() noexcept {
+    if (__b) __ftl_gnu_vec_delete(__b);
+    __b = __e = __c = nullptr;
+  }
+  void __take(__ftl_gnu_vector& other) noexcept {
+    __b = other.__b;
+    __e = other.__e;
+    __c = other.__c;
+    other.__b = other.__e = other.__c = nullptr;
+  }
+  void __grow(unsigned long n) {
+    if (n > max_size() - size()) __ftl_gnu_vec_length("vector growth exceeds max_size()");
+    if (size() + n > capacity()) {
+      unsigned long more = size() > n ? size() : n;
+      reserve(more > max_size() - size() ? max_size() : size() + more);
+    }
+  }
+  void __copy(const T* p, unsigned long n) {
+    reserve(n);
+    for (unsigned long i = 0; i < n; ++i) __b[i] = p[i];
+    __e = n ? __b + n : __b;
+  }
+public:
+  using value_type = T;
+  using allocator_type = allocator<T>;
+  using size_type = unsigned long;
+  using difference_type = long;
+  using pointer = T*;
+  using const_pointer = const T*;
+  using reference = T&;
+  using const_reference = const T&;
+  using iterator = T*;
+  using const_iterator = const T*;
+
+  __ftl_gnu_vector() noexcept {}
+  explicit __ftl_gnu_vector(size_type n) { resize(n); }
+  __ftl_gnu_vector(size_type n, const T& value) { resize(n, value); }
+  __ftl_gnu_vector(initializer_list<T> init) { __copy(init.begin(), init.size()); }
+  __ftl_gnu_vector(const __ftl_gnu_vector& o) { __copy(o.data(), o.size()); }
+  __ftl_gnu_vector(__ftl_gnu_vector&& o) noexcept { __take(o); }
+  ~__ftl_gnu_vector() noexcept { __release(); }
+  __ftl_gnu_vector& operator=(const __ftl_gnu_vector& o) {
+    if (this != &o) __copy(o.data(), o.size());
+    return *this;
+  }
+  __ftl_gnu_vector& operator=(__ftl_gnu_vector&& o) noexcept {
+    if (this != &o) { __release(); __take(o); }
+    return *this;
+  }
+  size_type size() const noexcept { return __b ? (size_type)(__e - __b) : 0; }
+  size_type capacity() const noexcept { return __b ? (size_type)(__c - __b) : 0; }
+  size_type max_size() const noexcept { return (~0ul >> 1) / sizeof(T); }
+  bool empty() const noexcept { return __b == __e; }
+  T* data() noexcept { return __b; }
+  const T* data() const noexcept { return __b; }
+  T* begin() noexcept { return __b; }
+  T* end() noexcept { return __e; }
+  const T* begin() const noexcept { return __b; }
+  const T* end() const noexcept { return __e; }
+  const T* cbegin() const noexcept { return __b; }
+  const T* cend() const noexcept { return __e; }
+  T& operator[](size_type i) { return __b[i]; }
+  const T& operator[](size_type i) const { return __b[i]; }
+  T& at(size_type i) {
+    if (i >= size()) __ftl_gnu_vec_range("vector::at");
+    return __b[i];
+  }
+  const T& at(size_type i) const {
+    if (i >= size()) __ftl_gnu_vec_range("vector::at");
+    return __b[i];
+  }
+  T& front() { return *__b; }
+  const T& front() const { return *__b; }
+  T& back() { return __e[-1]; }
+  const T& back() const { return __e[-1]; }
+  void reserve(size_type n) {
+    if (n <= capacity()) return;
+    if (n > max_size()) __ftl_gnu_vec_length("vector::reserve");
+    T* p = (T*)__ftl_gnu_vec_new(n * sizeof(T));
+    size_type used = size();
+    for (size_type i = 0; i < used; ++i) p[i] = __b[i];
+    __release();
+    __b = p;
+    __e = p + used;
+    __c = p + n;
+  }
+  void resize(size_type n, T value = T()) {
+    if (n > size()) {
+      __grow(n - size());
+      while (size() < n) *__e++ = value;
+    } else __e = n ? __b + n : __b;
+  }
+  void push_back(T x) { __grow(1); *__e++ = x; }
+  void pop_back() { --__e; }
+  void clear() noexcept { __e = __b; }
+  T* insert(const T* pos, const T* first, const T* last) {
+    size_type n = first == last ? 0 : (size_type)(last-first);
+    size_type at = __b ? (size_type)(pos-__b) : 0;
+    if (!n) return __b ? __b + at : __b;
+    __grow(n);
+    for (size_type i = size(); i > at; --i) __b[i+n-1] = __b[i-1];
+    for (size_type i = 0; i < n; ++i) __b[at+i] = first[i];
+    __e += n;
+    return __b + at;
+  }
+  T* insert(const T* pos, initializer_list<T> init) { return insert(pos, init.begin(), init.end()); }
+  T* insert(const T* pos, T value) { return insert(pos, &value, &value + 1); }
+  T* erase(const T* first, const T* last) {
+    T* p = (T*)first;
+    if (first == last) return p;
+    T* q = p;
+    while (last != __e) *q++ = *last++;
+    __e = q;
+    return p;
+  }
+  T* erase(const T* pos) { return erase(pos, pos+1); }
+};

@@ -2103,7 +2103,9 @@ Expr* Parser::algorithm_call(StringView name, Vec<Expr*>& args, SrcLoc loc) {
         descending = is_hook(ct->name, HookId::lib_greater);
         comparator_is_less = is_hook(ct->name, HookId::lib_less);
     }
-    bool fast = !et->is_enum
+    // Native objects cannot pull in the standalone radix sort's allocator.
+    // Use the existing comparator-based template for numeric ranges.
+    bool fast = !et->is_enum && !(parse_setup.native_cxx && et->is_arith())
         && (et->kind == TypeKind::Int || et->kind == TypeKind::Long || et->kind == TypeKind::UInt || et->kind == TypeKind::ULong
             || (et->kind == TypeKind::Double && !lex_options.strict_std) || et->is_string());
     bool stable = name == "stable_sort";
@@ -2113,6 +2115,8 @@ Expr* Parser::algorithm_call(StringView name, Vec<Expr*>& args, SrcLoc loc) {
         if (args.size() > 2) a.push_back(args[2]);
         const char* fn = stable ? (args.size() > 2 ? "__ftl_stable_sort_cmp" : "__ftl_stable_sort_lt")
                                 : (args.size() > 2 ? "__ftl_sort_cmp" : "__ftl_sort_lt");
+        if (stable && parse_setup.native_cxx && et->is_arith())
+            fn = args.size() > 2 ? "__ftl_native_stable_cmp" : "__ftl_native_stable_lt";
         const Entry* e = lookup(interner().intern(fn));
         if (!e) fatal(loc, "sorting '{}' elements is not supported by FTLC yet", Types::display(et));
         return call_overload_set(e, a, nullptr, loc);
@@ -3542,9 +3546,15 @@ Expr* Parser::hooked_call(u32 sym, bool qualified, bool adl, SrcLoc loc) {
     bool sort = is_hook(sym, HookId::lib_sort) || is_hook(sym, HookId::lib_reverse);
     bool swap = is_hook(sym, HookId::lib_swap), invoke = is_hook(sym, HookId::lib_invoke);
     bool to_str = is_hook(sym, HookId::lib_to_string);
-    if (!(sort || swap || invoke || to_str) || after != Tok::LParen) return nullptr;
+    bool stable = parse_setup.native_cxx && interner().name(sym) == "stable_sort";
+    if (!(sort || stable || swap || invoke || to_str) || after != Tok::LParen) return nullptr;
     usize at = pos_, n_temps = temps_.size();
     auto a = call_args();
+    if (stable && (a.size() == 2 || a.size() == 3) && !(adl && adl_adds_own(sym, a))) {
+        Type* t = rvalue(a[0])->ty;
+        if (t->is_ptr() && t->base->is_arith() && same_type(t, rvalue(a[1])->ty))
+            return algorithm_call("stable_sort", a, loc);
+    }
     if (Expr* r = finish_hooked_call(sym, a, qualified, adl, loc)) return r;
     return back_out(at, n_temps);
 }
