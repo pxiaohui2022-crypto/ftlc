@@ -573,7 +573,14 @@ bool Parser::builtin_ttp_view(Type* at, TemplateDef** tt, Vec<Type*>& as) {
         aa.push_back(TArg{arg});
         return instantiate_class(td, std::move(aa));
     };
-    if (!at->is_string()) return false;
+    // The native ABI classes have private storage layouts but still denote
+    // standard template specializations, including their default arguments.
+    if (Type* elem = native_vector_element(at)) {
+        *tt = tmpl(hook(HookId::lib_vector));
+        as = {elem, inst("allocator", elem)};
+        return *tt && as[1];
+    }
+    if (!at->is_string() && !(at->is_struct() && at->sd && at->sd->gnu_string)) return false;
     *tt = tmpl(hook(HookId::lib_basic_string));
     TemplateDef* tr = hook_template(HookId::lib_char_traits);
     as = {char_type, tr ? instantiate_class(tr, {TArg{char_type, 0}}) : nullptr, inst("allocator", char_type)};

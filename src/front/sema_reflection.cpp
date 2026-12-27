@@ -158,7 +158,7 @@ Expr* Parser::reflection_operand() {
     // The runtime implements these two standard aliases as concrete classes.
     // Keep the alias reflection distinct from the canonical type seen in ^^T.
     if (!index && ns == qual_std && pos_ == start + last + 1 && type->is_struct() && type->sd
-        && (type->is_string() || type->sd->str_view)) {
+        && (type->is_string() || type->sd->gnu_string || type->sd->str_view)) {
         u32 sym = toks_[start + last].sym;
         for (; index < meta_aliases_.size(); ++index)
             if (meta_aliases_[index].first == sym && meta_aliases_[index].second == usize(qual_std)) break;
@@ -369,8 +369,8 @@ Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* res
         StructDef* sd = m.kind == MetaKind::Type && !m.index && t->is_struct() ? t->sd : nullptr;
         TemplateDef* td = sd ? (sd->spec_of ? sd->spec_of : sd->tmpl) : nullptr;
         Vec<Type*> builtin;
-        if (sd && t->is_string()) {
-            if (!builtin_ttp_view(t, &td, builtin)) fatal(loc, "missing template metadata for std::string");
+        if (sd && (t->is_string() || sd->gnu_string || native_vector_element(t))) {
+            if (!builtin_ttp_view(t, &td, builtin)) fatal(loc, "missing standard template metadata");
         } else if (sd && sd->str_view) {
             td = named_template("basic_string_view");
             TemplateDef* tr = hook_template(HookId::lib_char_traits);
@@ -442,7 +442,8 @@ Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* res
         else if (m.kind == MetaKind::Type && m.index) id = interner().name(meta_aliases_[m.index - 1].first);
         else if (f && f->name) id = interner().name(f->name);
         else if (enumerator) id = interner().name(enumerator->first);
-        else if (!b && t->is_struct() && t->sd && t->sd->name && !t->sd->tmpl && !t->sd->str_view && !t->is_string())
+        else if (!b && t->is_struct() && t->sd && t->sd->name && !t->sd->tmpl
+                 && !t->sd->str_view && !t->sd->gnu_string && !t->is_string())
             id = last_name(interner().name(t->sd->name));
         else if (!b && t->is_enum && enum_def(t) && !enum_def(t)->anon) id = last_name(enum_def(t)->key);
         if (name == "has_identifier") return pred(!id.empty());
