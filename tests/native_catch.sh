@@ -25,6 +25,15 @@ int again(int n) {
     try {return external(n);}
     catch (int& x) { ++x; throw x+1; }
 }
+int rethrow(int n) {
+    Guard outer{1};
+    try {Guard inner{2}; return external(n);}
+    catch (...) {Guard handler{3}; throw;}
+}
+int modify(int n) {
+    try {return external(n);}
+    catch(int& x) {x+=2; throw;}
+}
 int many(int n) {
     int v=0;
     try { v=external(n); } catch(int i) { v=i; }
@@ -42,6 +51,7 @@ cat > usecatch.cpp <<'EOF'
 #include <exception>
 #include <stdexcept>
 int guarded(int),own(int),all(int),again(int),many(int),local(int);
+int rethrow(int), modify(int);
 int dropped;
 struct Foreign { ~Foreign(){++dropped;} };
 int trace;
@@ -63,13 +73,18 @@ int main(){
  if(many(-1)!=44||many(1)!=45)return 12;
  trace=0;
  if(local(42)!=42||trace!=61)return 13;
- if(std::uncaught_exceptions()!=0)return 14;
+ trace=0;
+ try {rethrow(-4);return 14;}catch(const Foreign&){if(trace!=675||dropped!=1)return 15;}
+ if(dropped!=2)return 16;
+ try {modify(-1);return 17;}catch(int x){if(x!=42)return 18;}
+ if(std::uncaught_exceptions()!=0)return 19;
 }
 EOF
 for opt in -O0 -O3; do
     "$c" --native-link -fnative-cxx "$opt" -c catcher.cpp -o catcher.o
     nm -u catcher.o | grep -q __cxa_begin_catch
     nm -u catcher.o | grep -q __cxa_end_catch
+    nm -u catcher.o | grep -q __cxa_rethrow
     "$host" -shared -Wl,-z,text,--fatal-warnings catcher.o -o libcatcher.so
     "$host" -std=c++20 usecatch.cpp "$opt" -L. -lcatcher '-Wl,-rpath,$ORIGIN' -o run
     ./run

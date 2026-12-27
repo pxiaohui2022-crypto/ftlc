@@ -146,8 +146,16 @@ Expr* Parser::arm_cleanup(Expr* cleanup, usize mark, Expr* slot) {
 
 Expr* Parser::throw_expr(SrcLoc loc) {
     if (lex_options.native_object && !in_runtime()) {
-        if (is(Tok::Semi) || is(Tok::RParen) || is(Tok::Comma) || is(Tok::Colon))
-            fatal(loc, "--native-object: rethrow requires a native exception handler");
+        if (is(Tok::Semi) || is(Tok::RParen) || is(Tok::Comma) || is(Tok::Colon)) {
+            if (!fn_ || native_try_fn_ != fn_ || try_fn_ == fn_)
+                fatal(loc, "--native-object: rethrow requires a native exception handler");
+            // The active catch is itself a live cleanup. A real rethrow
+            // preserves the original exception object across this boundary.
+            Func* rethrow = internal_func(interner().intern("__cxa_rethrow"), void_type, {});
+            rethrow->extern_c = true;
+            rethrow->compiler_helper = false;
+            return call(rethrow, {}, loc);
+        }
         if (fn_ && fn_->strict_noexcept)
             fatal(loc, "--native-object: throwing inside noexcept requires a termination handler");
         // A direct construction of a standard diagnostic from a narrow
