@@ -35,6 +35,13 @@ template <class T> class __ftl_gnu_vector {
     for (unsigned long i = 0; i < n; ++i) __b[i] = p[i];
     __e = n ? __b + n : __b;
   }
+  T* __gap(unsigned long at, unsigned long n) {
+    if (!n) return __b ? __b + at : __b;
+    __grow(n);
+    for (unsigned long i = size(); i > at; --i) __b[i+n-1] = __b[i-1];
+    __e += n;
+    return __b + at;
+  }
 public:
   using value_type = T;
   using allocator_type = allocator<T>;
@@ -50,6 +57,8 @@ public:
   __ftl_gnu_vector() noexcept {}
   explicit __ftl_gnu_vector(size_type n) { resize(n); }
   __ftl_gnu_vector(size_type n, const T& value) { resize(n, value); }
+  template <class I> requires (is_same_v<I, T*> || is_same_v<I, const T*>)
+  __ftl_gnu_vector(I first, I last) { __copy(first, first == last ? 0 : (size_type)(last-first)); }
   __ftl_gnu_vector(initializer_list<T> init) { __copy(init.begin(), init.size()); }
   __ftl_gnu_vector(const __ftl_gnu_vector& o) { __copy(o.data(), o.size()); }
   __ftl_gnu_vector(__ftl_gnu_vector&& o) noexcept { __take(o); }
@@ -62,6 +71,30 @@ public:
     if (this != &o) { __release(); __take(o); }
     return *this;
   }
+  __ftl_gnu_vector& operator=(initializer_list<T> init) {
+    __copy(init.begin(), init.size());
+    return *this;
+  }
+  void swap(__ftl_gnu_vector& other) noexcept {
+    T* b = __b;
+    T* e = __e;
+    T* c = __c;
+    __b = other.__b;
+    __e = other.__e;
+    __c = other.__c;
+    other.__b = b;
+    other.__e = e;
+    other.__c = c;
+  }
+  // Take a scalar copy before reserve so the value can alias an element.
+  void assign(size_type n, T value) {
+    reserve(n);
+    for (size_type i = 0; i < n; ++i) __b[i] = value;
+    __e = n ? __b + n : __b;
+  }
+  template <class I> requires (is_same_v<I, T*> || is_same_v<I, const T*>)
+  void assign(I first, I last) { __copy(first, first == last ? 0 : (size_type)(last-first)); }
+  void assign(initializer_list<T> init) { __copy(init.begin(), init.size()); }
   size_type size() const noexcept { return __b ? (size_type)(__e - __b) : 0; }
   size_type capacity() const noexcept { return __b ? (size_type)(__c - __b) : 0; }
   size_type max_size() const noexcept { return (~0ul >> 1) / sizeof(T); }
@@ -76,6 +109,13 @@ public:
   const T* cend() const noexcept { return __e; }
   T& operator[](size_type i) { return __b[i]; }
   const T& operator[](size_type i) const { return __b[i]; }
+  bool operator==(const __ftl_gnu_vector& other) const {
+    if (size() != other.size()) return false;
+    for (size_type i=0; i<size(); ++i)
+      if (!(__b[i] == other.__b[i])) return false;
+    return true;
+  }
+  bool operator!=(const __ftl_gnu_vector& other) const { return !(*this == other); }
   T& at(size_type i) {
     if (i >= size()) __ftl_gnu_vec_range("vector::at");
     return __b[i];
@@ -106,20 +146,30 @@ public:
     } else __e = n ? __b + n : __b;
   }
   void push_back(T x) { __grow(1); *__e++ = x; }
+  T& emplace_back(T x = T()) { push_back(x); return back(); }
   void pop_back() { --__e; }
   void clear() noexcept { __e = __b; }
-  T* insert(const T* pos, const T* first, const T* last) {
+  // The shrink request is non-binding. Empty buffers can always be released.
+  void shrink_to_fit() noexcept { if (empty()) __release(); }
+  template <class I> requires (is_same_v<I, T*> || is_same_v<I, const T*>)
+  T* insert(const T* pos, I first, I last) {
     size_type n = first == last ? 0 : (size_type)(last-first);
     size_type at = __b ? (size_type)(pos-__b) : 0;
-    if (!n) return __b ? __b + at : __b;
-    __grow(n);
-    for (size_type i = size(); i > at; --i) __b[i+n-1] = __b[i-1];
-    for (size_type i = 0; i < n; ++i) __b[at+i] = first[i];
-    __e += n;
-    return __b + at;
+    bool local = n && __b && first >= __b && last <= __e;
+    size_type start = local ? (size_type)(first-__b) : 0;
+    T* p = __gap(at, n);
+    for (size_type i = 0; i < n; ++i)
+      p[i] = local ? __b[start+i+(start+i >= at ? n : 0)] : first[i];
+    return p;
+  }
+  T* insert(const T* pos, size_type n, T value) {
+    T* p = __gap(__b ? (size_type)(pos-__b) : 0, n);
+    for (size_type i = 0; i < n; ++i) p[i] = value;
+    return p;
   }
   T* insert(const T* pos, initializer_list<T> init) { return insert(pos, init.begin(), init.end()); }
-  T* insert(const T* pos, T value) { return insert(pos, &value, &value + 1); }
+  T* insert(const T* pos, T value) { return insert(pos, 1, value); }
+  T* emplace(const T* pos, T value = T()) { return insert(pos, value); }
   T* erase(const T* first, const T* last) {
     T* p = (T*)first;
     if (first == last) return p;
