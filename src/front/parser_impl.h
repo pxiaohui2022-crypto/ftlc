@@ -3121,6 +3121,13 @@ class Parser {
     bool class_ptr_catch(Type* thrown, Type* caught);
     bool catchable_base(Type* base, Type* derived);
     Expr* exc_cleanup() { return exc_destroys(exc_boundary_); }
+    void enable_native_cleanup(Func* callee);
+    bool native_unwind_context() const {
+        // A synthesized user constructor has no source tokens. Position
+        // zero alone would misidentify its body as a runtime definition.
+        return lex_options.native_object && fn_
+            && (!in_runtime() || (!pos_ && fn_->is_ctor && fn_->cls && fn_->cls->sd->user_class));
+    }
     Expr* exc_destroys(usize from, usize to = SIZE_MAX, usize* pieces = nullptr);
     Expr* arm_cleanup(Expr* cleanup, usize mark, Expr* slot = nullptr);
     Expr* exc_alloc(Var* p, Type* t, SrcLoc loc);
@@ -3446,11 +3453,15 @@ class Parser {
     void goto_destroys(GotoSite& g, const Vec<LiveObj>& at_label, const Vec<Var*>& label_vars);
     Vec<Var*> scope_vars(usize from = 0);
     bool bypass_ill_formed(Var* v, bool dtor);
+    bool track_construction(Type* t) const {
+        // The host allocator can throw even in a TU without try or throw.
+        return has_exc_ || (native_unwind_context() && native_owned_type(t));
+    }
     void track_constructed(Expr*& seq, Expr* obj, Type* t, SrcLoc loc, bool sub = false);
     Vec<usize> elem_temp_starts(const Vec<Expr*>& args, bool expansion = false);
     void first_temp(Expr* e, const UnorderedMap<Var*, usize>& at, usize& m);
     Expr* build_before_later_temps(usize later, Vec<usize>& starts, const Function<Expr*()>& build);
-    void calls_in(Expr* e, Vec<Expr*>& out);
+    void calls_in(Expr* e, Vec<Expr*>& out, bool native = false);
     void add_elem_cleanup(Expr* calls_of, usize mark, Expr* elem = nullptr);
     usize ctor_live_mark_ = SIZE_MAX;
     Vec<LiveObj> live_;

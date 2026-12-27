@@ -7,7 +7,7 @@ namespace Ftl {
 namespace {
 
 void Parser::track_constructed(Expr*& seq, Expr* obj, Type* t, SrcLoc loc, bool sub) {
-    if (!has_exc_ || !cxx() || !fn_) return;
+    if (!cxx() || !fn_ || !track_construction(t)) return;
     if (t->kind == TypeKind::Array) {
         Type* et = t->elem();
         if (!elem_needs_dtor(et) || !et->size || t->count <= 0) return;
@@ -69,19 +69,24 @@ Expr* Parser::build_before_later_temps(usize later, Vec<usize>& starts, const Fu
     return e;
 }
 
-void Parser::calls_in(Expr* e, Vec<Expr*>& out) {
+void Parser::calls_in(Expr* e, Vec<Expr*>& out, bool native) {
     if (!e) return;
-    if (e->kind == ExprKind::Call && e->b) out.push_back(e);
-    calls_in(e->a, out);
-    if (e->kind != ExprKind::Call) calls_in(e->b, out);
-    calls_in(e->third(), out);
-    for (Expr* x : e->cargs()) calls_in(x, out);
+    if (e->kind == ExprKind::Call && (e->b || (native && e->fn->method != S_dtor && native_throwing_call(e->fn))))
+        out.push_back(e);
+    calls_in(e->a, out, native);
+    if (e->kind != ExprKind::Call) calls_in(e->b, out, native);
+    calls_in(e->third(), out, native);
+    for (Expr* x : e->cargs()) calls_in(x, out, native);
 }
 
 void Parser::add_elem_cleanup(Expr* calls_of, usize mark, Expr* elem) {
     if (live_.size() <= mark) return;
     Vec<Expr*> calls;
-    calls_in(calls_of, calls);
+    // Expressions in a braced initializer are parsed before earlier
+    // subobjects become live. Even the first unwind edge in a function
+    // can therefore be discovered here, after parsing the call itself.
+    bool native = native_unwind_context() && !no_exc_check_ && !unevaluated();
+    calls_in(calls_of, calls, native);
     usize first = SIZE_MAX;
     if (elem && !temps_.empty()) {
         UnorderedMap<Var*, usize> at;
@@ -90,8 +95,10 @@ void Parser::add_elem_cleanup(Expr* calls_of, usize mark, Expr* elem) {
         if (first == SIZE_MAX) first = temps_.size();
     }
     for (Expr* c : calls) {
+        if (native && !c->b) c->b = exc_destroys(exc_boundary_, mark);
         Expr* slot = first && first != SIZE_MAX ? int_lit(0, int_type, c->loc) : nullptr;
         c->b = arm_cleanup(c->b, mark, slot);
+        if (native && native_throwing_call(c->fn)) enable_native_cleanup(c->fn);
         if (slot)
             for (usize k = exc_calls_.size(); k-- > 0;)
                 if (exc_calls_[k].call == c) {

@@ -232,6 +232,17 @@ bool Parser::c_const_result(const Func* f) {
     return contains(syms, f->name);
 }
 
+void Parser::enable_native_cleanup(Func* callee) {
+    if (!prog_.native_resume) {
+        Func* resume = internal_func(interner().intern("_Unwind_Resume"), void_type, {ptr(void_type)});
+        resume->extern_c = true;
+        resume->attrs |= FnAttr::NoReturn;
+        prog_.native_resume = resume;
+    }
+    fn_->attrs |= FnAttr::NoInline;
+    callee->attrs |= FnAttr::NoInline;
+}
+
 Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
     use(f);
     Expr* e = mk(ExprKind::Call, f->ty->base, loc);
@@ -241,20 +252,11 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
     if (exc_active_ && fn_ && !no_exc_check_ && !(f->strict_noexcept && !f->nx_defer && !has_coro_)
         && !(decltype_depth_ && no_odr_use_fn_ == fn_))
         e->b = exc_cleanup();
-    if (lex_options.native_object && cxx() && fn_ && !no_exc_check_ && !in_runtime() && !unevaluated()
+    if (native_unwind_context() && cxx() && !no_exc_check_ && !unevaluated()
         && f->method != S_dtor && (live_.size() > exc_boundary_ || try_fn_ == fn_)
         && native_throwing_call(f)) {
         if (!e->b) e->b = exc_cleanup();
-        if (e->b->kind != ExprKind::Int || try_fn_ == fn_) {
-            if (!prog_.native_resume) {
-                Func* resume = internal_func(interner().intern("_Unwind_Resume"), void_type, {ptr(void_type)});
-                resume->extern_c = true;
-                resume->attrs |= FnAttr::NoReturn;
-                prog_.native_resume = resume;
-            }
-            fn_->attrs |= FnAttr::NoInline;
-            f->attrs |= FnAttr::NoInline;
-        }
+        if (e->b->kind != ExprKind::Int || try_fn_ == fn_) enable_native_cleanup(f);
     }
     const auto& ps = f->ty->params;
     bool user = !f->runtime && !f->cls && f->loc.line && !args.empty() && !library_instance(f);

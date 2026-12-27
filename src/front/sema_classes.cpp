@@ -6642,7 +6642,7 @@ Expr* Parser::copy_into(Expr* dst, Expr* src, SrcLoc loc, bool construct, InitKi
     usize live_mark = live_.size();
     Vec<Pair<Expr*, bool>> done;
     auto copied = [&](Expr* part_obj, bool sub) {
-        if (!construct || !cxx() || !has_exc_) return;
+        if (!construct || !cxx() || !track_construction(cls)) return;
         Type* pt = part_obj->ty->elem();
         if (!trivial_copy(pt)) {
             for (auto& [d, dsub] : done) {
@@ -7308,7 +7308,7 @@ void Parser::method_body(Func* f, Vec<Var*>& params, Type* cls) {
         bool delegating = any_of(base_inits, [](const auto& b) { return !b.first; });
         if (delegating && base_inits.size() + inits.size() > 1)
             fatal(loc, "a delegating constructor's mem-initializer must be its only one");
-        track_members = cxx() && has_exc_ && (!delegating || full_dtor(cls));
+        track_members = cxx() && track_construction(cls) && (!delegating || full_dtor(cls));
         if (track_members) exc_boundary_ = live_mark;
         if (track_members && delegating) {
             Var* pv = new_temp(ptr(cls), loc);
