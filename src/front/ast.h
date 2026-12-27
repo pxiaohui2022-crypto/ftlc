@@ -844,4 +844,12 @@ bool trivially_copyable(Type* t);
 bool native_aggregate_type(Type* t);
 bool native_owned_type(Type* t);
 
+// A prelude method on a GNU container can enter the host allocator or
+// throw a standard exception. Its caller needs the same unwind edge as
+// for an ordinary external function, even though the method is private.
+inline bool native_throwing_call(const Func* f) {
+    if (f->strict_noexcept || (f->compiler_helper && !f->native_indirect)) return false;
+    return !f->runtime || (f->cls && !f->is_noexcept && native_owned_type(f->cls));
+}
+
 }

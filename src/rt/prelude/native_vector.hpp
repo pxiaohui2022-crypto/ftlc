@@ -107,8 +107,8 @@ public:
   const T* end() const noexcept { return __e; }
   const T* cbegin() const noexcept { return __b; }
   const T* cend() const noexcept { return __e; }
-  T& operator[](size_type i) { return __b[i]; }
-  const T& operator[](size_type i) const { return __b[i]; }
+  T& operator[](size_type i) noexcept { return __b[i]; }
+  const T& operator[](size_type i) const noexcept { return __b[i]; }
   bool operator==(const __ftl_gnu_vector& other) const {
     if (size() != other.size()) return false;
     for (size_type i=0; i<size(); ++i)
@@ -124,10 +124,10 @@ public:
     if (i >= size()) __ftl_gnu_vec_range("vector::at");
     return __b[i];
   }
-  T& front() { return *__b; }
-  const T& front() const { return *__b; }
-  T& back() { return __e[-1]; }
-  const T& back() const { return __e[-1]; }
+  T& front() noexcept { return *__b; }
+  const T& front() const noexcept { return *__b; }
+  T& back() noexcept { return __e[-1]; }
+  const T& back() const noexcept { return __e[-1]; }
   void reserve(size_type n) {
     if (n <= capacity()) return;
     if (n > max_size()) __ftl_gnu_vec_length("vector::reserve");

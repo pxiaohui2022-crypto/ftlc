@@ -815,6 +815,11 @@ class Lowerer {
             irf->exc_always = f->may_throw && (irf->attrs & FnAttr::NoReturn);
             if (f->may_throw) irf->attrs &= u16(~FnAttr::NoReturn);
         }
+        // The native landing pad is paired with a concrete call site.
+        // Runtime attributes normally come from the prelude image, which
+        // predates per-call exception analysis in the user translation unit.
+        if (opts_.native_object && f->runtime && (f->attrs & FnAttr::NoInline))
+            irf->attrs |= FnAttr::NoInline;
         return irf;
     }
     Function* func_of(Func* f) {
@@ -3259,8 +3264,7 @@ class Lowerer {
                 c->block = cur_;
                 cur_->insts.push_back(c);
                 if (opts_.native_object && prog_.native_resume && e->b && (native_try_ || e->b->kind != ExprKind::Int)
-                    && !e->fn->runtime && (!e->fn->compiler_helper || e->fn->native_indirect)
-                    && !e->fn->strict_noexcept && e->fn->method != S_dtor) {
+                    && e->fn->method != S_dtor && native_throwing_call(e->fn)) {
                     if (callee->reg_ret || e->ty->is_aggregate())
                         fatal(e->loc, "--native-object: aggregate return with exception cleanup is unsupported");
                     // A second result carries the exception pointer on an

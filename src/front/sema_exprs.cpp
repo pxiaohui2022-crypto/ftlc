@@ -242,8 +242,8 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
         && !(decltype_depth_ && no_odr_use_fn_ == fn_))
         e->b = exc_cleanup();
     if (lex_options.native_object && cxx() && fn_ && !no_exc_check_ && !in_runtime() && !unevaluated()
-        && !f->runtime && (!f->compiler_helper || f->native_indirect) && !f->strict_noexcept
-        && f->method != S_dtor && (live_.size() > exc_boundary_ || try_fn_ == fn_)) {
+        && f->method != S_dtor && (live_.size() > exc_boundary_ || try_fn_ == fn_)
+        && native_throwing_call(f)) {
         if (!e->b) e->b = exc_cleanup();
         if (e->b->kind != ExprKind::Int || try_fn_ == fn_) {
             if (!prog_.native_resume) {
