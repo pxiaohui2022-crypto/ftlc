@@ -66,7 +66,9 @@ Alternatively, place `--native-link` first to compile each C ABI source with FTL
 invoke the system `cc` driver for startup files and linking. This mode accepts a simple
 `int main()` or `int main(int, char**)` with the same runtime restrictions as the kernels.
 Use a native object built with `--native-object` or `--native-link -c`, never an ordinary
-FTLC source wrapper. Link inputs retain their order. No C++ standard library is added.
+FTLC source wrapper. Link inputs retain their order. With C++ sources, or
+`-fnative-cxx` or `-fmodules` for a link of existing objects, the driver
+adds the host libstdc++ and libm after the inputs.
 
 ```sh
 ftlc --native-link -shared -O3 kernel.cpp -Wl,-z,defs -o libkernel.so
@@ -91,9 +93,9 @@ fields, empty structs and alignment above 8 bytes are unsupported.
 Run `sh tests/native_aggregates.sh ./ftlc` for C and C++ examples.
 Function pointers with supported scalar signatures use native addresses, including
 in static callback tables. Run `sh tests/native_callback.sh ./build/stage1` for examples.
-Keep storage ownership and exceptions on the host. Apart from
-the supported `std::array` and `std::span` layouts below, keep C++ library objects and FTLC function IDs
-off this interface. Ordinary static storage with constant initializers,
+Native allocation calls use the host C heap. Match allocation and release
+families in both directions. Only the C++ library layouts described below
+are supported. FTLC function IDs must stay private. Ordinary static storage with constant initializers,
 zero-initialized arrays and data pointers is supported. Public data symbols use the GOT for
 inter-object reads and writes. Use matching layouts and declarations in all translation units.
 Avoid weak definitions, aliases and mutable inline variables.
@@ -126,6 +128,7 @@ through `__cxa_thread_atexit_impl`. All definitions must use the same layout.
 FTLC's private container layouts, throwing initialization and C-linkage inline
 functions are outside this subset. See `sh tests/native_inline_tls.sh ./ftlc`.
 
+Switches can use relative jump tables in position-independent code.
 Unsupported relocations, including absolute jump tables, fail
 at emission. This mode has no startup CPU check, so choose a compatible target ISA.
 Ordinary `-c` retains the original FTLC unit format. Link native objects with the host toolchain.
@@ -142,7 +145,7 @@ unsupported. Keep the same declarations in both
 translation units and use the host C++ driver when linking its runtime.
 
 Non-inline out-of-class definitions of ordinary methods also work for
-non-nested classes with naturally aligned scalar fields and no base classes
+non-nested classes with naturally aligned scalar or supported aggregate fields and no base classes
 or virtual functions. This includes static, const and ref-qualified methods.
 The caller owns the object and passes its address as the implicit `this`
 argument to non-static methods. Pointers and references to such classes
@@ -160,6 +163,8 @@ g++ -O3 main.cpp math.o -o run
 sh tests/native_cxx.sh ./ftlc
 sh tests/native_enums.sh ./ftlc
 sh tests/native_members.sh ./ftlc
+sh tests/native_aggregate_methods.sh ./ftlc
+sh tests/native_owned_methods.sh ./ftlc
 sh tests/native_lifetime.sh ./ftlc
 sh tests/native_stdarray.sh ./ftlc
 sh tests/native_span.sh ./ftlc
@@ -190,13 +195,27 @@ assignment from a string view preserve its full byte count. Comparisons,
 concatenation, find, rfind, substr, at and integer `std::to_string` are
 also available. Bounds errors use libstdc++ exceptions. C++ functions may
 exchange pointers and references to strings and simple records containing
-strings. C++ free functions can also pass and return strings by value,
-including naturally aligned records of strings and supported arithmetic
-fields with implicit constructors and destructors. The caller constructs
+strings. C++ functions and methods can also pass and return strings by value,
+including naturally aligned records of strings, supported vectors and arithmetic
+fields with implicit copy, move and destruction. The caller constructs
 and destroys the argument temporary and supplies storage for the result.
-Other string specializations and exception propagation through native
-FTLC frames are outside this interface. The standalone runtime retains
-its own ABI.
+Other string specializations are outside this interface. The standalone runtime
+retains its own ABI.
+
+Use `-fnative-cxx -fgnu-vector-abi` to exchange libstdc++ vectors of
+supported arithmetic types on this target. The layout has three pointers
+and uses the host allocation functions. Supported operations include
+copy and move, pointer ranges, indexing, checked access, growth, insert,
+erase, assign and swap. Avoid `vector<bool>`, nested vectors, custom allocators,
+debug iterators and types with non-trivial elements at this boundary.
+Compile all providers and consumers with matching ABI options.
+
+```sh
+ftlc --native-link -fnative-cxx -fgnu-string-abi -fgnu-vector-abi -O3 -c data.cpp -o data.o
+g++ -std=c++23 main.cpp data.o -o run
+sh tests/native_cxx_link.sh ./ftlc
+sh tests/native_vector_ranges.sh ./ftlc
+```
 
 Free functions can pass and return the same trivial structs by value.
 Classes with non-trivial or deleted copy/move constructors, explicit
@@ -209,10 +228,31 @@ Dynamic-extent `std::span<T>` of supported arithmetic types (including
 `const T`) uses the x86-64 libstdc++ pointer-then-count layout. Keep the
 backing storage alive while a caller or callee uses the span. Fixed extents
 and other span layouts are outside this subset.
-Keep other templates, member pointers, variadic functions,
-dynamic TLS initialization and exceptions off this boundary. Do not let an
-exception unwind through a native frame. This subset does not offer a
-compatible C++ standard library or the full Itanium ABI.
+Keep other templates, member pointers, variadic functions and host
+polymorphic objects off this boundary. This is a subset of the Itanium ABI.
+
+In native C++ mode, supported dynamically initialized function statics
+use the host C++ guard routines. Non-template inline C++ functions can
+share their local objects and guards across translation units. Keep
+initializers nonthrowing and avoid objects requiring static destruction.
+See `tests/native_static_guard.sh` and `tests/native_inline_tls.sh`.
+
+### Experimental native exception handling
+
+Linux x86-64 native objects use the GNU unwinder. A single handler can
+catch supported scalar types, standard exception references or `...`.
+Rethrow with `throw;`. A caught standard exception is opaque and supports
+direct `what()` calls. Direct throws support fundamental types and selected
+`<stdexcept>` types constructed from narrow literals or character pointers.
+Use `tests/native_exception.sh`, `tests/native_std_catch.sh`,
+`tests/native_container_unwind.sh` and `tests/native_partial_construction.sh`
+to check mixed-language unwind and destruction.
+
+Avoid nested try blocks, handler lists, function try blocks, user-defined
+exception types in typed handlers and aggregate results at calls needing
+an unwind edge. A `noexcept` function with a handler requires `catch (...)`.
+Do not allow exceptions to escape an OpenMP worker, a contract predicate
+or an initializer with no supported cleanup path.
 
 ### Native C++26 contracts
 
@@ -244,8 +284,8 @@ int main() {
 
 The supported forms are braced parallel blocks and parallel for loops with a
 declared int or named integral index up to 64 bits, literal or variable bounds
-representable by the index type, < or <=, and unit increment. Simple member upper
-bounds (including zero-argument accessors) and single assignment
+representable by the index type, < or <=, and a supported positive increment.
+Expression bounds, simple member upper bounds (including zero-argument accessors) and single assignment
 loop bodies are also accepted. Use `collapse(2)` with two directly nested
 rectangular loops using distinct indices. Their combined trip count must
 fit in an unsigned 64-bit integer. Use static, static with chunk size 1, or dynamic
@@ -257,7 +297,9 @@ integer or variable), and scalar reductions using +, |, min or max. Other variab
 are shared by reference.
 At the top level of a parallel block, for (static or static,1), single (executed
 by thread zero) and barrier are supported. Both worksharing constructs include
-an implicit barrier. Other nested directives, nowait, offload, exceptions and
+an implicit barrier. Unnamed critical sections, structured conditionals and
+returns local to lambda bodies are covered by `tests/native_omp_control.sh`.
+Other nested directives, nowait, offload, escaping exceptions and
 nonlocal jumps are outside this subset. Use only well-formed structured blocks.
 There is no OpenMP conformance claim. A direct printf call with supported scalar
 arguments can use the host libc. Other variadic and FTLC runtime calls remain restricted.
@@ -301,12 +343,30 @@ dependents after a change to an imported interface. An explicit `-MD -MF`
 dependency file lists the interfaces read during compilation.
 
 The experimental subset includes primary interfaces, partitions, implementation
-units and re-exports. It is limited by the native C++ ABI above. Header units,
-dynamic initialization, full two-phase lookup, arbitrary declarations from a
-global module fragment, cross-module overload resolution and the GCC module
-mapper are outside this subset. Run `sh tests/native_modules.sh ./ftlc g++-16`,
+units and re-exports. It merges visible namespace overloads and preserves
+global fragment ownership when replaying imported declarations. Rebuild
+older interfaces before use. Arbitrary cross-module ODR checks, module
+dynamic initialization, full two-phase lookup and the GCC module mapper
+are outside this subset. Run `sh tests/native_modules.sh ./ftlc g++-16`,
 `CXX=g++-16 sh tests/native_modules_abi.sh ./ftlc` and
 `sh tests/native_module_cache.sh ./ftlc` for independent examples.
+
+### User header units
+
+```sh
+printf '#define N 42\ninline int answer() { return N; }\n' > numbers.hpp
+printf 'import "numbers.hpp";\nint main() { return answer() != N; }\n' > user.cpp
+ftlc -std=c++26 -fmodules -fmodule-header -x c++-header numbers.hpp
+ftlc -std=c++26 -fmodules user.cpp -o user
+./user
+```
+
+Import the precompiled user header in an ordinary translation unit.
+Its exported macro state becomes visible at the import. Use matching
+interface options and rebuild the header unit after a dependency changes.
+Nested imports, named-module re-exports of header units, builtin system
+headers and non-inline function definitions are outside this subset.
+See `tests/native_header_units.sh`.
 
 ## C++26 reflection and expansion statements
 
@@ -318,9 +378,13 @@ selected class template arguments. Splice a type with `typename [:info:]`
 or access a field with `object.[:field:]`. Layout results describe FTLC's
 types, including its own standard library.
 
-Expansion statements support arrays, pairs, tuples, selected constant lists
-and reflection sequences. General iterator ranges, arbitrary tuple-like
-customizations, annotations and code injection are outside this subset.
+Expansion statements support arrays, pairs, tuples, selected constant lists,
+reflection sequences and custom tuple-like types with member or ADL `get`.
+For supported iterator ranges, the iteration count must be a constant
+expression of at most 1048576 steps. Iterators and sentinels must have
+trivial destruction. Annotations and code injection remain outside the subset.
+See `tests/expansion_custom.sh` and `tests/reflection_context.sh` for
+examples including standalone `consteval` blocks.
 See `tests/expansion_statement.sh`, `tests/reflection.sh`,
 `tests/reflection_consteval.sh` and `tests/reflection_templates.sh`.
 
