@@ -20,6 +20,7 @@ struct Checked {
     consteval { if (^^Record == ^^int) throw 3; }
 };
 consteval bool same(std::meta::info a, std::meta::info b) { return a == b; }
+template<class T> constexpr bool is_int() { return ^^T == ^^int; }
 constexpr bool other = ^^Record != ^^int;
 static_assert(other && same(^^int, ^^int));
 int main() {
@@ -27,7 +28,9 @@ int main() {
     consteval { if (local != 3) throw 4; return; }
     constexpr auto type = ^^Record;
     bool folded = type == ^^Record;
-    if (!folded || !same(type, ^^Record)) return 1;
+    auto real = (type == ^^Record) ? 1.0 : 0.0;
+    if consteval { return type != ^^Record; }
+    if (!folded || !same(type, ^^Record) || !is_int<int>() || real != 1.0) return 1;
     static constexpr int digits[] = {1, 2};
     constexpr auto& ref = digits;
     constexpr auto pair = std::tuple{3, 4};
@@ -61,6 +64,7 @@ reject 'void f() { bool b = false; b = ^^int == ^^int; }'
 reject 'consteval { int n = 4; if (n != 3) throw 1; }'
 reject 'int n; consteval { ++n; }'
 reject 'void f(int n) { consteval { if (n) throw 1; } }'
+reject 'void f() { constexpr int a[] = {1, 2}; consteval { if (a[1] != 2) throw 0; } }'
 reject 'void f() { constexpr int a[] = {1, 2}; template for (constexpr auto i : a) {} }'
 reject 'void f() { constexpr auto a = std::array{1, 2}; template for (constexpr auto i : a) {} }'
 reject 'void f() { constexpr auto a = std::tuple{1, 2}; template for (constexpr auto i : a) {} }'

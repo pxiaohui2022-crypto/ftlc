@@ -1714,7 +1714,7 @@ Expr* Parser::binary_class_operands(ExprKind op, Expr*& l, Expr*& r, SrcLoc loc)
 }
 
 Expr* Parser::binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
-    if (meta_info_ && Types::unqual(l->ty) == meta_info_ && Types::unqual(r->ty) == meta_info_) {
+    if (meta_info_ && !consteval_depth_ && Types::unqual(l->ty) == meta_info_ && Types::unqual(r->ty) == meta_info_) {
         if (op != ExprKind::Eq && op != ExprKind::Ne)
             fatal(loc, "invalid operator for std::meta::info");
         // Delay folding until the enclosing context is known. Reducing this

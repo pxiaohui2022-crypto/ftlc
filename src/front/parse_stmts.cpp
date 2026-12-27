@@ -2721,7 +2721,7 @@ void Parser::finish_local(const LocalDeclarator& ld) {
                 v->data.assign(reinterpret_cast<u8*>(l.data()), reinterpret_cast<u8*>(l.data() + l.size()));
                 v->const_agg = true;
             }
-            if (ds.is_constexpr && checked && ty->is_float() && checked->kind != ExprKind::InitList) {
+            if (checked && ty->is_float() && checked->kind != ExprKind::InitList && (ds.is_constexpr || runtime_reflection(checked))) {
                 f64 dv;
                 if (const_eval_float(cast(checked, ty), &dv)) {
                     v->data.resize(ty->size > 8 && !x87_ld() ? ty->size : 8);
@@ -2731,13 +2731,15 @@ void Parser::finish_local(const LocalDeclarator& ld) {
                     } else {
                         std::memcpy(v->data.data(), &dv, 8);
                     }
-                    v->const_agg = true;
+                    v->const_agg = ds.is_constexpr;
                     checked = mk(ExprKind::Float, ty, dloc);
                     checked->fval = ty->size == 4 ? f32_as_f64(f32_value(dv)) : dv;
-                    if (ty->size <= 8 || !x87_ld())
+                    if (ds.is_constexpr && (ty->size <= 8 || !x87_ld()))
                         constexpr_image_of_[v] = constant_object(
                             ty, Vec<u8>(v->data.begin(), v->data.begin() + ty->size), {}, dloc
                         );
+                } else if (!ds.is_constexpr) {
+                    fatal(dloc, "reflection requires a constant expression");
                 } else {
                     constexpr_failed(name, dloc);
                 }
@@ -3289,7 +3291,14 @@ Stmt* Parser::return_stmt(SrcLoc loc) {
     }
     usize e_from = pos_;
     Expr* e = is(Tok::Semi) ? nullptr : is(Tok::LBrace) && cxx() ? initializer() : expression();
-    if (runtime_reflection(e)) fatal(loc, "reflection requires a constant-evaluated context");
+    if (runtime_reflection(e)) {
+        if (fn_->tmpl_inst && fn_->constexpr_kind == 2) {
+            fn_->constexpr_kind = 3;
+            escalated_.insert(fn_);
+            i64 value;
+            if (e->ty->is_integer() && const_eval(e, &value)) e = int_lit(value, e->ty, loc);
+        } else fatal(loc, "reflection requires a constant-evaluated context");
+    }
     ref_return_ctx_ = saved_ref;
     if (no_odr_use_fn_ == fn_) {
         expect(Tok::Semi);

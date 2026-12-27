@@ -62,7 +62,8 @@ Expr* Parser::use_var(Var* v, SrcLoc loc) {
         e->lv_comma = true;
         return e;
     }
-    if (consteval_block_fn_ && fn_ == consteval_block_fn_ && !v->global && !v->const_init && !v->const_agg
+    if (consteval_block_fn_ && fn_ == consteval_block_fn_ && !v->global && !v->const_init
+        && !(v->const_agg && v->ty->is_scalar())
         && !unevaluated() && !owns_var(fn_, v))
         fatal(loc, "'{}' is not captured by the consteval block", interner().name(v->name));
     if (v->outer_auto && !unevaluated() && fn_ != requires_fn_) [[unlikely]] outer_auto_use(v, loc);
