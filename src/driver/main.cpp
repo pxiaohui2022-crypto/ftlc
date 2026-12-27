@@ -248,6 +248,7 @@ struct Options {
     u32 quote_count = 0;
     u32 system_from = 0;
     bool modules = false;
+    bool header_unit = false;
     bool level_default = false;
     bool deps_only = false;
     Lang lang = Lang::ByExtension;
@@ -449,6 +450,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-fcontracts\tC++26 contracts (experimental)\n"
      "-freflection\tExperimental C++26 type, member and enumerator reflection\n"
      "-fmodules\tbuild or import named C++ modules (x86-64 Linux)\n"
+     "-fmodule-header\tbuild a C++ header unit for import (experimental)\n"
      "-fmodules-cache-path=DIR\tstore and find FTLC module interfaces in DIR\n"
      "-fmodule-output=FILE\twrite a compiled interface to FILE\n"
      "-fmodule-file=NAME=FILE\tuse FILE for named module NAME\n"
@@ -959,6 +961,7 @@ Options parse_args(int argc, char** argv) {
         else if (a.starts_with("-fdeps-file=")) o.p1689_file = a.substr(12);
         else if (a.starts_with("-fdeps-target=")) o.p1689_target = a.substr(14);
         else if (a == "-fmodules") o.modules = true;
+        else if (a == "-fmodule-header") o.header_unit = o.modules = true;
         else if (a.starts_with("-fmodule-output=")) {
             if (a.size() == 16 || !o.module_output.empty()) option_error("expected a single -fmodule-output=FILE");
             o.module_output = a.substr(16);
@@ -1276,6 +1279,18 @@ Options parse_args(int argc, char** argv) {
             option_error("unrecognized command-line option '%s'", a.c_str());
         }
         else o.inputs.push_back(argv[i]), o.input_langs.push_back(o.lang);
+    }
+    if (o.header_unit) {
+        if (o.inputs.size() != 1 || o.preprocess || o.native_object || o.assembly || o.syntax_only)
+            option_error("-fmodule-header requires a single C++ header input");
+        if (o.input_langs[0] == Options::Lang::ByExtension) o.input_langs[0] = Options::Lang::Cxx;
+        if (o.output_set) {
+            if (!o.module_output.empty()) option_error("specify only one of -o and -fmodule-output");
+            o.module_output = o.output;
+            o.output.clear();
+            o.output_set = false;
+        }
+        o.syntax_only = true;
     }
     if (o.modules && !o.preprocess && !o.native_object && !o.syntax_only)
         option_error("-fmodules requires the native driver");
@@ -3181,6 +3196,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     NativeModules modules{opt, deps};
     if (opt.modules && !opt.preprocess) {
         if (!cxx) fatal("-fmodules requires C++");
+        if (opt.header_unit) lx.header_first_line = 1 + u32(std::ranges::count(opt.predefs, '\n'));
+        lx.import_header = [](void* arg, StringView name, bool angle, StringView file, SrcLoc at) {
+            return static_cast<NativeModules*>(arg)->import_header(name, angle, file, at);
+        };
         lx.preprocessed = [](void* arg, LexResult& l, usize base) {
             static_cast<NativeModules*>(arg)->process(l, base);
             return false;
@@ -3317,6 +3336,16 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                    object);
     };
     if (opt.syntax_only) {
+        if (opt.header_unit) {
+            modules.publish();
+            if (opt.deps) {
+                String out = modules.output_path();
+                write_deps((opt.dep_target.empty() ? make_quote(out) : opt.dep_target) + ": " + make_quote(opt.input),
+                           deps, out);
+            }
+            diag_summary();
+            return 0;
+        }
         if (opt.deps && object) object_deps();
         diag_summary();
         return 0;
@@ -3984,6 +4013,7 @@ int main_on_large_stack(int argc, char** argv) {
         StringView a(argv[i]);
         if (a == "--") break;
         if (a == "-fmodules") named_modules = true;
+        if (a == "-fmodule-header") frontend_only = true;
         if (a == "--native-object" || a == "-E" || a == "-M" || a == "-MM" || a == "-fsyntax-only")
             frontend_only = true;
         if (takes_value(a)) ++i;

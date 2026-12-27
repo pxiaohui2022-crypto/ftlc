@@ -288,6 +288,11 @@ struct LexResult {
     void* providers_arg = nullptr;
     bool (*preprocessed)(void*, LexResult&, usize) = nullptr;
     void* preprocessed_arg = nullptr;
+    // Named module declarations are handled after preprocessing. Header
+    // units also contribute macro definitions at their import directive.
+    String (*import_header)(void*, StringView, bool, StringView, SrcLoc) = nullptr;
+    u32 header_first_line = 0;
+    UnorderedSet<u32> header_macros;
     Shared<void> final_macros;
     const Vec<const Plugin::Plugin*>* scoped_plugins = nullptr;
     Vec<Pair<u32, const Plugin::Plugin*>> support_given;

@@ -1213,6 +1213,7 @@ struct Preprocessor {
         if (in.size() > macros.size()) {
             use_filter = true;
             macros.for_each_name([&](u32 sym) { note_macro(sym); });
+            if (lx.import_header) note_macro(interner().intern("import"));
             note_builtin(sym_line);
             note_builtin(sym_file);
             for (u32 b : builtin_syms) note_builtin(b);
@@ -2489,6 +2490,8 @@ struct Preprocessor {
                         return false;
                 return true;
             };
+            if (old && !same() && importing_header)
+                fatal(loc, "conflicting macro '{}' imported from header unit", interner().name(name));
             if (old && !same() && !map_file(loc.line).starts_with("/usr/")) {
                 Diagnostic g;
                 g.loc = loc;
@@ -2633,6 +2636,8 @@ struct Preprocessor {
                 }
             if (strict_directives) [[unlikely]]
                 redefinition_check(name_loc, name, m);
+            if (lx.header_first_line && name_loc.line >= lx.header_first_line)
+                lx.header_macros.insert(name);
             unit_change(name);
             if (share) note_define(name), m.serial = ++macro_serial;
             macros[name] = std::move(m);
@@ -3594,10 +3599,55 @@ struct Preprocessor {
             if (name_sym((*dst)[k]) != ~0u) (*dst)[k].suffix &= u8(~SufPainted);
         painted = false;
     }
+    bool importing_header = false;
+    bool import_header() {
+        const Token& start = in[i];
+        usize end = i+1;
+        bool angle = in[end].kind == Tok::Lt;
+        String name;
+        if (angle) {
+            for (++end; in[end].kind != Tok::Gt; ++end) {
+                if (in[end].kind == Tok::Eof || in[end].line_start) return false;
+                name += spell(in[end]);
+            }
+        } else if (in[end].kind == Tok::StrLit) name = lx.strings[in[end].str];
+        else return false;
+        if (in[++end].kind != Tok::Semi) fatal(start.loc(), "expected ';' after header import");
+        String defs = lx.import_header(lx.preprocessed_arg, name, angle, map_file(start.line), start.loc());
+        dst->push_back(start);
+        dst->push_back(in[end]);
+        i = end+1;
+        if (defs.empty()) return true;
+        // Replay only the unit's final #defines. Its declarations were
+        // already preprocessed independently and must never expand again.
+        Vec<Token> raw;
+        RawLexer lexer(defs, lx, raw);
+        lexer.line = start.line;
+        lexer.run();
+        TokenSpan saved = in;
+        usize resume = i;
+        in = TokenSpan(raw);
+        importing_header = true;
+        i = 0;
+        while (in[i].kind != Tok::Eof) {
+            if (in[i].kind != Tok::Hash || in[i+1].kind != Tok::Ident || interner().name(in[i+1].sym) != "define")
+                fatal(start.loc(), "invalid header unit macro record");
+            directive();
+        }
+        importing_header = false;
+        in = saved;
+        i = resume;
+        return true;
+    }
     template <bool Kw>
     bool run_tokens() {
         while (in[i].kind != Tok::Eof) {
             const Token& t = in[i];
+            if (lx.import_header && t.kind == Tok::Ident && t.line_start && interner().name(t.sym) == "import"
+                && import_header()) {
+                if (!Kw && kw_macros) return false;
+                continue;
+            }
             if (t.kind == Tok::Hash && t.line_start) {
                 space_next = false;
                 directive();

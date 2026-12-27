@@ -614,6 +614,7 @@ String macro_definitions(LexResult& lx) {
     MacroTable& table = *std::static_pointer_cast<MacroTable>(lx.final_macros);
     Vec<Pair<StringView, const Macro*>> ms;
     for (const auto& [sym, m] : table.all()) {
+        if (lx.header_first_line && !lx.header_macros.contains(sym)) continue;
         StringView n = interner().name(sym);
         if (n != "keyword macros") ms.push_back({n, &m});
     }
@@ -784,7 +785,7 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
     if (!out.plugin_uses.empty()) prepend_support(out, raw);
     TokenSpan in =
         store.empty() ? TokenSpan(raw) : TokenSpan(reinterpret_cast<const Token*>(store.data()), store.size());
-    bool has_directives = !out.includes.empty() || lex_options.unit_langs;
+    bool has_directives = !out.includes.empty() || lex_options.unit_langs || out.import_header;
     static const u32 sym_line = interner().intern("__LINE__");
     for (usize k = 0; k < in.size() && !has_directives; ++k) {
         const Token& t = in[k];
