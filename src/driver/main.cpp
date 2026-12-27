@@ -3490,10 +3490,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             }
             // Objects and DSOs must use the host allocation family in both
             // directions. Never pair the standalone heap with glibc free.
-            bool heap = f->c_runtime && !f->user_def && !f->ns && !f->method
+            bool host_libc = f->c_runtime && !f->user_def && !f->ns && !f->method
                 && (name == "malloc" || name == "calloc" || name == "realloc" || name == "free"
-                    || name == "aligned_alloc" || name == "posix_memalign" || name == "malloc_usable_size");
-            if (heap || name == "memset" || name == "memcpy" || name == "memmove" || name == "memcmp"
+                    || name == "aligned_alloc" || name == "posix_memalign" || name == "malloc_usable_size"
+                    || name == "strlen");
+            if (host_libc || name == "memset" || name == "memcpy" || name == "memmove" || name == "memcmp"
                 || name == "qsort" || name == "bsearch" || name == "atexit" || native_math(f, name)) {
                 f->body = nullptr;
                 f->extern_c = true;

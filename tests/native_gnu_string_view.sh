@@ -11,6 +11,7 @@ cat >api.cpp <<'EOF'
 #include <string_view>
 using V=std::string_view;
 using S=std::string;
+unsigned long c_length(const char* p) { return V(p).size(); }
 S from_view(const char* p, unsigned long n) { V v(p,n); return S(v); }
 S empty_view() {return S(V{});}
 S temp_view(const char* p, unsigned long n) {return S(V(p,n));}
@@ -34,6 +35,7 @@ cat >host.cpp <<'EOF'
 #include <cassert>
 #include <string>
 using S=std::string;
+unsigned long c_length(const char*);
 S empty_view();
 S from_view(const char*,unsigned long);
 S temp_view(const char*,unsigned long);
@@ -44,6 +46,7 @@ int main() {
     for (unsigned n: {0,1,14,15,16,17,31,4096}) {
         S a(n,'q');
         if (n>2) a[2]=0;
+        assert(c_length(a.c_str())==(n>2 ? 2 : n));
         S b=from_view(a.data(),n);
         assert(b==a && b.data()!=a.data());
         assert(temp_view(a.data(),n)==a);
