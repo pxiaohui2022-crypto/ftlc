@@ -59,6 +59,14 @@ public:
   __ftl_gnu_vector(size_type n, const T& value) { resize(n, value); }
   template <class I> requires (is_same_v<I, T*> || is_same_v<I, const T*>)
   __ftl_gnu_vector(I first, I last) { __copy(first, first == last ? 0 : (size_type)(last-first)); }
+  template <class I> requires (!is_same_v<I, T*> && !is_same_v<I, const T*> && requires(I i) { *i; ++i; i != i; })
+  __ftl_gnu_vector(I first, I last) {
+    // An input iterator can be single-pass. Let a complete object own the
+    // allocation until all iterator operations and conversions succeed.
+    __ftl_gnu_vector tmp;
+    for (; first != last; ++first) tmp.push_back(*first);
+    __take(tmp);
+  }
   __ftl_gnu_vector(initializer_list<T> init) { __copy(init.begin(), init.size()); }
   __ftl_gnu_vector(const __ftl_gnu_vector& o) { __copy(o.data(), o.size()); }
   __ftl_gnu_vector(__ftl_gnu_vector&& o) noexcept { __take(o); }
@@ -94,6 +102,11 @@ public:
   }
   template <class I> requires (is_same_v<I, T*> || is_same_v<I, const T*>)
   void assign(I first, I last) { __copy(first, first == last ? 0 : (size_type)(last-first)); }
+  template <class I> requires (!is_same_v<I, T*> && !is_same_v<I, const T*> && requires(I i) { *i; ++i; i != i; })
+  void assign(I first, I last) {
+    __ftl_gnu_vector tmp(first, last);
+    swap(tmp);
+  }
   void assign(initializer_list<T> init) { __copy(init.begin(), init.size()); }
   size_type size() const noexcept { return __b ? (size_type)(__e - __b) : 0; }
   size_type capacity() const noexcept { return __b ? (size_type)(__c - __b) : 0; }
@@ -161,6 +174,11 @@ public:
     for (size_type i = 0; i < n; ++i)
       p[i] = local ? __b[start+i+(start+i >= at ? n : 0)] : first[i];
     return p;
+  }
+  template <class I> requires (!is_same_v<I, T*> && !is_same_v<I, const T*> && requires(I i) { *i; ++i; i != i; })
+  T* insert(const T* pos, I first, I last) {
+    __ftl_gnu_vector tmp(first, last);
+    return insert(pos, tmp.begin(), tmp.end());
   }
   T* insert(const T* pos, size_type n, T value) {
     T* p = __gap(__b ? (size_type)(pos-__b) : 0, n);

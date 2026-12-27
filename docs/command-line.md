@@ -206,8 +206,10 @@ retains its own ABI.
 Use `-fnative-cxx -fgnu-vector-abi` to exchange libstdc++ vectors of
 supported arithmetic types on this target. The layout has three pointers
 and uses the host allocation functions. Supported operations include
-copy and move, pointer ranges, indexing, checked access, growth, insert,
-erase, assign and swap. Avoid `vector<bool>`, nested vectors, custom allocators,
+copy and move, indexing, checked access, growth, insert, erase, assign and
+swap. Range construction, assign and insert accept pointer pairs and
+single-pass input iterators with values convertible to the element type.
+Avoid `vector<bool>`, nested vectors, custom allocators,
 debug iterators and types with non-trivial elements at this boundary.
 Compile all providers and consumers with matching ABI options.
 

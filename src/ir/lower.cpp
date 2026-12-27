@@ -573,6 +573,17 @@ class Lowerer {
                     }
                 }
         mod.main = prog.main ? LowerShared::node_of(prog.main).irf : nullptr;
+        // Precompiled runtime bodies can acquire native landing pads only
+        // during lowering. Preserve these call sites through inlining too.
+        if (opts.native_object && prog.native_resume)
+            for (Function* f : mod.funcs)
+                if (f->has_call_hi)
+                    for (Block* b : f->blocks)
+                        for (Inst* i : b->insts)
+                            if (i->op == Op::CallHi && i->imm) {
+                                f->attrs |= FnAttr::NoInline;
+                                i->ops[0]->callee->attrs |= FnAttr::NoInline;
+                            }
         if (opts.native_object)
             for (Func* f : prog.roots) {
                 Function* fn = LowerShared::node_of(f).irf;
