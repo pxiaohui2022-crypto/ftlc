@@ -448,6 +448,11 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
                 sym = text_sym;
                 addend += r.func->text_pos;
             }
+        } else if (r.kind == RelocKind::Rel32 && !r.is_string && m.native_workers.contains(r.index)) {
+            const auto* worker = m.native_workers.at(r.index);
+            if (worker->text_pos < 0) fatal("missing OpenMP worker");
+            sym = text_sym;
+            addend += worker->text_pos;
         } else if (r.kind == RelocKind::Rel32 && r.is_string) {
             auto [it, fresh] = offsets.try_emplace(~r.index, i64(ro.size()));
             if (fresh) {

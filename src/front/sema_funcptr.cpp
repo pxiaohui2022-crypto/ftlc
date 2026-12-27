@@ -112,6 +112,17 @@ Expr* Parser::func_address(Func* f, SrcLoc loc) {
     Type* vt = visible_func_type(f);
     if (fn_ && (no_odr_use_fn_ == fn_ || requires_fn_ == fn_) && !func_ids_.contains(f))
         return int_lit(-1, ptr(vt), loc);
+    // Only the compiler's outlined worker is callable by a host runtime.
+    // Use an address operand that the ELF writer binds to its local text.
+    if (lex_options.native_omp && fn_ && fn_->tmpl_inst && f->tmpl_inst && !in_runtime()
+        && interner().name(fn_->name).starts_with("__ftl_omp_run") && vt->base == void_type
+        && vt->params.size() == 1 && vt->params[0]->kind == TypeKind::Ptr && vt->params[0]->base == void_type
+        && interner().name(f->name).starts_with("__ftl_omp_worker")) {
+        use(f);
+        Var* address = new_global("__ftl_worker." + std::to_string(global_serial_++), int_type);
+        prog_.native_workers.push_back({f, address});
+        return cast(addr_of(var_ref(address, loc)), ptr(vt));
+    }
     if (lex_options.native_object && !in_runtime())
         fatal(loc, "--native-object: function addresses use FTLC dispatch IDs, not host pointers");
     if (f->runtime && !in_runtime())

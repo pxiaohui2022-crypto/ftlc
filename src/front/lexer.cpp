@@ -724,6 +724,8 @@ static bool splice_text(StringView src, String& out) {
     return true;
 }
 
+#include "front/native_omp.cpp"
+
 void lex(StringView src, LexResult& out, bool lazy_bodies,
          void (*before_output)(void*, const Token*, usize, LexResult&), void* hook_arg) {
     bool keep_raw = src.data() == diag_source_all().data()
@@ -853,6 +855,7 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
     } else {
         out.tokens.insert(out.tokens.end(), in.p, in.p + in.size());
     }
+    if (lex_options.native_omp && !lazy_bodies) expand_omp(out, base);
     if (out.providers && lex_options.cxx && (interner().find("__import") >= 0 || interner().find("__import_type") >= 0))
         out.providers(out.providers_arg, out, base);
     if (out.preprocessed && out.preprocessed(out.preprocessed_arg, out, base)) return;

@@ -416,6 +416,7 @@ class Lowerer {
             Lowerer l(sh, top);
             if (prog.main) l.func_of(prog.main);
             for (Func* r : prog.roots) l.func_of(r);
+            for (auto [f, v] : prog.native_workers) mod.native_workers.emplace(v->id, l.func_of(f));
         }
         for (usize done = 0; done < sh.created.size();) {
             Vec<Func*> wave(sh.created.begin() + done, sh.created.end());

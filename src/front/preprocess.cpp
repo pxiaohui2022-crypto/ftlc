@@ -2691,8 +2691,20 @@ struct Preprocessor {
             skip_line();
         } else if (d == "pragma") {
             if (lex_options.native_object && !at_line_end() && in[i].kind == Tok::Ident
-                && interner().name(in[i].sym) == "omp")
-                fatal(loc, "--native-object: compile OpenMP directives in the host translation unit");
+                && interner().name(in[i].sym) == "omp") {
+                if (!lex_options.native_omp)
+                    fatal(loc, "--native-object: compile OpenMP directives in the host translation unit");
+                Token marker = in[i++];
+                marker.sym = interner().intern("__ftl.omp.begin");
+                Vec<Token> clause;
+                while (!at_line_end()) clause.push_back(in[i++]);
+                Vec<Token> expanded = expand_tokens(clause);
+                dst->push_back(marker);
+                dst->insert(dst->end(), expanded.begin(), expanded.end());
+                marker.sym = interner().intern("__ftl.omp.end");
+                dst->push_back(marker);
+                return;
+            }
             static const u32 sym_once = interner().intern("once");
             if (program_files && !at_line_end() && in[i].kind == Tok::Ident && in[i].sym == sym_once)
                 once[program_files->id[cur_file]] = 1;

@@ -266,6 +266,7 @@ struct Options {
     bool dump_macros = false;
     bool assembly = false;
     bool native_object = false;
+    bool native_omp = false;
     bool output_set = false;
     bool deps = false;
     bool user_deps = false;
@@ -399,6 +400,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-S\twrite an assembly listing (.s)\n"
      "--native-object\twrite an x86-64 Linux ELF object for C ABI kernels\n"
      "--native-link\tcompile C ABI sources with FTLC and link native inputs using system cc (first option)\n"
+     "  -fopenmp\tenable a subset of C++ parallel and parallel for in the native modes\n"
      "-g\tadd debug information (-O0 unless -O is given)\n"
      "-E\tpreprocess only, to standard output\n"
      "-P\twith -E: no line markers\n"
@@ -1051,6 +1053,9 @@ Options parse_args(int argc, char** argv) {
             usize n = a[10] == 'g' ? 18 : 13;
             if (a.size() > n && a[n] != '=') option_error("unrecognized command-line option '%s'", a.c_str());
             o.profile = a.size() > n ? a.substr(n + 1) : String();
+        } else if (a == "-fopenmp" && o.native_object) {
+            o.native_omp = true;
+            o.predefs += "#define __FTLC_OPENMP_SUBSET__ 1\n#include <limits>\n";
         } else if (a.starts_with("-f")) {
             if (a == "-fno-omit-frame-pointer" || a == "-fomit-frame-pointer") o.link.frame_pointer = a[2] == 'n';
             const AcceptedOption* e = accepted_f_option(a);
@@ -2924,9 +2929,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         src = units ? (*units)[0].src : read_source(opt.input);
         Ftl::lex_options.cxx26 = opt.cxx26, Ftl::lex_options.contracts = opt.contracts;
         Ftl::lex_options.native_object = opt.native_object;
+        Ftl::lex_options.native_omp = opt.native_omp;
         if (warn_requested(Warn::Include)) main_text = src, hygiene = true;
         code_flags(opt);
         cxx = input_lang(opt, opt.input) == Options::Lang::Cxx;
+        if (opt.native_omp && !cxx) fatal("native OpenMP currently requires C++");
         u64 macro_isa = pragma_target_isa(src, opt.isa);
         opt.isa &= macro_isa;
         if (opt.strict_ansi & (cxx ? 2 : 1)) opt.predefs.insert(0, "#define __STRICT_ANSI__ 1\n");
@@ -3624,7 +3631,7 @@ int native_link(int argc, char** argv) {
     if constexpr (!target_is_x64 || !target_os_linux) fatal("--native-link requires x86-64 Linux");
     Vec<String> compile_args{argv[0], "--native-object"}, link_args{"cc"};
     Vec<usize> sources;
-    bool compile_only = false, output_set = false, inputs = false, dep = false;
+    bool compile_only = false, output_set = false, inputs = false, dep = false, omp = false;
     String output;
     for (int i = 2; i < argc; ++i) {
         StringView a(argv[i]);
@@ -3636,6 +3643,8 @@ int native_link(int argc, char** argv) {
             output = a == "-o" ? value() : String(a.substr(2));
             if (output.empty()) fatal("--native-link: empty output path");
             output_set = true;
+        } else if (a == "-fopenmp") {
+            omp = true;
         } else if (a == "-c") {
             compile_only = true;
         } else if (a == "-l" || a == "-L" || a == "-Xlinker") {
@@ -3670,6 +3679,7 @@ int native_link(int argc, char** argv) {
     if (dep && !compile_only) fatal("--native-link: use -c for dependency generation");
     if (sources.empty() && compile_args.size() > 2)
         fatal("--native-link: compile options require a source input");
+    if (omp) compile_args.push_back("-fopenmp");
     auto build = [&](usize slot, const String& dest) {
         Vec<String> cmd = compile_args;
         cmd.push_back(link_args[slot]);
@@ -3688,6 +3698,8 @@ int native_link(int argc, char** argv) {
         link_args[slot] = objects.back();
     }
     if (!status) {
+        if (omp && !contains(link_args, "-liomp5") && !contains(link_args, "-lomp") && !contains(link_args, "-lgomp"))
+            link_args.push_back("-lgomp");
         if (output_set) link_args.push_back("-o"), link_args.push_back(output);
         status = Run::exit_status(Run::spawn(link_args, -1, -1, -1, 0));
         if (status == 127) diag_driver_message(true, "--native-link: could not run system cc");

@@ -1,11 +1,25 @@
 # Optional x86-64 Linux integration test
 
-This example uses LP64 oneMKL and Intel MPI. The host compiles the OpenMP parallel loop.
+This example uses LP64 oneMKL and Intel MPI. Both files can now be compiled with FTLC.
 The kernel object imports MPI, OpenMP and BLAS/LAPACK functions through C linkage.
 Use the same MPI ABI at compile and run time, and load just one OpenMP runtime.
 
 With Intel oneAPI activated, run from this directory. Set LINKCC to the patched compiler
 and OMP_INCLUDE to the directory containing omp.h (the GCC 16 header was also tested).
+
+For the FTLC-only source build, add the directories containing libmpi.so, libmkl_rt.so
+and libiomp5.so to LIBRARY_PATH and LD_LIBRARY_PATH or use explicit -L paths.
+
+```sh
+"$LINKCC" --native-link -fopenmp -std=c++26 -O3 -I"$OMP_INCLUDE" -I"$I_MPI_ROOT/include" \
+    -I"$MKLROOT/include" -shared -Wl,-z,defs,-z,text kernel.cpp -lmpi -lmkl_rt -liomp5 -o libkernel.so
+"$LINKCC" --native-link -fopenmp -std=c++26 -O3 -I"$OMP_INCLUDE" -I"$I_MPI_ROOT/include" \
+    host.cpp -L. -lkernel -lmpi -liomp5 -Wl,-rpath,'$ORIGIN' -o run
+ldd ./run
+OMP_DYNAMIC=FALSE MKL_NUM_THREADS=1 mpirun -np 2 ./run
+```
+
+For a separate comparison in which the host compiler handles the parallel loop:
 
 ```sh
 "$LINKCC" --native-object -std=c++26 -O3 -I"$OMP_INCLUDE" -I"$I_MPI_ROOT/include" \

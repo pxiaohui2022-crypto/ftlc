@@ -77,8 +77,7 @@ ftlc --native-link check.cpp -L. -lkernel -Wl,-rpath,'$ORIGIN' -o check
 
 This mode also accepts prebuilt libraries via `-L`, `-l`, .a or .so paths and linker
 options via `-Wl,` or `-Xlinker`. Supply an ABI-compatible toolchain on PATH.
-Compile the parallel region in the host file. Its workers can call these kernels, and the kernels
-can make direct calls to C functions in prebuilt libraries. Supply any required headers with `-I`.
+The kernels can make direct calls to C functions in prebuilt libraries. Supply any required headers with `-I`.
 Run `sh tests/native_object.sh ./build/stage1` for shared library and archive examples.
 
 The supported boundary is fixed-arity functions with integer, float, double and data pointer arguments,
@@ -88,6 +87,36 @@ or FTLC function IDs across this interface. Only position-independent code with 
 simple read-only data is supported. Unsupported relocations, including absolute jump tables, fail
 at emission. This mode has no startup CPU check, so choose a compatible target ISA.
 Ordinary `-c` retains the original FTLC unit format. Link native objects with the host toolchain.
+
+### Experimental C++ OpenMP subset
+
+Pass `--native-link -fopenmp` or `--native-object -fopenmp` in this order. The native
+driver links libgomp unless you explicitly select `-liomp5` or `-lomp`. Choose exactly
+one runtime implementing the GOMP calls. The compiler emits local worker addresses
+and calls the runtime directly. The source is compiled by FTLC. Supply the search path
+for your installation's omp.h if you include it. This subset defines
+`__FTLC_OPENMP_SUBSET__`, not a full OpenMP version in `_OPENMP`. Check any source
+guards that depend on `_OPENMP` before using it.
+
+```cpp
+int main() {
+    int sum = 0;
+    #pragma omp parallel for num_threads(2) schedule(static) reduction(+:sum)
+    for (int i = 0; i < 100; ++i) { sum += i; }
+    return sum != 4950;
+}
+```
+
+The supported forms are braced parallel blocks and parallel for loops with a
+declared int or size_t index, integer literal or variable bounds representable
+by the index type, < or <=, and unit increment. Use static or static,1 scheduling.
+The clauses include if, num_threads (a positive integer or variable), and a single
+scalar reduction using +, min or max. Other variables are shared by reference.
+Nested directives, worksharing inside an existing team, offload, exceptions and
+nonlocal jumps are outside this subset. Use only well-formed structured blocks.
+There is no OpenMP conformance claim. A direct printf call with supported scalar
+arguments can use the host libc. Other variadic and FTLC runtime calls remain restricted.
+Run `sh tests/native_openmp.sh ./linkcc` for an executable comparison with GCC.
 
 ## Language and target
 

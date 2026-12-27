@@ -745,6 +745,7 @@ struct Program {
     Vec<Var*> globals;
     Vec<Var*> global_aliases;
     Vec<Pair<Func*, Var*>> weak_addrs;
+    Vec<Pair<Func*, Var*>> native_workers;
     Vec<Pair<Var*, u32>> section_vars;
     i64 fn_ids = 0;
     struct WeakInit {
