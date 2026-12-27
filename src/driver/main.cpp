@@ -3409,6 +3409,22 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             if (f->user_def || f->ns || f->method || f->hidden || f->va
                 || t->variadic || t->noproto) return false;
             const Type* ret = t->base;
+            if (ret->is_integer() && ret->size == 8 && t->params.size() == 1) {
+                const Type* arg = t->params[0];
+                if (arg->alt || arg->bitw) return false;
+                bool single = arg->kind == TypeKind::Float && arg->size == 4;
+                if (!single && !(arg->kind == TypeKind::Double && arg->size == 8)) return false;
+                if (single && f->c_runtime) {
+                    if (!name.ends_with('f')) return false;
+                    name.remove_suffix(1);
+                }
+                if (name != "lround" && name != "llround" && name != "lrint" && name != "llrint") return false;
+                if (!f->c_runtime) {
+                    if (!single) return false;
+                    prog.native_cxx_names.emplace(f, String(name) + "f");
+                }
+                return true;
+            }
             if (ret->kind == TypeKind::Float && ret->size == 4) {
                 if (f->c_runtime) {
                     if (!name.ends_with('f')) return false;

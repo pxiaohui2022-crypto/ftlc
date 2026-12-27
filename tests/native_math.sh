@@ -68,3 +68,34 @@ for type in float double; do
         ./check
     done
 done
+cat > rounding.cpp <<'EOF'
+#include <cmath>
+extern "C" void rounded(T x, long long* r) {
+    r[0]=std::llround(x); r[1]=std::lround(x);
+    r[2]=std::lrint(x); r[3]=std::llrint(x);
+}
+EOF
+cat > modes.cpp <<'EOF'
+#include <cfenv>
+#include <cmath>
+#include <initializer_list>
+extern "C" void rounded(T, long long*);
+int main(){
+    for(int mode: {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO}){
+        if(std::fesetround(mode))return 1;
+        for(T x:{T(-2.5), T(-0.5), T(0.5), T(3.25), T(4294967296LL)}) {
+            long long r[4];
+            rounded(x,r);
+            if(r[0]!=std::llround(x) || r[1]!=std::lround(x) ||
+               r[2]!=std::lrint(x) || r[3]!=std::llrint(x))return 2;
+        }
+    }
+}
+EOF
+for type in float double; do
+    "$cxx" -DT=$type -fno-builtin -c modes.cpp -o modes.o
+    for opt in -O0 -O3; do
+        "$c" --native-link "$opt" -DT=$type rounding.cpp modes.o -o modes
+        ./modes
+    done
+done
