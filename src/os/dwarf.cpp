@@ -83,16 +83,18 @@ String line_program(const LinkImage& img, u64 text, Files& files) {
     return out;
 }
 
-String frame_section(const LinkImage& img, u64 text) {
+String frame_section(const LinkImage& img, u64 text, Vec<Pair<u32, u32>>* text_relocs = nullptr) {
     String out;
     constexpr u8 dw_rsp = 7, dw_ra = 16;
     put_le<u32>(out, 0);
-    put_le<u32>(out, 0xffffffff);
+    put_le<u32>(out, text_relocs ? 0 : 0xffffffff);
     out += '\x01';
+    if (text_relocs) out += "zR";
     out += '\0';
     put_uleb(out, 1);
     put_sleb(out, -8);
     out += char(dw_ra);
+    if (text_relocs) out += "\x01\x1b"; // FDE address: DW_EH_PE_pcrel | DW_EH_PE_sdata4.
     out += '\x0c', put_uleb(out, dw_rsp), put_uleb(out, 8);
     out += char(0x80 | dw_ra), put_uleb(out, 1);
     while (out.size() % 8) out += '\0';
@@ -101,9 +103,17 @@ String frame_section(const LinkImage& img, u64 text) {
         if (!d.has_cfi || d.end <= d.start) continue;
         usize start = out.size();
         put_le<u32>(out, 0);
-        put_le<u32>(out, 0);
-        put_le<u64>(out, text + d.start);
-        put_le<u64>(out, d.end - d.start);
+        if (text_relocs) {
+            put_le<u32>(out, u32(start + 4)); // Backward offset to the CIE.
+            text_relocs->push_back({u32(out.size()), d.start});
+            put_le<u32>(out, 0);
+            put_le<u32>(out, d.end - d.start);
+            out += '\0';
+        } else {
+            put_le<u32>(out, 0);
+            put_le<u64>(out, text + d.start);
+            put_le<u64>(out, d.end - d.start);
+        }
         if (d.outermost) out += '\x07', put_uleb(out, dw_ra);
         CfiRow cur{d.start, 8, dw_rsp, 0};
         for (const CfiRow& r : d.cfi) {
@@ -336,6 +346,10 @@ String info_section(const LinkImage& img, u64 text, Files& files, const IR::Modu
     return o;
 }
 
+}
+
+String native_eh_frame(const LinkImage& img, Vec<Pair<u32, u32>>& text_relocs) {
+    return frame_section(img, 0, &text_relocs);
 }
 
 Vec<Pair<const char*, String>> dwarf_sections(

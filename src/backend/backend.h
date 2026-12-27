@@ -153,6 +153,7 @@ struct LinkImage {
 Vec<Pair<const char*, String>> dwarf_sections(
     const LinkImage& img, u64 text, const IR::Module& m, const Vec<u64>& glob_addr
 );
+String native_eh_frame(const LinkImage& img, Vec<Pair<u32, u32>>& text_relocs);
 
 inline i32 add_tcb_global(IR::Module& m) {
     if (target_os_unix && none_of(m.funcs, [](const auto* f) { return f->name == "__ftl_clone"; }))

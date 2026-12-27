@@ -406,7 +406,8 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
 // A host linker owns process startup, TLS and shared library resolution. Keep the
 // source-carrying -c format separate and reject code requiring a fixed address.
 void write_native_object(const char* path, LinkImage& img, const IR::Module& m) {
-    enum : u16 { Text = 1, Rodata, Data, Bss, Tdata, Tbss, RelaText, RelaData, Symtab, Strtab, Stack, Shstrtab, Count };
+    enum : u16 { Text = 1, Rodata, Data, Bss, Tdata, Tbss, RelaText, RelaData, EhFrame, RelaEhFrame,
+                 Symtab, Strtab, Stack, Shstrtab, Count };
     enum : u32 { Abs64 = 1, Pc32 = 2, Plt32 = 4, GotPcRel = 9, TlsGD = 19 };
     String text(reinterpret_cast<const char*>(img.code), img.code_size);
     String ro, rela, syms(24, '\0'), names(1, '\0'), sections(1, '\0');
@@ -615,6 +616,12 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
     section(".tbss", "", 8, 0x403, tbss_align, 0, 0, 0, tbss_size);
     section(".rela.text", rela, 4, 0x40, 8, Symtab, Text, 24);
     section(".rela.data", data_rela, 4, 0x40, 8, Symtab, Data, 24);
+    Vec<Pair<u32, u32>> frame_refs;
+    String frame = native_eh_frame(img, frame_refs), frame_rela;
+    for (auto [at, pos] : frame_refs)
+        put(frame_rela, u64(at), (u64(text_sym) << 32) | Pc32, i64(pos));
+    section(".eh_frame", frame, 1, 2, 8);
+    section(".rela.eh_frame", frame_rela, 4, 0x40, 8, Symtab, EhFrame, 24);
     section(".symtab", syms, 2, 0, 8, Strtab, first_global, 24);
     section(".strtab", names, 3, 0, 1);
     section(".note.GNU-stack", "", 1, 0, 1);

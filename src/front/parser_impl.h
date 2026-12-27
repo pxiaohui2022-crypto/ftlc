@@ -3106,6 +3106,7 @@ class Parser {
     Func* try_fn_ = nullptr;
     bool new_may_throw() const { return try_fn_ && try_fn_ == fn_; }
     void init_exceptions();
+    UnorderedMap<u32, Var*> native_rtti_;
     int exc_type_id(Type* t);
     bool class_ptr_catch(Type* thrown, Type* caught);
     bool catchable_base(Type* base, Type* derived);

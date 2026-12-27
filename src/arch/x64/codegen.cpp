@@ -197,7 +197,7 @@ struct Image {
         }
         for (CallFix c : fc.calls) add_call(c.at + base, c.target, c.table);
         for (Reloc r : fc.asm_calls) r.at += u32(base), link.relocs.push_back(r);
-        if (link.debug) [[unlikely]] {
+        if (link.debug || fc.dbg) [[unlikely]] {
             FuncDebug d = fc.dbg ? std::move(*fc.dbg) : FuncDebug();
             d.func = f;
             d.start = u32(base), d.entry = u32(base + fc.entry);
@@ -328,7 +328,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     FuncGen(Function& f, const Module& m, FuncCode& out, const CodegenOptions& o)
         : FuncAlloc(f, o.optimize), mod_(m), out_(out), a_(out.a), avx_(own(f, o.isa & Avx, Avx)), avx2_(own(f, m.avx2, Avx2)),
           bmi_(own(f, o.isa & Bmi, Bmi)), bmi2_(own(f, o.isa & Bmi2, Bmi2)), lzcnt_(own(f, o.isa & Lzcnt, Lzcnt)), keep_fp_(o.frame_pointer),
-          native_object_(o.native_object), dbg_(o.debug), ssp_level_(o.stack_protector), ssp_fail_(o.stack_chk_fail) {
+          native_object_(o.native_object), dbg_(o.debug || o.native_object), ssp_level_(o.stack_protector), ssp_fail_(o.stack_chk_fail) {
         region_avoid_ = RegMask{1} << R11;
         spares([](auto&... c) { borrow_bundle(c...); });
     }

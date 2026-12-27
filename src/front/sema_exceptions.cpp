@@ -145,6 +145,37 @@ Expr* Parser::arm_cleanup(Expr* cleanup, usize mark, Expr* slot) {
 }
 
 Expr* Parser::throw_expr(SrcLoc loc) {
+    if (lex_options.native_object && !in_runtime()) {
+        if (is(Tok::Semi) || is(Tok::RParen) || is(Tok::Comma) || is(Tok::Colon))
+            fatal(loc, "--native-object: rethrow requires a native exception handler");
+        Expr* e = assignment();
+        Type* t = Types::unqual(e->ty);
+        if (!(t->is_integer() || t->is_float()) || t->is_enum || t->bitw || t->size > 8)
+            fatal(loc, "--native-object: unsupported exception type");
+        if (fn_ && fn_->strict_noexcept)
+            fatal(loc, "--native-object: throwing inside noexcept requires a termination handler");
+        if (live_.size() > exc_boundary_ || !temps_.empty())
+            fatal(loc, "--native-object: throw with pending cleanup requires a native landing pad");
+        Type* vp = ptr(void_type);
+        Func* alloc = internal_func(interner().intern("__cxa_allocate_exception"), vp, {ulong_type});
+        Func* raise = internal_func(interner().intern("__cxa_throw"), void_type, {vp, vp, vp});
+        alloc->extern_c = raise->extern_c = true;
+        String rtti = "_ZTI" + mangle_plain(t);
+        Var*& info = native_rtti_[interner().intern(rtti)];
+        if (!info) {
+            info = new_global(rtti, char_type);
+            info->undefined = true;
+            prog_.native_data.emplace(info, rtti);
+        }
+        // Evaluate the operand first so a nested throw cannot leak the allocation.
+        Var* value = new_temp(t, loc);
+        Var* p = new_temp(ptr(t), loc);
+        Expr* seq = assign(var_ref(value, loc), e);
+        seq = comma(seq, assign(var_ref(p, loc), cast(call(alloc, {int_lit(t->size, ulong_type)}, loc), ptr(t))));
+        seq = comma(seq, assign(un(ExprKind::Deref, t, var_ref(p, loc)), var_ref(value, loc)));
+        return comma(seq, call(raise, {cast(var_ref(p, loc), vp), cast(addr_of(var_ref(info, loc)), vp),
+                                       cast(int_lit(0, long_type), vp)}, loc));
+    }
     init_exceptions();
     Expr* seq = nullptr;
     int thrown = 0;
@@ -199,6 +230,8 @@ Expr* Parser::throw_expr(SrcLoc loc) {
 }
 
 Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryParts* made) {
+    if (lex_options.native_object && !in_runtime())
+        fatal(loc, "--native-object: try/catch requires a native exception handler");
     init_exceptions();
     prog_.has_handlers = true;
     Stmt* t = mk_stmt(StmtKind::Try, loc);
