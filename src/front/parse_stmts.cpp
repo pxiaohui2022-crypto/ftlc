@@ -3518,10 +3518,67 @@ Stmt* Parser::cond_decl_loop(Stmt* s, Stmt* init, Expr* c, u32 d0, SrcLoc loc) {
     return b;
 }
 
+// Parse the initializer before introducing the iteration variable. Each
+// expansion needs its own scope and its own template argument substitutions.
+Stmt* Parser::list_expansion() {
+    SrcLoc loc = next().loc();
+    expect(Tok::KwFor);
+    expect(Tok::LParen);
+    DeclSpec ds = decl_spec();
+    u32 name = 0;
+    Type* declared = declarator(ds, &name, nullptr);
+    if (!name || !ds.is_constexpr || ds.is_static || ds.is_extern || ds.is_typedef || ds.decltype_auto
+        || (!ds.is_auto && !declared->is_integer()) || (ds.is_auto && declared != ds.ty))
+        fatal(loc, "template for requires a constexpr integral variable here");
+    expect(Tok::Colon);
+    if (!is(Tok::LBrace)) fatal(peek().loc(), "only braced lists are supported in template for");
+    Expr* list = initializer();
+    expect(Tok::RParen);
+    usize body = pos_;
+    Stmt* result = mk_stmt(StmtKind::Block, loc);
+    if (list->args().empty()) {
+        skip_statement();
+        return result;
+    }
+    // One enclosing loop gives break a common exit. Continue must instead
+    // jump to the next expansion, after this iteration's cleanups.
+    break_depth_.push_back(depth());
+    cont_depth_.push_back(depth());
+    for (Expr* el : list->args()) {
+        if (!el->ty->is_integer()) fatal(el->loc, "expected an integral constant in template for");
+        Type* ty = ds.is_auto ? Types::unqual(el->ty) : declared;
+        i64 value = const_int(cast(el, ty));
+        pos_ = body;
+        push_scope();
+        Var* v = add_local(name, ty, loc);
+        v->cv = Var::obj_const;
+        v->is_const = v->const_init = true;
+        v->const_value = value;
+        Stmt* init = decl_stmt(v, loc);
+        init->expr = assign(var_ref(v, loc), int_lit(value, ty, loc));
+        Stmt* part = close_scope_after(block_of({init, cond_body()}, loc), loc);
+        result->list().push_back(part);
+        u32 l = interner().intern("__ftl_expand_cont." + std::to_string(for_cont_labels_++));
+        if (continues_to(part, l)) {
+            Stmt* lab = mk_stmt(StmtKind::Label, loc);
+            lab->label = l;
+            result->list().push_back(lab);
+        }
+    }
+    break_depth_.pop_back();
+    cont_depth_.pop_back();
+    Stmt* loop = mk_stmt(StmtKind::DoWhile, loc);
+    loop->body = result;
+    loop->expr = int_lit(0, cmp_type(), loc);
+    return loop;
+}
+
 Stmt* Parser::statement_inner() {
     const Token& t = peek();
     SrcLoc loc = t.loc();
     u8 unroll = t.suffix;
+    if (lex_options.cxx26 && t.kind == Tok::KwTemplate && peek(1).kind == Tok::KwFor)
+        return list_expansion();
     if (t.kind == Tok::Ident && t.sym == sym_local_label_ && peek(1).kind == Tok::Ident) [[unlikely]] {
         next();
         do {
@@ -4849,6 +4906,7 @@ void Parser::skip_statement() {
         }
         return;
     }
+    if (lex_options.cxx26 && is(Tok::KwTemplate) && peek(1).kind == Tok::KwFor) next();
     if (is(Tok::KwFor) || is(Tok::KwWhile) || is(Tok::KwSwitch)) {
         next();
         skip_parens();

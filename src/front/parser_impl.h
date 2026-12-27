@@ -5799,6 +5799,7 @@ class Parser {
     Stmt* statement_scoped();
     [[gnu::noinline]] void c_block_edge(bool enter);
     Stmt* statement_inner();
+    Stmt* list_expansion();
     void discarded_volatile_call(Stmt* s, usize e_from);
     Stmt* cond_decl_loop(Stmt* s, Stmt* init, Expr* c, u32 d0, SrcLoc loc);
     struct MoveSource {
