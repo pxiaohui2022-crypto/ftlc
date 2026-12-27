@@ -2287,6 +2287,7 @@ Expr* Parser::postfix_full(Expr* e) {
                      && (is_type_start(0) || is(Tok::KwBool))) {
                 Type* to = conversion_type_id();
                 conv_ref_ = 1;
+                conv_alias_ = to->kind == TypeKind::Ref ? to : nullptr;
                 if ((is(Tok::Amp) || is(Tok::AmpAmp)) && peek(1).kind == Tok::LParen) conv_ref_ = next().kind == Tok::Amp ? 2 : 3;
                 if (is_function_wrapper(e->ty) && to->kind == TypeKind::Bool && is(Tok::LParen)) {
                     parse_args();
@@ -2719,6 +2720,7 @@ Expr* Parser::finish_member(Expr* e, u32 name, const MemberSyntax& syntax, Membe
     }
     qualified_call_ = false;
     conv_ref_ = 0;
+    conv_alias_ = nullptr;
     u32 off;
     const VBase* via = nullptr;
     const Field* fd = fields ? find_field(e->ty, name, &off, &via) : nullptr;

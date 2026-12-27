@@ -3895,6 +3895,19 @@ Expr* Parser::method_call_impl(Expr* obj, u32 name, Vec<Expr*>& args, SrcLoc loc
     Vec<Func*> cands;
     collect_methods(obj->ty, name, cands);
     if (conv_ref_) [[unlikely]] {
+        // A spelled reference is indexed under the underlying type, while
+        // an alias may already include the reference in the conversion name.
+        if (Type* target = exchange(conv_alias_, nullptr)) {
+            if (cands.empty()) {
+                name = interner().intern("operator " + Types::str(Types::unqual(target->base)));
+                collect_methods(obj->ty, name, cands);
+            }
+            erase_if(cands, [&](Func* m) {
+                Type* r = m->ty->base;
+                return r->kind != TypeKind::Ref || r->rref != target->rref
+                    || (r->pcv | r->base->cv) != (target->pcv | target->base->cv);
+            });
+        }
         auto kind = [](Func* m) { return m->ty->base->kind != TypeKind::Ref ? 1 : m->ty->base->rref ? 3 : 2; };
         if (any_of(cands, [&](Func* m) { return kind(m) == conv_ref_; }))
             erase_if(cands, [&](Func* m) { return kind(m) != conv_ref_; });
