@@ -58,14 +58,45 @@ for opt in -O0 -O3; do
     "$host" -std=c++20 "$opt" -pthread main.cpp -L. -lguard '-Wl,-rpath,$ORIGIN' -o test
     timeout 10 ./test
 done
-cat > bad.cpp <<'EOF'
-int initialize();
-extern "C" void finalize();
-struct E { int n; ~E(){finalize();} };
-int read_value(){static E value{initialize()};return value.n;}
+cat > lifetime.cpp <<'EOF'
+extern "C" int initialize();
+extern "C" void finalize(int);
+struct E { int n; ~E(){finalize(n);} };
+extern "C" int read_value() {
+    static E first{initialize()};
+    static constinit const E second{7};
+    return first.n+second.n;
+}
 EOF
-if "$c" --native-link -fnative-cxx -c bad.cpp -o bad.o 2>err; then exit 1; fi
-grep -q 'static local requires native destructor registration' err
+cat > loader.cpp <<'EOF'
+#include <dlfcn.h>
+int calls, trace;
+extern "C" int initialize() {
+    if (++calls==1) throw 4;
+    return 5;
+}
+extern "C" void finalize(int n) { trace=10*trace+n; }
+int main() {
+    for (int r=0; r<2; ++r) {
+        calls=trace=0;
+        void* h=dlopen("./lifetime.so", RTLD_NOW);
+        if (!h) return 1;
+        auto read_value=reinterpret_cast<int(*)()>(dlsym(h,"read_value"));
+        if (!read_value || calls || trace) return 2;
+        try { read_value(); return 3; } catch (int n) { if (n!=4) return 4; }
+        if (trace || read_value()!=12 || read_value()!=12 || calls!=2 || trace) return 5;
+        if (dlclose(h) || trace!=75) return 6;
+    }
+}
+EOF
+"$host" -std=c++20 -rdynamic loader.cpp -ldl -o loader
+for opt in -O0 -O3; do
+    "$host" -std=c++20 "$opt" -fPIC -shared lifetime.cpp -o lifetime.so
+    ./loader
+    "$c" --native-link -std=c++20 -fnative-cxx "$opt" -c lifetime.cpp -o lifetime.o
+    "$host" -shared -Wl,-z,text,--fatal-warnings lifetime.o -o lifetime.so
+    ./loader
+done
 cat >single.hpp <<'SRC'
 extern "C" int init();
 inline int &shared_value() { static int value = init(); return value; }

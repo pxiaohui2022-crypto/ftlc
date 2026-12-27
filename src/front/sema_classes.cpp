@@ -8956,9 +8956,9 @@ void Parser::native_inline_local(Var* g, u32 name, SrcLoc loc) {
     prog_.native_data[g] = std::move(sym);
 }
 
-Expr* Parser::native_tls_destructor(Var* g, SrcLoc loc) {
+Expr* Parser::native_local_destructor(Var* g, SrcLoc loc) {
     Type* vp = ptr(void_type);
-    Func* cleanup = internal_func(interner().intern("__ftl_tls_cleanup." + std::to_string(global_serial_++)), void_type, {vp});
+    Func* cleanup = internal_func(interner().intern("__ftl_local_cleanup." + std::to_string(global_serial_++)), void_type, {vp});
     cleanup->loc = loc;
     cleanup->attrs |= FnAttr::Internal;
     cleanup->is_noexcept = cleanup->strict_noexcept = true;
@@ -8966,15 +8966,19 @@ Expr* Parser::native_tls_destructor(Var* g, SrcLoc loc) {
         Override in_cleanup(fn_, cleanup);
         cleanup->body = block_of({destroy_var(g)}, loc);
     }
-    if (!native_tls_atexit_) {
-        native_tls_atexit_ = internal_func(interner().intern("__cxa_thread_atexit_impl"), int_type, {ptr(cleanup->ty), vp, vp});
-        native_tls_atexit_->extern_c = native_tls_atexit_->strict_noexcept = true;
-        native_tls_dso_ = new_global("__dso_handle", char_type);
-        native_tls_dso_->undefined = true;
-        prog_.native_data[native_tls_dso_] = "__dso_handle";
+    Func*& reg = g->tls ? native_tls_atexit_ : native_atexit_;
+    if (!reg) {
+        u32 id = interner().intern(g->tls ? "__cxa_thread_atexit_impl" : "__cxa_atexit");
+        reg = internal_func(id, int_type, {ptr(cleanup->ty), vp, vp});
+        reg->extern_c = reg->strict_noexcept = true;
     }
-    return call(native_tls_atexit_, {func_address(cleanup, loc), cast(addr_of(var_ref(g, loc)), vp),
-                                    cast(addr_of(var_ref(native_tls_dso_, loc)), vp)}, loc);
+    if (!native_dso_) {
+        native_dso_ = new_global("__dso_handle", char_type);
+        native_dso_->undefined = true;
+        prog_.native_data[native_dso_] = "__dso_handle";
+    }
+    return call(reg, {func_address(cleanup, loc), cast(addr_of(var_ref(g, loc)), vp),
+                      cast(addr_of(var_ref(native_dso_, loc)), vp)}, loc);
 }
 
 Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u8& dcv, Type*& auto_first) {
@@ -9157,7 +9161,8 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
         }
     Type* et = ty->elem();
     bool observable_dtor = destroy_runs_code(ty);
-    if (g->native_inline_local && elem_needs_dtor(et)) observable_dtor = true;
+    bool native_dtor = native_guard || g->native_inline_local;
+    if (native_dtor && elem_needs_dtor(et)) observable_dtor = true;
     if (in_runtime() && et->is_class() && derives_from_named(et, "basic_streambuf")) observable_dtor = false;
     bool constexpr_obj = is_const && !no_ptr_int && et == ty;
     if (c && ty->kind != TypeKind::Ref) constinit_dynamic(g, c, loc);
@@ -9165,7 +9170,7 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
         && (!observable_dtor || constexpr_obj || g->native_inline_local)
         && temps_.size() == tm && const_eval_into(g, c, g->data)) {
         if (is_const) g->const_agg = true;
-        if (!g->native_inline_local || !observable_dtor) return image();
+        if (!native_dtor || !observable_dtor) return image();
         // A different TU may perform the first access and only register
         // destruction. Keep a constant initializer in the shared image.
         g->has_init = true;
@@ -9176,8 +9181,6 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
     Stmt* s = mk_stmt(StmtKind::If, loc);
     Expr* seen = var_ref(guard, loc);
     if (native_guard) {
-        if (observable_dtor)
-            fatal(loc, "--native-object: static local requires native destructor registration");
         // The GNU ABI reserves the low byte for completion. The remaining
         // bytes may be nonzero while another thread is initializing.
         seen = asm_expr(AsmOp::AtomicLoad, 1, {int_lit(0, long_type), cast(addr_of(seen), long_type)}, loc);
@@ -9189,8 +9192,10 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
         guard->native_inline_local = true;
         prog_.native_data[guard] = "_ZGV" + prog_.native_data.at(g).substr(2);
     }
+    // Register only after successful construction, before publishing the
+    // guard. The host owns destruction at thread exit or DSO unload.
+    if (native_dtor && observable_dtor) c = comma(c, native_local_destructor(g, loc));
     if (g->native_inline_local && tls) {
-        if (observable_dtor) c = comma(c, native_tls_destructor(g, loc));
         s->body = expr_stmt(comma(c, assign(var_ref(guard, loc), int_lit(1, long_type, loc))), loc);
         s->body->likely = -1;
         return s;
@@ -9217,7 +9222,7 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
         s->body = claim;
     }
     s->body->likely = -1;
-    if (observable_dtor) {
+    if (observable_dtor && !native_dtor) {
         static_objs_.push_back({g, guard});
         if (tls) tls_objs_.push_back({g, guard});
     }

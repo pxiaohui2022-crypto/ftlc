@@ -753,9 +753,10 @@ class Parser {
     String mangle_plain(Type* t);
     String native_cxx_name(Func* f, bool local_scope = false);
     void native_inline_local(Var* g, u32 name, SrcLoc loc);
-    Expr* native_tls_destructor(Var* g, SrcLoc loc);
+    Expr* native_local_destructor(Var* g, SrcLoc loc);
+    Func* native_atexit_ = nullptr;
     Func* native_tls_atexit_ = nullptr;
-    Var* native_tls_dso_ = nullptr;
+    Var* native_dso_ = nullptr;
     UnorderedMap<String, Var*> typeids_;
     UnorderedMap<String, u32> typeid_names_;
     UnorderedMap<StructDef*, Var*> class_typeids_;

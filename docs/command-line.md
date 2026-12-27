@@ -233,8 +233,9 @@ polymorphic objects off this boundary. This is a subset of the Itanium ABI.
 
 In native C++ mode, supported dynamically initialized function statics
 use the host C++ guard routines. Non-template inline C++ functions can
-share their local objects and guards across translation units. Keep
-initializers nonthrowing and avoid objects requiring static destruction.
+share their local objects and guards across translation units. Construction
+failure aborts the guard for retry. A successfully constructed object with
+a nontrivial destructor registers it with the host for exit or DSO unload.
 See `tests/native_static_guard.sh` and `tests/native_inline_tls.sh`.
 
 ### Experimental native exception handling
