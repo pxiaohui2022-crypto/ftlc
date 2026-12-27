@@ -26,6 +26,7 @@ struct ParseSetup {
     StringView (*native_module_at)(SrcLoc) = nullptr;
     bool (*native_module_imported)(SrcLoc) = nullptr;
     bool (*native_module_dependency)(SrcLoc, u32) = nullptr;
+    bool (*native_module_visible)(SrcLoc, SrcLoc) = nullptr;
 };
 extern ParseSetup parse_setup;
 String itanium_module(StringView module, bool partition = false);

@@ -33,6 +33,11 @@ struct NativeModules {
             auto deps = current->imports.find(it->second);
             return deps != current->imports.end() && contains(deps->second, scope);
         };
+        if (!sections.empty()) parse_setup.native_module_visible = [](SrcLoc use, SrcLoc decl) {
+            auto from = current->imported_lines.find(use.line), to = current->imported_lines.find(decl.line);
+            if (from == current->imported_lines.end() || to == current->imported_lines.end()) return false;
+            return from->second == to->second || parse_setup.native_module_dependency(use, private_scope(to->second));
+        };
         parse_setup.native_module_imported = [](SrcLoc at) {
             return current->imported_lines.contains(at.line);
         };
@@ -48,6 +53,7 @@ struct NativeModules {
         parse_setup.native_module_at = nullptr;
         parse_setup.native_module_imported = nullptr;
         parse_setup.native_module_dependency = nullptr;
+        parse_setup.native_module_visible = nullptr;
     }
 
     String path(const String& name) const {

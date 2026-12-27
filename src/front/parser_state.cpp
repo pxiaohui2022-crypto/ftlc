@@ -622,9 +622,10 @@ const Entry* Parser::lookup_in(u32 ns, u32 sym, bool via_using, const NsSeen* se
     need_decl(sym);
     if (sym >= table_.size()) return nullptr;
     const auto& st = table_[sym];
-    if (!ns && via_using && parse_setup.native_module_dependency)
+    if (via_using && parse_setup.native_module_dependency)
         for (const Entry& e : st)
-            if (!e.depth && !e.member && reachable_module(e.ns) && !type_lookup_hides(e)) return &e;
+            if (!e.depth && !e.member && reachable_module(e.ns) && same_module_scope(e.ns, ns)
+                && !type_lookup_hides(e)) return &e;
     const Entry* unnamed = nullptr;
     for (usize i = st.size(); i-- > 0;) {
         if (st[i].depth != 0 || type_lookup_hides(st[i])) continue;
@@ -712,14 +713,21 @@ const Entry* Parser::lookup_ns(const Vec<Entry>& st, u32 sym, bool* local, const
         // A template's definition context precedes importer globals but
         // never hides parameters, locals or a nearer namespace.
         bool dependency = r < 0 && reachable_module(x.ns);
-        if (dependency) r = int(ns_depth(cur_ns_));
+        if (dependency) {
+            u32 scope = cur_ns_;
+            for (int rank = 0;; ++rank) {
+                if (same_module_scope(x.ns, scope)) { r = rank; break; }
+                if (!scope) break;
+                scope = nss_[scope].parent;
+            }
+        }
         if (!x.rt && in_runtime() && r >= 0) r += 1 << 20;
         bool over_member = best && best->member && !x.member && !x.rt;
         bool nearer = best && r == best_rank && x.ns != best->ns && x.member == best->member && encloses(x.ns, cur_ns_)
             && encloses(best->ns, x.ns);
         bool direct = best && r == best_rank && x.kind == EntryKind::Namespace && best->kind == EntryKind::Namespace
             && encloses(x.ns, cur_ns_) && !encloses(best->ns, cur_ns_);
-        bool bound = dependency && best && !best->ns && r == best_rank;
+        bool bound = dependency && best && !reachable_module(best->ns) && r == best_rank;
         if (r >= 0 && (over_member || nearer || direct || bound || (r < best_rank && !(x.member && best && !best->member)))) {
             best = &x;
             best_rank = r;

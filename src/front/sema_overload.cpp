@@ -3715,12 +3715,46 @@ Expr* Parser::call_overload_set_impl(const Entry* e0, Vec<Expr*>& args, Vec<TArg
                     append_chain(cands, static_cast<Func*>(o.p), [](const Func*) { return true; });
                 if (o.kind == EntryKind::Template) add_template_cands(static_cast<TemplateDef*>(o.p), args, explicit_args, cands);
             }
+    // Recombine declarations split across private module scopes. Check
+    // every candidate's provenance, including a later direct import whose
+    // overload chain may also contain declarations from the importer.
+    bool module_mates = false;
+    if (!e->depth && reachable_module(ens)) {
+        u32 sym = adl_name();
+        u32 at = pos_ >= first_pass_end_ ? UINT32_MAX : seq_at(pos_);
+        usize before = cands.size();
+        auto visible = [&](SrcLoc where, u32 seq, u32 ns) {
+            return parse_setup.native_module_visible(loc, where) && !late_overload(seq, ns, at, args);
+        };
+        Vec<TemplateDef*> templates;
+        if (sym && sym < table_.size())
+            for (const Entry& o : table_[sym]) {
+                if (o.depth || o.rt || o.ns == ens || !same_module_scope(o.ns, ens)) continue;
+                if (u32 scope = module_scope(o.ns); scope && !parse_setup.native_module_dependency(loc, scope)) continue;
+                TemplateDef* td = o.kind == EntryKind::Template ? static_cast<TemplateDef*>(o.p) : nullptr;
+                if (!explicit_args && (td || o.kind == EntryKind::Func))
+                    append_chain(cands, td ? td->plain : static_cast<Func*>(o.p),
+                                 [&](Func* f) { return visible(f->loc, f->seq, f->ns); });
+                for (; td; td = td->next)
+                    if (!td->is_class && !td->is_var && td->pos < toks_.size()
+                        && visible(toks_[td->pos].loc(), td->seq, td->ns) && !contains(templates, td))
+                        templates.push_back(td);
+            }
+        // Deduction can add declarations and invalidate table_ iterators.
+        for (TemplateDef* td : templates) {
+            if (ruled_out(td, args)) continue;
+            Vec<TArg> bound = explicit_args ? *explicit_args : Vec<TArg>{};
+            if (deduce(td, args, bound))
+                if (Func* f = instantiate_func(td, bound); f && !contains(cands, f)) cands.push_back(f);
+        }
+        module_mates = cands.size() > before;
+    }
     if (e->kind == EntryKind::Func) {
         Func* head = static_cast<Func*>(e->p);
         name = head->name;
         if (!ns_used_lib_.empty() && !e->rt && head->ns && !head->runtime)
             if (auto it = ns_used_lib_.find(name); it != ns_used_lib_.end()) add_used_lib_cands(it->second, args, explicit_args, cands);
-        bool merged = using_call && using_overloads(e, head, args, cands);
+        bool merged = (using_call && using_overloads(e, head, args, cands)) || module_mates;
         u32 at = two_phase_at(e, args, head, nullptr, cands.size(), callee);
         if (!cxx() || e->value
             || (at == UINT32_MAX && !head->next_overload && !adl && !merged && !(head->hidden_in && head->hidden_in->is_class()))) {

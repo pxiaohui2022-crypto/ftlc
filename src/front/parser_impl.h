@@ -3749,8 +3749,24 @@ class Parser {
         return parse_setup.native_module_dependency && ns && !nss_[ns].parent && nss_[ns].sym
             && interner().name(nss_[ns].sym).starts_with("<module:");
     }
+    u32 module_scope(u32 ns) const {
+        if (!parse_setup.native_module_dependency) return 0;
+        while (ns && nss_[ns].parent) ns = nss_[ns].parent;
+        return module_root(ns) ? nss_[ns].sym : 0;
+    }
     bool reachable_module(u32 ns) const {
-        return module_root(ns) && parse_setup.native_module_dependency(peek().loc(), nss_[ns].sym);
+        u32 scope = module_scope(ns);
+        return scope && parse_setup.native_module_dependency(peek().loc(), scope);
+    }
+    // A private interface has a storage scope which does not form part
+    // of its C++ namespace. Compare every other namespace component.
+    bool same_module_scope(u32 a, u32 b) const {
+        while (a && b && !module_root(a) && !module_root(b)) {
+            if (!nss_[a].sym || nss_[a].sym != nss_[b].sym) return false;
+            a = nss_[a].parent;
+            b = nss_[b].parent;
+        }
+        return (!a || module_root(a)) && (!b || module_root(b));
     }
     u32 adl_ns(u32 n) const {
         while (n && nss_[n].inl && nss_[n].sym) n = nss_[n].parent;

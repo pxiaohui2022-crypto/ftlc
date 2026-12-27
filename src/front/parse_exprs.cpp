@@ -4638,11 +4638,11 @@ Expr* Parser::primary_full() {
         };
         bool usings = cxx() && e->ns != static_cast<Func*>(e->p)->ns && !e->rt
             && any_of(table_[id.sym], [&](const Entry& o) { return sibling(o) && o.p != e->p; });
-        if (usings && peek(1).kind == Tok::LParen) [[unlikely]] {
+        if ((usings || (!e->depth && reachable_module(e->ns))) && peek(1).kind == Tok::LParen) [[unlikely]] {
             auto args = call_args();
             adl_ = adl;
             adl_sym_ = id.sym;
-            using_call_ = true;
+            using_call_ = usings;
             return call_overload_set(e, args, nullptr, loc);
         }
         if (!qualified && cxx() && peek(1).kind != Tok::LParen) check_declared(id.sym, e, loc);
