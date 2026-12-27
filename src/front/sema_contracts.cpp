@@ -180,16 +180,12 @@ void Parser::contract_result() {
 bool Parser::has_exc_check(const Expr* e) {
     if (!e) return false;
     if (e->body_stmt()) return true;
-    if (e->kind == ExprKind::Call && e->b) {
-        // Prelude members and the C helpers behind <cmath> predicates
-        // can have provisional cleanup edges. Verify their actual bodies
-        // after finish_exceptions, and still check every argument below.
+    if (e->kind == ExprKind::Call && (e->b || lex_options.native_object)) {
+        // Calls can have provisional cleanup edges. Check the full call
+        // graph once bodies are available, and check every argument below.
         Func* f = e->fn;
-        if (!lex_options.native_object || !f || !f->runtime || f->noexcept_false || f->nx_defer || has_coro_)
+        if (!lex_options.native_object || !f || f->noexcept_false || f->nx_defer || has_coro_)
             return true;
-        if (f->cls) {
-            if (!f->is_noexcept) return true;
-        } else if (!f->c_runtime || f->ty->base != int_type || !cmath_bool_fn(f)) return true;
         native_contract_callees_.push_back({f, e->loc});
     } else if (has_exc_check(e->b)) return true;
     return has_exc_check(e->a) || has_exc_check(e->third())
@@ -264,6 +260,7 @@ Stmt* Parser::contract_check(ContractKind kind, usize at) {
         return b;
     };
     if (!has_exc_check(c)) return branch(un(ExprKind::LogNot, cmp_type(), c), violation(1));
+    if (lex_options.native_object) fatal(loc, "--native-object: potentially throwing contract predicates are unsupported");
     Var* holds = new_temp(int_type, loc);
     auto set = [&](Expr* e) { return expr_stmt(assign(var_ref(holds, loc), cast(e, int_type)), loc); };
     TryParts parts{set(cast(c, bool_type)), [&] { return block_of({violation(2), set(int_lit(1, int_type, loc))}, loc); }};

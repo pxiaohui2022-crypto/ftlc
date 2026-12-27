@@ -222,9 +222,15 @@ Program Parser::run() {
     }
     drain_lazy();
     finish_gates();
+    UnorderedSet<Func*> checked_calls;
     for (auto [f, loc] : native_contract_callees_)
-        if (!f->body || f->may_throw || f->exc_checks || has_coro_ || (!f->cls && (f->link || f->user_def)))
-            fatal(loc, "--native-object: potentially throwing contract predicates are unsupported");
+        if (Func* target = native_unwind_target(f, false, checked_calls))
+            fatal(loc, "--native-object: potentially throwing contract predicates are unsupported (call to '{}')",
+                  interner().name(target->name));
+    checked_calls.clear();
+    for (auto [worker, address] : prog_.native_workers)
+        if (Func* target = native_unwind_target(worker, true, checked_calls))
+            fatal(worker->loc, "--native-object: call to '{}' may escape OpenMP worker", interner().name(target->name));
     // Constant evaluation uses the ordinary contract hooks. Only runtime
     // checks in native objects should reference the host diagnostic path.
     for (auto [check, host] : native_contracts_) check->list().swap(host->list());

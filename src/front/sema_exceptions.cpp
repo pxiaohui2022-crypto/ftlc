@@ -562,6 +562,37 @@ static void collect_calls(Expr* e, Vec<Func*>& out, const ThrowFilter& tf) {
     }
 }
 
+// Native callbacks and contract checks have no landing pad. FTLC's internal
+// exception flags cannot prove external or indirect calls safe. Walk the
+// complete set of direct callees after lazy definitions have been resolved.
+Func* Parser::native_unwind_target(Func* root, bool worker, UnorderedSet<Func*>& visited) {
+    Vec<Func*> pending{root};
+    while (!pending.empty()) {
+        Func* f = pending.back();
+        pending.pop_back();
+        while (f->link) f = f->link;
+        if (!visited.insert(f).second) continue;
+        if (f->may_throw || f->exc_checks || f->noexcept_false || f->nx_defer || f->native_indirect
+            || f->fp_thunk || f->dispatcher || f->is_pure || f->body_errors
+            || (f->is_virtual && !f->is_final && !(f->cls && f->cls->sd && f->cls->sd->is_final)))
+            return f;
+        if (!f->body) {
+            if (f->strict_noexcept) continue;
+            // The generated worker also calls the host team and lock API.
+            // Ordinary external C linkage alone provides no such guarantee.
+            if (worker && f->extern_c) {
+                StringView n = interner().name(f->name);
+                if (n == "omp_get_num_threads" || n == "omp_get_thread_num" || n == "GOMP_barrier"
+                    || n == "GOMP_atomic_start" || n == "GOMP_atomic_end" || n == "GOMP_critical_start"
+                    || n == "GOMP_critical_end") continue;
+            }
+            return f;
+        }
+        collect_calls(f->body, pending, ThrowFilter{});
+    }
+    return nullptr;
+}
+
 void Parser::finish_exceptions() {
     if (!exc_active_) return;
     for (usize k = 0, a = 0; k < static_objs_.size() || a < exc_types_.size();) {
