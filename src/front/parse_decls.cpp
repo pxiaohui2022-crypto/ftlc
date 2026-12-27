@@ -1593,6 +1593,8 @@ Type* Parser::struct_spec() {
         }
         if (st->sd->complete && st->sd->def_pos && st->sd->def_pos >= user_start_ && !anon && class_redefined(st, name_at)) return st;
         st->sd->def_pos = u32(pos_), st->sd->def_unit = u32(tu_count_);
+        if (StringView module = native_module_at(loc); !module.empty())
+            native_class_modules_.try_emplace(st->sd, module);
         if (cxx_td_key && cxx()) tags_.try_emplace(cxx_td_key, st);
         packed_body_ = packed ? packed_attr : pragma_pack;
         class_body(st, name);
@@ -5601,15 +5603,19 @@ void Parser::top_level() {
     }
     struct RestoreExternC {
         Parser* p;
-        bool v;
+        bool v, spec;
         bool on = false;
         ~RestoreExternC() {
-            if (on) p->user_extern_c_ = v;
+            if (on) {
+                p->user_extern_c_ = v;
+                p->user_linkage_spec_ = spec;
+            }
         }
-    } restore_extern_c{this, user_extern_c_};
+    } restore_extern_c{this, user_extern_c_, user_linkage_spec_};
     if (cxx() && is(Tok::KwExtern) && peek(1).kind == Tok::StrLit) {
         bool saved = extern_c_, c_link = unit_langs_ && lx_.strings[peek(1).str] == "C";
         restore_extern_c.on = true;
+        user_linkage_spec_ = true;
         user_extern_c_ = lx_.strings[peek(1).str] == "C";
         pos_ += 2;
         if (accept(Tok::LBrace)) {
@@ -6501,7 +6507,7 @@ void Parser::top_level() {
                     || (cxx() && !ds.is_extern && !ds.is_inline && ty->kind != TypeKind::Ref
                         && (ty->elem()->is_ptr() ? (ds.is_constexpr && !ds.is_constinit) || (gcv & Var::obj_const)
                                          : ds.is_const && !((spec_cv_ | ty->cv) & Type::cv_volatile))
-                        && !declared_extern()));
+                        && !declared_extern() && native_module_at(dloc).empty()));
             global_var(name, ty, ds, dloc);
             decl_internal_ = false;
             if (const Entry* e = lookup(name); gcv && cxx() && e && e->kind == EntryKind::Var)
@@ -6669,6 +6675,8 @@ bool Parser::tu_unit_defines_same(u32 name, usize pos) {
 
 bool Parser::weak_definition() const { return var_attrs_ && (var_attrs_->fn & FnAttr::Weak); }
 void Parser::add_section(Var* g, u32 s) {
+    if (s && g->tls && lex_options.native_object)
+        fatal(g->loc, "--native-object: custom TLS sections are unsupported");
     if (!s || g->tls) return;
     StringView n = interner().name(s - 1);
     for (StringView startup : {".init_array", ".fini_array", ".preinit_array", ".ctors", ".dtors"})
@@ -7038,8 +7046,9 @@ void Parser::native_data_name(Var* g, u32 ns, bool internal, SrcLoc loc) {
     // An extern redeclaration inherits any earlier internal linkage.
     auto [it, fresh] = prog_.native_data.try_emplace(g);
     if (!fresh || internal) return;
-    if (g->tls || g->weak_undef) fatal(loc, "--native-object: unsupported weak or TLS global");
+    if (g->weak_undef) fatal(loc, "--native-object: unsupported weak global");
     String name(interner().name(g->name));
+    String module = itanium_module(native_module_at(loc));
     if (ns && !user_extern_c_) {
         Vec<StringView> scopes;
         for (u32 n = ns; n; n = nss_[n].parent) {
@@ -7051,8 +7060,8 @@ void Parser::native_data_name(Var* g, u32 ns, bool internal, SrcLoc loc) {
             prefix += std::to_string(scopes[k-1].size());
             prefix += scopes[k-1];
         }
-        name = prefix + std::to_string(name.size()) + name + "E";
-    }
+        name = prefix + module + std::to_string(name.size()) + name + "E";
+    } else if (!module.empty()) name = "_Z" + module + std::to_string(name.size()) + name;
     it->second = std::move(name);
 }
 
@@ -7100,8 +7109,11 @@ void Parser::global_var(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     if (exchange(init_abandoned_, false)) temps_.resize(tm);
     global_temps(tm, loc);
     if (!ds.is_extern) static_dtor_only(global_named(name), n_objs, loc);
-    if (ti->body->list().size() > before)
+    if (ti->body->list().size() > before) {
+        if (lex_options.native_object)
+            fatal(loc, "--native-object: dynamic TLS initialization is unsupported");
         if (const Entry* e = lookup(name); e && e->kind == EntryKind::Var) static_cast<Var*>(e->p)->tls_dyn = true;
+    }
 }
 
 void Parser::global_temps(usize mark, SrcLoc loc) {
@@ -7393,6 +7405,13 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     else if (g->undefined && weak_definition()) g->undefined = false, g->weak_undef = true;
     if (weak_definition() || pragma_weak(name)) made_weak(g);
     if (lex_options.native_object && !in_runtime()) {
+        if (g->tls != ds.is_tls)
+            fatal(loc, "--native-object: conflicting TLS declarations for '{}'", interner().name(name));
+        if (g->tls && (ty->kind == TypeKind::Ref || ds.is_inline))
+            fatal(loc, "--native-object: unsupported inline or reference TLS variable");
+        // A C++ import can require a per-variable initialization thunk.
+        if (g->tls && cxx() && g->undefined && !constinit_vars_.contains(g))
+            fatal(loc, "--native-object: external C++ TLS requires constinit");
         if (weak_definition() || pragma_weak(name))
             fatal(loc, "--native-object: unsupported weak global '{}'", interner().name(name));
         if (!decl_internal_ && ds.is_inline && !g->is_const)
@@ -7422,7 +7441,7 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         return;
     }
     if (cxx() && ds.is_extern && !init && !paren) {
-        g->tls_undef = fresh && g->tls && !in_runtime();
+        g->tls_undef = fresh && g->tls && !in_runtime() && !lex_options.native_object;
         return;
     }
     if (cxx() && !init && !paren && ty->is_class() && !in_runtime() && implicit_default_ctor_deleted(ty)) [[unlikely]] {

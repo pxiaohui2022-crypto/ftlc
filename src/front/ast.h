@@ -793,6 +793,7 @@ struct Program {
     Vec<Func*> roots;
     UnorderedMap<const Func*, Array<u32, 3>> host_names;
     UnorderedMap<const Func*, String> native_cxx_names;
+    UnorderedMap<const Func*, String> native_cxx_base_names;
     UnorderedMap<const Var*, String> native_data;
 
     Var* exc_active = nullptr;
@@ -819,5 +820,6 @@ String ubsan_type_name(const Type* t, bool cxx);
 bool obj_vol(const Expr* e);
 bool points_to_vol(const Expr* p);
 bool trivially_copyable(Type* t);
+bool native_aggregate_type(Type* t);
 
 }

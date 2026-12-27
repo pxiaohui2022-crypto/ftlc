@@ -53,13 +53,13 @@ reject() {
 }
 reject 'int f() { return 0; }' 'no C-linkage'
 reject 'extern "C" int f(int a, ...) { return a; }' 'unsupported C ABI'
-reject 'struct S { int x; }; extern "C" S f(S a) { return a; }' 'unsupported C ABI'
+reject 'struct S { int x:4; }; extern "C" S f(S a) { return a; }' 'unsupported C ABI'
 reject 'extern "C" int f(int (*op)(int, ...)) { return op(1, 2); }' 'unsupported callback'
 reject 'extern "C" void f(int *x) {
 #pragma omp parallel for
     for (int j = 0; j < 3; ++j) x[j]++;
 }' 'OpenMP directives'
-reject 'thread_local int n; extern "C" int f() { return ++n; }' 'TLS'
+reject 'int init(); thread_local int n=init(); extern "C" int f() { return ++n; }' 'TLS'
 cat > classify.cpp <<'EOF'
 #include <cmath>
 extern "C" int classify(double x) {

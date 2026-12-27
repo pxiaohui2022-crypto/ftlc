@@ -452,6 +452,12 @@ struct Function {
     bool fnptr_unchecked = false;
     bool undefined = false;
     i8 native_return_bytes = 0; // Signedness of the width selects sign/zero extension.
+    i32 native_tls_index = -1; // __tls_get_addr uses a linker-generated descriptor.
+    bool native_aggregate = false;
+    // A nonzero entry denotes a stack object, represented by its address
+    // in IR. Indices follow the final register-expanded parameter list.
+    Vec<u32> native_byval;
+    u32 byval_size(usize k) const { return k < native_byval.size() ? native_byval[k] : 0; }
     bool undefined_called = false;
     bool may_rem = false;
     bool may_div = false;
@@ -746,6 +752,7 @@ struct Global {
     bool readonly = false;
     bool native_public = false;
     bool native_import = false;
+    Function* native_tls_addr = nullptr;
     struct Reloc {
         u32 offset;
         i32 string_index;
@@ -796,6 +803,7 @@ struct Module {
     u64 max_memory = 0;
     UnorderedMap<const Function*, Pair<String, String>> host_imports;
     Vec<Pair<Function*, String>> host_exports;
+    Vec<Function*> native_aggregate_imports;
     UnorderedMap<i32, Function*> native_workers;
     UnorderedMap<i32, Function*> native_callbacks;
     i64 fn_ids = 0;

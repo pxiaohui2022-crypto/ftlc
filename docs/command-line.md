@@ -80,16 +80,33 @@ options via `-Wl,` or `-Xlinker`. Supply an ABI-compatible toolchain on PATH.
 The kernels can make direct calls to C functions in prebuilt libraries. Supply any required headers with `-I`.
 Run `sh tests/native_object.sh ./build/stage1` for shared library and archive examples.
 
-The supported boundary is fixed-arity functions with integer, float, double and data pointer arguments,
-returning void, an integer up to 64 bits, a float, a double or a data pointer.
+Fixed-arity functions can pass and return integers up to 64 bits, float,
+double, data pointers and naturally aligned trivial structs. Void returns
+are also supported. A struct may contain these scalar types, fixed-size
+arrays and other supported structs. The SysV ABI places small structs in
+integer and/or vector registers when the entire argument fits. Larger
+structs and spilled arguments use the stack. Results larger than 16 bytes
+use caller-provided storage. Unions, bit-fields, packed layouts, reference
+fields, empty structs and alignment above 8 bytes are unsupported.
+Run `sh tests/native_aggregates.sh ./ftlc` for C and C++ examples.
 Function pointers with supported scalar signatures use native addresses, including
 in static callback tables. Run `sh tests/native_callback.sh ./build/stage1` for examples.
-Keep storage ownership, exceptions, TLS and runtime initialization on the host. Do not pass C++ library objects
+Keep storage ownership, exceptions and runtime initialization on the host. Do not pass C++ library objects
 or FTLC function IDs across this interface. Ordinary static storage with constant initializers,
 zero-initialized arrays and data pointers is supported. Public data symbols use the GOT for
 inter-object reads and writes. Use matching layouts and declarations in all translation units.
 Avoid weak definitions, aliases, mutable inline variables and dynamic initialization.
 Run `sh tests/native_data.sh ./build/stage1` for C and C++ examples.
+
+Native objects support C `_Thread_local` and C++ `thread_local` variables with zero or
+constant initializers that need no address relocations. The x86-64 Linux backend
+uses ELF general-dynamic TLS so shared libraries can also be loaded with `dlopen`.
+Use matching declarations in every translation unit. For C++ imports, declare
+`extern constinit thread_local int counter;` (C++20 or later). This excludes
+variables that need a dynamic initialization thunk. TLS destructors, inline variables,
+static data members and variable templates are unsupported. Run
+`sh tests/native_tls.sh ./build/stage1` for examples.
+
 Unsupported relocations, including absolute jump tables, fail
 at emission. This mode has no startup CPU check, so choose a compatible target ISA.
 Ordinary `-c` retains the original FTLC unit format. Link native objects with the host toolchain.
@@ -107,18 +124,28 @@ Non-inline out-of-class definitions of ordinary methods also work for
 non-nested classes with naturally aligned scalar fields and no base classes
 or virtual functions. This includes static, const and ref-qualified methods.
 The caller owns the object and passes its address as the implicit `this`
-argument to non-static methods. Constructors, destructors, bit-fields, custom packing and
-over-aligned layouts are outside this subset.
+argument to non-static methods. Pointers and references to such classes
+can be parameters or return values. Non-inline constructors (including copy
+and move) and destructors, including out-of-class `= default` definitions,
+use the Itanium complete-object symbols C1/D1.
+Definitions also export the equivalent base-object symbols C2/D2. Classes
+with non-trivial destructors must not cross this boundary by value. Bit-fields,
+custom packing, over-aligned layouts and `abi_tag` attributes are outside
+this subset.
 
 ```sh
 ftlc --native-link -fnative-cxx -O3 -c math.cpp -o math.o
 g++ -O3 main.cpp math.o -o run
 sh tests/native_cxx.sh ./ftlc
 sh tests/native_members.sh ./ftlc
+sh tests/native_lifetime.sh ./ftlc
 ```
 
-Keep by-value class arguments and results, templates, member pointers, variadic functions,
-global constructors, TLS and exceptions off this boundary. Do not let an
+Free functions can pass and return the same trivial structs by value.
+Classes with non-trivial or deleted copy/move constructors, explicit
+destructors, base classes or virtual methods are outside this subset.
+Keep templates, member pointers, variadic functions,
+global constructors, dynamic TLS initialization and exceptions off this boundary. Do not let an
 exception unwind through a native frame. This subset does not offer a
 compatible C++ standard library or the full Itanium ABI.
 

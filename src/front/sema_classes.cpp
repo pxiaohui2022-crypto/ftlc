@@ -5,6 +5,25 @@
 
 namespace Ftl {
 
+String itanium_module(StringView module, bool partition) {
+    // Entities belong to the primary module. Only the initialization
+    // function distinguishes partitions, with P on the first component.
+    String result;
+    bool part = false;
+    while (!module.empty()) {
+        usize end = module.find_first_of(".:");
+        StringView id = module.substr(0, end);
+        result += part ? "WP" : "W";
+        result += std::to_string(id.size());
+        result += id;
+        if (end == StringView::npos) break;
+        part = module[end] == ':';
+        if (part && !partition) break;
+        module.remove_prefix(end + 1);
+    }
+    return result;
+}
+
 const Entry* Parser::frame_entry_in(const ClassSnap& cs, u32 sym) {
     if (!((cs.bloom[(sym >> 6) & 3] >> (sym & 63)) & 1)) return nullptr;
     auto it = std::lower_bound(cs.names.begin(), cs.names.end(), sym, [](const Pair<u32, Entry>& a, u32 b) {
@@ -211,6 +230,8 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
             bind_template_params(b);
             pos_ = td->pos;
             auto vds = decl_spec();
+            if (lex_options.native_object && vds.is_tls && !in_runtime())
+                fatal(loc, "--native-object: TLS variable templates are unsupported");
             Type* vt = vds.ty;
             obj_align = vds.align;
             while (accept(Tok::Star)) {
@@ -270,6 +291,8 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
     bind_template_params(b);
     pos_ = td == primary ? decl_pos : td->pos;
     auto vds = decl_spec();
+    if (lex_options.native_object && vds.is_tls && !in_runtime())
+        fatal(loc, "--native-object: TLS variable templates are unsupported");
     Type* vt = vds.ty;
     obj_align = vds.align;
     bool deduced = vds.is_auto && !is(Tok::Star);
@@ -2666,6 +2689,7 @@ Type* Parser::class_body(Type* st, u32 name) {
             bool ne = last_noexcept_, strict = last_noexcept_strict_;
             if (is_dtor && !last_noexcept_spec_) ne = strict = implicit_nx_dtor = true;
             Func* f = make_method(st, is_dtor ? S_dtor : name, fty, params, false);
+            if (is_inline && native_class_modules_.contains(sd)) f->declared_inline = true;
             declaration_attrs(f, member_from);
             f->is_noexcept = ne;
             f->strict_noexcept = strict;
@@ -3010,7 +3034,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                 f->strict_noexcept = last_noexcept_strict_ && !in_runtime();
                 if (nx_at) defer_nx(f, st, nx_at, params);
                 declaration_attrs(f, member_from);
-                if (ds.is_inline) f->declared_inline = true;
+                if (ds.is_inline || (is_inline && native_class_modules_.contains(sd))) f->declared_inline = true;
                 if (!in_runtime())
                     f->constexpr_kind = max<u8>(
                         f->constexpr_kind, is_consteval || ds.is_consteval ? 3 : is_constexpr || ds.is_constexpr ? 2 : 1
@@ -3030,6 +3054,8 @@ Type* Parser::class_body(Type* st, u32 name) {
                 break;
             }
             if (is_static || ds.is_static) {
+                if (lex_options.native_object && ds.is_tls && !in_runtime())
+                    fatal(dloc, "--native-object: TLS static data members are unsupported");
                 Var* g = arena().make<Var>();
                 String full = String(interner().name(sd->name)) + "::" + String(interner().name(fname));
                 g->name = interner().intern(full);
@@ -4347,8 +4373,14 @@ void Parser::member_tail_rest(Func* f, Vec<Var*>& params, bool listed) {
     }
     if (is(Tok::LBrace) || is(Tok::Colon)
         || (is_ident(S_try) && (peek(1).kind == Tok::LBrace || peek(1).kind == Tok::Colon))) {
-        f->lazy = f->req_pos ? arena().make<LazyBody>(pos_, params) : arena().make<LazyBody>(pos_, std::move(params));
         f->in_class = true;
+        // A method defined inside a named-module class is not implicitly inline.
+        // Emit its body in the owner, keeping just its declaration in importers.
+        bool external = module_member(f);
+        if (!external || !parse_setup.native_module_imported || !parse_setup.native_module_imported(f->loc)) {
+            f->lazy = f->req_pos ? arena().make<LazyBody>(pos_, params) : arena().make<LazyBody>(pos_, std::move(params));
+            if (external) use(f);
+        }
         skip_method_body();
         accept(Tok::Semi);
         return;
@@ -7634,6 +7666,10 @@ void Parser::out_of_class_body(Type* cls, u32 name, Type* fty, Vec<Var*>& params
         target->default_assign = !target->is_ctor && target->method == S_assign;
         target->lazy = arena().make<LazyBody>(0, params);
         parse_lazy(target);
+        // Unlike a member defaulted on its first declaration, this is an
+        // out-of-line definition. Its synthesized body needs a native symbol.
+        if (parse_setup.native_cxx && target->body && (target->is_ctor || target->method == S_dtor))
+            target->lazy = nullptr;
         return;
     }
     if (unit_end_made_.erase(target)) target->body = nullptr;
@@ -8141,6 +8177,9 @@ String Parser::mangle_plain(Type* t) {
                     r = om.starts_with('N') ? om.substr(1, om.size() - 2) : om;
                     nested = true;
                 }
+            if (!t->sd->outer && !native_class_modules_.empty())
+                if (auto it = native_class_modules_.find(t->sd); it != native_class_modules_.end())
+                    r += itanium_module(it->second);
             r += r == "S" ? String(n) : std::to_string(n.size()) + String(n);
             if (t->sd->tmpl) {
                 r += "I";
@@ -8188,12 +8227,16 @@ struct ItaniumSubst {
     StringView p;
     Vec<StringView> table;
     bool bad = false;
-    usize name_end(usize i) {
+    usize id_end(usize i) {
         usize n = 0;
         if (i < p.size() && p[i] == 'L') ++i;
         while (i < p.size() && p[i] >= '0' && p[i] <= '9') n = n * 10 + usize(p[i++] - '0');
         if (!n || i + n > p.size()) bad = true;
         return bad ? p.size() : i + n;
+    }
+    usize name_end(usize i) {
+        while (i < p.size() && p[i] == 'W') i = id_end(i + 1);
+        return id_end(i);
     }
     usize disc_end(usize i) {
         if (i >= p.size() || p[i] != '_') return i;
@@ -8240,7 +8283,7 @@ struct ItaniumSubst {
         if (c == 'S' && i + 1 < p.size() && std::strchr("oid", p[i + 1])) return i + 2;
         if (c == 'S' && p.substr(i, 2) == "Sa") return skip_args(i + 2);
         if (c == 'S' && p.substr(i, 2) == "St") i += 2;
-        else if (c < '0' || c > '9') return bad = true, p.size();
+        else if (c != 'W' && (c < '0' || c > '9')) return bad = true, p.size();
         i = name_end(i);
         return i < p.size() && p[i] == 'I' ? skip_args(i) : i;
     }
@@ -8254,6 +8297,23 @@ struct ItaniumSubst {
         for (usize k = 0; k < table.size(); ++k)
             if (table[k] == key) return isize(k);
         return -1;
+    }
+    // Module prefixes occupy their own substitution slots, independently
+    // of any enclosing namespace. A later module may share just a prefix.
+    String module_prefix(usize& i) {
+        String r;
+        usize b = i;
+        while (i < p.size() && p[i] == 'W') {
+            usize start = i;
+            i = id_end(i + 1);
+            StringView key = p.substr(b, i - b);
+            if (isize k = find(key); k >= 0) r = ref_of(usize(k));
+            else {
+                table.push_back(key);
+                r += p.substr(start, i - start);
+            }
+        }
+        return r;
     }
     String args(usize& i) {
         String r(1, p[i]);
@@ -8282,7 +8342,7 @@ struct ItaniumSubst {
             i = e;
             return String(key);
         }
-        if (c == 'N' || (c >= '0' && c <= '9') || c == 'S') return name(i, e);
+        if (c == 'N' || (c >= '0' && c <= '9') || c == 'S' || c == 'W') return name(i, e);
         if (isize k = find(key); k >= 0) {
             i = e;
             return ref_of(usize(k));
@@ -8358,6 +8418,7 @@ struct ItaniumSubst {
         }
         for (usize n = 0; n < ends.size(); ++n) {
             if (ends[n] <= done) continue;
+            if (p[done] == 'W') r += module_prefix(done);
             if (p[done] == 'I') r += args(done);
             else r += String(p.substr(done, ends[n] - done)), done = ends[n];
             if (bad) return {};
@@ -8375,8 +8436,9 @@ String Parser::native_cxx_name(Func* f) {
     // in the calling convention, but never in the encoded parameter list.
     bool method = f->method != 0;
     bool has_this = method && !f->is_static;
-    if (f->hidden != (has_this ? 1 : 0) || f->va || f->ty->variadic || f->ty->kind != TypeKind::Func) return {};
-    auto simple = [](Type* t) {
+    bool sret = !method && f->ty->base->is_struct();
+    if (f->hidden != (has_this || sret ? 1 : 0) || f->va || f->ty->variadic || f->ty->kind != TypeKind::Func) return {};
+    auto scalar = [](Type* t) {
         if (t->kind == TypeKind::Ptr && !t->mem_of && native_callback_type(t->base)) return true;
         if (t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref) {
             if (t->mem_of || t->copy_in || t->nullp) return false;
@@ -8384,7 +8446,6 @@ String Parser::native_cxx_name(Func* f) {
         }
         return !t->is_enum && t->kind <= TypeKind::Double;
     };
-    if (!simple(f->ty->base)) return {};
     StringView name = interner().name(method ? f->method : f->name);
     if (!method) {
         String prefix = ns_prefix(f->ns);
@@ -8393,29 +8454,42 @@ String Parser::native_cxx_name(Func* f) {
     auto ident = [](StringView s) {
         return !s.empty() && s.find_first_not_of("_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") == StringView::npos;
     };
-    if (!ident(name)) return {};
-    String result = "_Z";
-    Vec<StringView> scopes;
-    if (method) {
-        if (!f->cls || !f->cls->sd || f->is_virtual || f->is_ctor || f->method == S_dtor
-            || f->vol_method || f->xobj || (has_this && (f->ty->params.empty()
-                || f->ty->params[0]->kind != TypeKind::Ptr || f->ty->params[0]->base != f->cls))) return {};
-        const StructDef* sd = f->cls->sd;
+    auto plain_class = [&](Type* t) {
+        if (!t || !t->is_struct() || !t->sd) return false;
+        const StructDef* sd = t->sd;
         if (!sd->complete || !sd->user_class || sd->is_union || sd->polymorphic || sd->lib_base
             || sd->outer || sd->tmpl || sd->packed_layout || sd->pragma_pack || !sd->bases.empty()
-            || !sd->unnamed_bits.empty()) return {};
+            || !sd->unnamed_bits.empty() || sd->local_class || sd->is_closure
+            || !ident(interner().name(sd->name))) return false;
+        for (u32 n = sd->ns; n; n = nss_[n].parent) {
+            if (!nss_[n].sym) return false;
+            StringView id = interner().name(nss_[n].sym);
+            if (!ident(id) || id == "std") return false;
+        }
         // Only share natural layouts made of scalar fields; access control
         // and default member initializers do not change their ABI.
         u32 align = 1;
         for (const Field& field : sd->fields) {
-            if (!simple(field.ty) || field.ty->kind == TypeKind::Ref || field.bit_width || field.no_unique
-                || field.in_union || field.anon_of || field.align || field.packed_align) return {};
+            if (!scalar(field.ty) || field.ty->kind == TypeKind::Ref || field.bit_width || field.no_unique
+                || field.in_union || field.anon_of || field.align || field.packed_align) return false;
             align = max(align, field.ty->align);
         }
-        if (f->cls->align != align) return {};
-        StringView id = interner().name(sd->name);
-        if (!ident(id)) return {};
-        scopes.push_back(id);
+        return t->align == align;
+    };
+    auto simple = [&](Type* t) {
+        return scalar(t) || ((t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref)
+            && !t->mem_of && !t->copy_in && !t->nullp && plain_class(t->base));
+    };
+    bool special = f->is_ctor || f->method == S_dtor;
+    if (special ? !has_this || f->ty->base->kind != TypeKind::Void : !ident(name)) return {};
+    if (sret ? !native_aggregate_type(f->ty->base) : !simple(f->ty->base)) return {};
+    String result = "_Z";
+    Vec<StringView> scopes;
+    if (method) {
+        if (!plain_class(f->cls) || f->is_virtual || f->vol_method || f->xobj
+            || (has_this && (f->ty->params.empty() || f->ty->params[0]->kind != TypeKind::Ptr
+                || f->ty->params[0]->base != f->cls))) return {};
+        scopes.push_back(interner().name(f->cls->sd->name));
     }
     for (u32 n = f->ns; n; n = nss_[n].parent) {
         if (!nss_[n].sym) return {};
@@ -8423,30 +8497,63 @@ String Parser::native_cxx_name(Func* f) {
         if (!ident(id) || id == "std") return {};
         scopes.push_back(id);
     }
+    String module;
+    if (method) {
+        if (auto it = native_class_modules_.find(f->cls->sd); it != native_class_modules_.end())
+            module = itanium_module(it->second);
+    } else if (auto it = native_func_modules_.find(f); it != native_func_modules_.end())
+        module = itanium_module(it->second);
     if (!scopes.empty()) result += 'N';
     if (method && f->const_method) result += 'K';
     if (method && f->ref_qual) result += f->ref_qual == 2 ? 'O' : 'R';
+    String scope;
+    Vec<usize> ends;
     for (usize k = scopes.size(); k; --k) {
-        result += std::to_string(scopes[k-1].size());
-        result += scopes[k-1];
+        if (method && k == 1) scope += module;
+        scope += std::to_string(scopes[k-1].size());
+        scope += scopes[k-1];
+        if (!method || k > 1) ends.push_back(scope.size());
     }
-    result += std::to_string(name.size());
-    result += name;
+    if (!method) scope += module;
+    result += scope;
+    usize variant = result.size() + 1;
+    if (special) result += f->is_ctor ? "C1" : "D1";
+    else {
+        result += std::to_string(name.size());
+        result += name;
+    }
     if (!scopes.empty()) result += 'E';
-    if (f->ty->params.size() == f->hidden) return result + "v";
+    if (f->ty->params.size() == f->hidden) result += 'v';
     String plain;
     for (usize j = f->hidden; j < f->ty->params.size(); ++j) {
         Type* p = f->ty->params[j];
-        if (!simple(p)) return {};
+        if (p->copy_in) {
+            if (method || !native_aggregate_type(p->base) || !ident(interner().name(p->base->sd->name))) return {};
+            p = p->base;
+        } else if (!simple(p)) return {};
         plain += mangle_plain(p->cv ? p->unq : p);
     }
-    // Each enclosing namespace and class consumes a substitution slot before
-    // repeated parameter types (e.g. multiple output references).
-    ItaniumSubst s{plain, {}, false};
-    s.table.resize(scopes.size());
+    // Namespace and class prefixes are also substitution candidates in
+    // parameter names, in particular the class in its own copy constructor.
+    ItaniumSubst s{module, {}, false};
+    for (usize end : ends) s.table.push_back(StringView(scope).substr(0, end));
+    if (!module.empty()) {
+        usize pos = 0;
+        s.module_prefix(pos);
+    }
+    if (method) s.table.push_back(scope);
+    s.p = plain;
     usize i = 0;
     while (i < plain.size() && !s.bad) result += s.type(i);
-    return s.bad || i != plain.size() ? String{} : result;
+    if (s.bad || i != plain.size()) return {};
+    // No bases, virtuals or VTT parameters: complete and base-object
+    // constructors/destructors have identical semantics and entry points.
+    if (special && f->body) {
+        String base = result;
+        base[variant] = '2';
+        prog_.native_cxx_base_names.emplace(f, std::move(base));
+    }
+    return result;
 }
 
 String Parser::mangle(Type* t) {
@@ -9436,4 +9543,30 @@ Pair<Var*, Var*>* Parser::field_static() {
 }
 
 bool trivially_copyable(Type* t) { return trivial_copy(t); }
+
+// Only admit layouts whose complete object representation is shared with
+// the host. In particular, a non-trivial C++ copy or destructor would need
+// an invisible reference, not the ordinary SysV aggregate classification.
+bool native_aggregate_type(Type* t) {
+    if (!t->is_struct() || !t->sd || !t->size || t->align > 8) return false;
+    const StructDef& sd = *t->sd;
+    if (!sd.complete || sd.is_union || sd.fields.empty() || !sd.bases.empty() || sd.polymorphic
+        || sd.dtor || sd.dtor_hidden || sd.sm.del(SmCopyCtor | SmMoveCtor) || sd.deleted_members
+        || sd.lib_base || sd.outer || sd.local_class || sd.is_closure
+        || sd.tmpl || sd.packed_layout || sd.pragma_pack || !sd.unnamed_bits.empty()
+        || interner().name(sd.name).starts_with("__ftl_") || !trivially_copyable(t)) return false;
+    u32 align = 1;
+    for (const Field& field : sd.fields) {
+        Type* p = field.ty;
+        if (!p || !p->size || field.bit_width || field.no_unique || field.in_union || field.anon_of
+            || field.align || field.packed_align || field.is_volatile || field.offset % p->align) return false;
+        align = max(align, p->align);
+        while (p->kind == TypeKind::Array && p->count > 0) p = p->base;
+        if (p->bitw || p->atomic || p->is_enum || p->mem_of || p->nullp) return false;
+        if (p->is_struct() ? !native_aggregate_type(p)
+                           : !p->is_scalar() || p->size > 8 || (p->is_ptr() && p->base->kind == TypeKind::Func))
+            return false;
+    }
+    return t->align == align;
+}
 }

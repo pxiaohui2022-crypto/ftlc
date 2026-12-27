@@ -529,6 +529,9 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
         f->c_runtime = runtime_c_pos(pos_);
         f->param_cv = pcv;
         f->extern_c = cxx() && user_extern_c_ && !in_runtime() && !cur_class_;
+        // A later redeclaration or definition inherits the first declaration's attachment.
+        if (StringView module = native_module_at(loc); !module.empty())
+            native_func_modules_.emplace(f, module);
         if (unit_langs_ && !in_runtime() && !cur_ns_ && c_linkage()) f->c_linkage = cxx() ? 2 : 1;
         prog_.funcs.push_back(f);
         set_defaults(f, params);

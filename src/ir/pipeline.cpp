@@ -791,6 +791,7 @@ static u64 facts_key(const Function& f) {
     Hasher h;
     auto bytes = [&h](const auto& v) { h.field({reinterpret_cast<const char*>(v.data()), v.size() * sizeof(v[0])}); };
     bytes(f.params), bytes(f.no_capture), bytes(f.restrict_params), bytes(f.deref_params), bytes(f.switch_weights);
+    bytes(f.native_byval);
     h.add_u64(f.written_params).add_u64(f.asm_impossible_at).add_u64(u64(f.next_id));
     h.add_u64(u64(f.ret_ty) | u64(f.attrs) << 8 | u64(f.sret_size) << 24 | u64(f.ret_align) << 56);
     h.add_u64(u64(f.writes_other) | u64(f.reachable) << 1 | u64(f.avx512_target) << 2 | u64(f.is_runtime) << 3
@@ -968,8 +969,11 @@ void optimize(Module& m, int level, FunctionSink* sink) {
             scan.vector_insts.resize(kept);
         }
         bool inlined = inline_calls(m, true, &scan);
-        if (any_of(m.funcs, [](Function* f) { return f->reg_ret && f->naked_asm; })) {
-            for (Function* f : m.funcs) f->reg_ret &= f->naked_asm;
+        if (!m.native_aggregate_imports.empty() || any_of(m.funcs, [](Function* f) {
+                return f->native_aggregate || (f->reg_ret && f->naked_asm);
+            })) {
+            for (Function* f : m.funcs) f->reg_ret &= f->naked_asm || f->native_aggregate;
+            pass_in_registers(m, true);
             return_in_registers(m);
         }
         if (sink) sink->begin(m);

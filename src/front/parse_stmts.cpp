@@ -1750,6 +1750,10 @@ Stmt* Parser::local_decl() {
     decl_types_lazy_ = cxx() && is(Tok::KwTypedef) && !in_runtime();
     DeclSpec ds = decl_spec();
     decl_types_lazy_ = false;
+    if (lex_options.native_object && ds.is_tls && !ds.is_extern && !in_runtime() && fn_
+        && !(fn_->attrs & FnAttr::Internal)
+        && (fn_->declared_inline || fn_->in_class || fn_->tmpl_inst || fn_->constexpr_kind >= 2))
+        fatal(loc, "--native-object: TLS in inline or template functions requires shared storage");
     if (ds.is_constinit && !ds.const_kw) ds.is_constexpr = false;
     ConstexprInit cx_init(c_constexpr_init_, !cxx() && ds.is_constexpr);
     note_spelled_alias(spec_from, ds.ty);
@@ -1899,6 +1903,12 @@ Stmt* Parser::local_decl() {
                 bool native = lex_options.native_object && !in_runtime();
                 g = outer_var(gname, ns, ty, ds.is_tls, cst, dloc, native, gname == name);
                 if (native) native_data_name(g, ns, false, dloc);
+            }
+            if (lex_options.native_object && !in_runtime()) {
+                if (g->tls != ds.is_tls)
+                    fatal(dloc, "--native-object: conflicting TLS declarations for '{}'", interner().name(name));
+                if (g->tls && cxx() && g->undefined && !ds.is_constinit && !constinit_vars_.contains(g))
+                    fatal(dloc, "--native-object: external C++ TLS requires constinit");
             }
             {
                 Type *a = Types::unqual(g->ty), *b = Types::unqual(ty);

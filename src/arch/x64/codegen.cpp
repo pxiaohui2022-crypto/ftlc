@@ -286,7 +286,8 @@ constexpr CallConv sysv{
 };
 static_assert(-park_xmm_tmp == sysv.red_zone);
 
-[[gnu::always_inline]] inline Reg next_arg_reg(bool fp, int& gi, int& fi) {
+[[gnu::always_inline]] inline Reg next_arg_reg(bool fp, int& gi, int& fi, u32 byval = 0) {
+    if (byval) return NoReg;
     if (fp) return fi < sysv.n_float_args ? static_cast<Reg>(sysv.float_args[fi++]) : NoReg;
     return gi < sysv.n_int_args ? static_cast<Reg>(sysv.int_args[gi++]) : NoReg;
 }
@@ -348,7 +349,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
 
     void run() {
         if (dbg_) [[unlikely]] out_.dbg = std::make_unique<FuncDebug>();
-        for (int gi = 0, fi = 0; Ty t : f_.params) param_reg_.push_back(next_arg_reg(sse_arg(t), gi, fi));
+        for (int gi = 0, fi = 0; Ty t : f_.params)
+            param_reg_.push_back(next_arg_reg(sse_arg(t), gi, fi, f_.byval_size(param_reg_.size())));
         compact_ids(f_);
         prepare();
         analyze();
@@ -1615,6 +1617,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
 
     static bool has_stack_args(const Inst* call) {
+        if (call->callee && !call->callee->native_byval.empty()) return true;
         if (call->ops.size() <= 6) return false;
         int gi = 0, fi = 0;
         for (const Inst* o : call->ops) ++(sse_arg(o->ty) ? fi : gi);
@@ -1815,8 +1818,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
         if (i->op == Op::Call) {
             int gi = 0, fi = 0;
-            for (Inst* o : i->ops) {
-                i32 r = next_arg_reg(sse_arg(o->ty), gi, fi);
+            for (usize k = 0; k < i->ops.size(); ++k) {
+                Inst* o = i->ops[k];
+                i32 r = next_arg_reg(sse_arg(o->ty), gi, fi, i->callee ? i->callee->byval_size(k) : 0);
                 if (r >= 0 && !skip_[o->id] && intervals_[o->id].fixed_hint < 0)
                     intervals_[o->id].fixed_hint = i8(r);
             }
@@ -4012,13 +4016,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
         Vec<Pair<Inst*, i32>> from_stack;
         for (i64 k = 0; k < i64(f_.params.size()); ++k) {
             bool fp = sse_arg(f_.params[k]);
-            Reg src = next_arg_reg(fp, gi, fi);
+            u32 bytes = f_.byval_size(k);
+            Reg src = next_arg_reg(fp, gi, fi, bytes);
             Inst* arg = nullptr;
             for (Inst* x : args)
                 if (x->imm == k) arg = x;
             if (src == NoReg) {
                 if (arg && loc_[arg->id] != no_loc) from_stack.push_back({arg, 16 + 8 * si});
-                ++si;
+                si += bytes ? (bytes + 7) / 8 : 1;
                 continue;
             }
             if (!arg || loc_[arg->id] == no_loc) continue;
@@ -4051,7 +4056,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
         reg_moves(rr, es, xheld, xlate);
         for (auto& [arg, off] : from_stack) {
             Reg d = dest(arg, es);
-            if (is_xmm(d)) a_.movsd_rm(d, frame_mem(off));
+            if (f_.byval_size(arg->imm)) a_.lea(d, frame_mem(off));
+            else if (is_xmm(d)) a_.movsd_rm(d, frame_mem(off));
             else a_.mov_rm(d, frame_mem(off), true);
             finish(arg, d);
         }
@@ -4879,7 +4885,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     static inline const Vec<Function*> no_table_;
     bool tail_call(const Inst* c) const {
         if (!opt_ || c->op != Op::Call || !c->callee || has_stack_args(c)) return false;
-        if (c->callee->native_return_bytes || c->callee->native_indirect) return false;
+        if (c->callee->native_return_bytes || c->callee->native_indirect || c->callee->native_tls_index >= 0) return false;
         const Vec<Inst*>& in = c->block->insts;
         usize n = in.size();
         const Inst* hi = n >= 3 && in[n - 2]->op == Op::CallHi && in[n - 2]->ops[0] == c ? in[n - 2] : nullptr;
@@ -6464,8 +6470,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
         RegMask m = 0;
         if (c->op == Op::Call) {
             int gi = 0, fi = 0;
-            for (const Inst* o : c->ops)
-                if (Reg r = next_arg_reg(sse_arg(o->ty), gi, fi); r != NoReg) m |= RegMask{1} << r;
+            for (usize k = 0; k < c->ops.size(); ++k)
+                if (Reg r = next_arg_reg(sse_arg(c->ops[k]->ty), gi, fi, c->callee ? c->callee->byval_size(k) : 0);
+                    r != NoReg) m |= RegMask{1} << r;
         } else if (c->op == Op::Syscall && !is_inline_atomic_op(c)) {
             for (usize k = 0; k < c->ops.size() && k < std::size(syscall_regs); ++k) m |= RegMask{1} << syscall_regs[k];
         }
@@ -7499,7 +7506,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 Vec<Move> moves = std::move(call_moves_);
                 moves.clear();
                 moves.reserve(i->ops.size());
-                Vec<Inst*> stack_args;
+                Vec<usize> stack_args;
+                i64 stack_bytes = 0;
                 int gi = 0, fi = 0;
                 // Keep the indirect target in a non-argument register. The
                 // parallel move also resolves cycles involving the target.
@@ -7507,17 +7515,48 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 if (indirect) moves.push_back({RAX, i->ops[0]});
                 for (usize k = indirect ? 1 : 0; k < i->ops.size(); ++k) {
                     Inst* o = i->ops[k];
-                    if (Reg r = next_arg_reg(sse_arg(o->ty), gi, fi); r != NoReg) moves.push_back({r, o});
-                    else stack_args.push_back(o);
+                    u32 bytes = i->callee->byval_size(k);
+                    if (Reg r = next_arg_reg(sse_arg(o->ty), gi, fi, bytes); r != NoReg) moves.push_back({r, o});
+                    else {
+                        stack_args.push_back(k);
+                        stack_bytes += bytes ? (i64(bytes) + 7) & ~7LL : 8;
+                    }
                 }
-                i32 stack_bytes = i32(stack_args.size()) * 8;
-                if (stack_args.size() % 2) {
+                if (stack_bytes > INT32_MAX - 16) fatal("--native-object: stack argument area too large");
+                if (stack_bytes % 16) {
                     a_.alu_ri(Alu::Sub, RSP, 8, true);
                     stack_bytes += 8;
                 }
                 for (usize k = stack_args.size(); k-- > 0;) {
-                    Inst* o = stack_args[k];
-                    if (in_reg(o) && !is_xmm(reg_of(o))) {
+                    Inst* o = i->ops[stack_args[k]];
+                    if (u32 bytes = i->callee->byval_size(stack_args[k])) {
+                        // The callee receives a private object on the stack.
+                        // Copy the last partial word without reading past it.
+                        move_to(R11, o);
+                        i32 whole = i32(bytes & ~7u);
+                        if (bytes % 8) {
+                            a_.alu_ri(Alu::Sub, RSP, 8, true);
+                            i32 off = 0;
+                            for (int w : {4, 2, 1}) {
+                                if (!(bytes & w)) continue;
+                                Mem m{R11, NoReg, 1, whole + off};
+                                if (w == 4) a_.mov_rm(RAX, m, false);
+                                else a_.load_ext(RAX, m, w, false, false);
+                                a_.mov_mr(Mem{RSP, NoReg, 1, off}, RAX, w);
+                                off += w;
+                            }
+                        }
+                        if (whole <= 64) {
+                            for (i32 off = whole; off; off -= 8) a_.push_m(Mem{R11, NoReg, 1, off - 8});
+                        } else {
+                            a_.mov_ri(RAX, whole, false);
+                            usize top = a_.pos();
+                            a_.push_m(Mem{R11, RAX, 1, -8});
+                            a_.alu_ri(Alu::Sub, RAX, 8, true);
+                            usize back = a_.jcc(CNE);
+                            a_.patch32(back, u32(i64(top) - i64(back + 4)));
+                        }
+                    } else if (in_reg(o) && !is_xmm(reg_of(o))) {
                         a_.push(reg_of(o));
                     } else if (spilled(o)) {
                         a_.push_m(spill_mem(loc_[o->id]));
@@ -7545,6 +7584,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     // SysV variadic calls pass the vector register count in AL.
                     if (native_object_ && i->callee->undefined && i->callee->name == "printf")
                         a_.mov_ri(RAX, fi, false);
+                    // The psABI TLSGD sequence has fixed prefixes so the linker can
+                    // relax the LEA + resolver call to an executable's local access.
+                    if (i->callee->native_tls_index >= 0) {
+                        a_.byte(0x66), a_.byte(0x48), a_.byte(0x8D), a_.byte(0x3D);
+                        a_.u32le(0);
+                        a_.byte(0x66), a_.byte(0x66), a_.byte(0x48);
+                    }
                     if (indirect) a_.rr({0xFF}, 2, RAX, false);
                     else out_.calls.push_back({a_.call(), i->callee});
                     // A SysV callee only defines the low byte(s). FTLC uses
@@ -7556,7 +7602,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                         case 2: a_.movzx16(RAX, RAX); break;
                     }
                 }
-                if (stack_bytes) a_.alu_ri(Alu::Add, RSP, stack_bytes, true);
+                if (stack_bytes) a_.alu_ri(Alu::Add, RSP, i32(stack_bytes), true);
                 load_pinned_masks();
                 if (i->ty != Ty::None) finish(i, sse_arg(i->ty) ? XMM0 : RAX);
                 restore_after_call(i);
@@ -8337,6 +8383,7 @@ void key_signature(KeyWords& h, const Function& f) {
     key_u64(h, key_flags(f) | u64(f.reachable) << 12);
     key_bytes(h, f.restrict_params);
     key_bytes(h, f.params);
+    key_bytes(h, f.native_byval);
     key_pieces(h, f);
     key_u64(h, u64(f.byval_plan));
     h.add_u64(f.local_consts.size());
@@ -8421,6 +8468,7 @@ Hash128 code_key_t(const Function& f, const Module& m, const CodegenOptions& o, 
                     if (refs.callees.size() > n) {
                         const Function& c = *i->callee;
                         h.field(c.name);
+                        key_bytes(h, c.native_byval);
                         key_u64(h, u64(c.attrs) | u64(c.reg_ret) << 16 | u64(c.is_runtime) << 17
                                        | u64(c.fnptr_table.size()) << 18
                                        | u64(c.fnptr_unchecked) << 63);

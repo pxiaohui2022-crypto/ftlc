@@ -244,6 +244,53 @@ bool sysv_ret_pieces(Type* t, SmallVec<Function::RetPiece, 2>& out) {
     return true;
 }
 
+// SysV allocates all the eightbytes of a register aggregate together or
+// rolls back both register classes. A later scalar can still use any
+// remaining register. A memory result consumes the first integer register.
+void native_aggregate_abi(const Func* src, Function& f) {
+    Type* result = src->ty->base;
+    if (!result->is_struct() && !any_of(src->ty->params, [](const Type* p) { return p->copy_in; })) return;
+    f.native_aggregate = true;
+    f.arg_pieces.clear();
+    f.ret_pieces.clear();
+    if (result->is_struct()) {
+        f.reg_ret = sysv_ret_pieces(result, f.ret_pieces);
+        if (!f.reg_ret) f.ret_pieces.clear();
+        f.sret_size = result->size;
+        f.ret_align = u8(result->align);
+    }
+    unsigned gi = 0, xi = 0;
+    usize param = 0;
+    u64 stack_bound = 8 * f.params.size();
+    for (usize k = f.reg_ret ? 1 : 0; k < f.params.size(); ++k) {
+        Type* p = src->ty->params[k];
+        if (!p->copy_in) {
+            ++(p->is_float() ? xi : gi);
+            ++param;
+            continue;
+        }
+        p = p->base;
+        SmallVec<Function::RetPiece, 2> pieces;
+        if (sysv_ret_pieces(p, pieces)) {
+            unsigned words = (p->size + 7) / 8, fp = 0;
+            for (const auto& r : pieces) fp += r.mem == Ty::F32 || r.mem == Ty::F64;
+            if ((!fp || xi + fp <= target_fp_arg_regs) && (words == fp || gi + words - fp <= target_int_arg_regs)) {
+                if (k > 255) fatal("--native-object: aggregate parameter index too large");
+                for (const auto& r : pieces) f.arg_pieces.push_back({u8(k), 8, r});
+                gi += words - fp;
+                xi += fp;
+                param += words;
+                continue;
+            }
+        }
+        // Frame-relative offsets and call-site adjustments use disp32.
+        stack_bound += (u64(p->size) + 7) & ~7ULL;
+        if (stack_bound > INT32_MAX - 16) fatal("--native-object: stack argument area too large");
+        f.native_byval.resize(param + 1, 0);
+        f.native_byval[param++] = p->size;
+    }
+}
+
 bool reg_ret_pieces(Type* t, SmallVec<Function::RetPiece, 2>& out, u32 limit) {
     if (!t->is_struct() || t->size > limit || !trivially_copyable(t)) return false;
     if (target_has_x86_vector_ops && t->size == 16 && vector_object_align(t) == 16) {
@@ -395,6 +442,14 @@ class Lowerer {
             gl.lazy_guard = g->lazy_guard;
             gl.readonly = g->ro_image && !g->tls && !g->lazy_guard && !has_mutable(g->ty);
             if (opts.native_object) {
+                if (g->tls) {
+                    // Model the resolver as a real call for stack alignment and register spills.
+                    Function* fn = gl.native_tls_addr = arena().make<Function>();
+                    fn->undefined = true;
+                    fn->name = "__tls_get_addr";
+                    fn->ret_ty = ptr_ty;
+                    fn->native_tls_index = g->id;
+                }
                 auto it = prog.native_data.find(g);
                 if (it != prog.native_data.end() && !it->second.empty()) {
                     gl.name = it->second;
@@ -484,6 +539,10 @@ class Lowerer {
             irf->undefined = true;
             if (g->runtime && target_host_function(irf->name)) continue;
             if (mod.host_imports.contains(irf)) continue;
+            if (opts.native_object) {
+                native_aggregate_abi(g, *irf);
+                if (irf->native_aggregate) mod.native_aggregate_imports.push_back(irf);
+            }
             opts.undefined->push_back({g, u, irf});
         }
         if (opts.debug) {
@@ -515,8 +574,11 @@ class Lowerer {
         if (opts.native_object)
             for (Func* f : prog.roots) {
                 Function* fn = LowerShared::node_of(f).irf;
+                native_aggregate_abi(f, *fn);
                 auto it = prog.native_cxx_names.find(f);
                 mod.host_exports.push_back({fn, it == prog.native_cxx_names.end() ? fn->name : it->second});
+                if (auto base = prog.native_cxx_base_names.find(f); base != prog.native_cxx_base_names.end())
+                    mod.host_exports.push_back({fn, base->second});
             }
         if (prog.exc_active) mod.exc_flag = prog.exc_active->id;
         mod.fn_ids = prog.fn_ids;
@@ -673,6 +735,7 @@ class Lowerer {
     u32 alloca_count_ = 0;
     Block* cur_ = nullptr;
     Block* entry_ = nullptr;
+    Inst* last_tls_ = nullptr;
     Vec<Inst*> slots_;
     Vec<u8> decl_lowered_;
     Vec<u8> pun_ptr_;
@@ -805,6 +868,14 @@ class Lowerer {
         return i;
     }
     Inst* global_addr(i64 id) {
+        if (opts_.native_object && id >= 0 && sh_.mod.globals[id].native_tls_addr) {
+            // Reuse the descriptor lookup for a read-modify-write in one block.
+            Function* fn = sh_.mod.globals[id].native_tls_addr;
+            if (last_tls_ && last_tls_->block == cur_ && last_tls_->callee == fn) return last_tls_;
+            last_tls_ = emit(Op::Call, ptr_ty);
+            last_tls_->callee = fn;
+            return last_tls_;
+        }
         names_addr_ = true;
         Inst* g = emit(Op::GlobalAddr, ptr_ty);
         g->imm = id;

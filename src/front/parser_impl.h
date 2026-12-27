@@ -2852,6 +2852,18 @@ class Parser {
     bool extern_c_ = false;
     bool c_linkage() const { return !cxx() || extern_c_; }
     bool user_extern_c_ = false;
+    bool user_linkage_spec_ = false;
+    UnorderedMap<const Func*, StringView> native_func_modules_;
+    UnorderedMap<const StructDef*, StringView> native_class_modules_;
+    StringView native_module_at(SrcLoc loc) const {
+        if (!parse_setup.native_module_at || user_linkage_spec_ || !cxx() || in_runtime()) return {};
+        return parse_setup.native_module_at(loc);
+    }
+    bool module_member(const Func* f) const {
+        return parse_setup.native_cxx && !f->declared_inline && f->constexpr_kind < 2
+            && f->cls && f->cls->sd && !f->cls->sd->tmpl && !f->cls->sd->local_class
+            && native_class_modules_.contains(f->cls->sd);
+    }
     bool lang_at(usize pos) const;
     u32 hook_sym_[hook_count] = {};
     i32 hook_off_[hook_count];

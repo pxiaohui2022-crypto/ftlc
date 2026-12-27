@@ -259,7 +259,10 @@ Program Parser::run() {
             // even when the enclosing free function is externally visible.
             if (f->cls && f->cls->sd && (f->cls->sd->is_closure || f->cls->sd->local_class)) continue;
             if (f->ns && ns_prefix(f->ns).find("(anonymous") != String::npos) continue;
-            if (f->in_class) continue; // An in-class definition is implicitly inline.
+            if (f->in_class) {
+                if (!module_member(f)) continue;
+                if (f->body) f->lazy = nullptr;
+            }
             String n = native_cxx_name(f);
             if (n.empty() && f->body && !f->lazy)
                 fatal("-fnative-cxx: unsupported exported C++ definition '{}'", interner().name(f->name));
@@ -976,6 +979,8 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 } else if (d == 2 && t[i].kind == Tok::Ident) {
                     StringView a = attr_plain_name(interner().name(t[i].sym));
                     if (a == "hardbool") fatal_unsupported(t[i].loc(), Unsupported::hardbool);
+                    if (cxx && parse_setup.native_cxx && a == "abi_tag")
+                        fatal(t[i].loc(), "-fnative-cxx: unsupported abi_tag attribute");
                     if (a == "ms_abi") fatal_unsupported(t[i].loc(), Unsupported::ms_abi);
                     if (a == "scalar_storage_order") fatal_unsupported(t[i].loc(), Unsupported::scalar_storage_order);
                     if (a == "strub") fatal_unsupported(t[i].loc(), Unsupported::strub);
@@ -1249,6 +1254,8 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     lx.may_alias |= is_may_alias(sym);
                     if (sym == sym_ai || sym == sym_ai2) fattrs |= FnAttr::AlwaysInline;
                     if (a == "ms_abi") fatal_unsupported(t[k].loc(), Unsupported::ms_abi);
+                    if (cxx && parse_setup.native_cxx && a == "abi_tag")
+                        fatal(t[k].loc(), "-fnative-cxx: unsupported abi_tag attribute");
                     nua |= sym == sym_nua;
                     if (a == "deprecated") fattrs |= FnAttr::Deprecated;
                     if (k + 2 < j && t[k + 2].kind == Tok::StrLit) {

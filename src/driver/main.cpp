@@ -3303,11 +3303,13 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     && (t->base->kind != TypeKind::Func || native_callback_type(t->base)));
         };
         bool cpp = prog.native_cxx_names.contains(f);
-        auto argument = [&](const Type* t) {
+        auto argument = [&](Type* t) {
+            if (t->is_struct()) return !f->method && native_aggregate_type(t);
+            if (t->kind == TypeKind::Ref && t->copy_in) return !f->method && native_aggregate_type(t->base);
             return scalar(t) || (cpp && t->kind == TypeKind::Ref) || (t->is_integer() && t->size < 4);
         };
         if ((cxx && !f->extern_c && f != prog.main && !cpp) || f->ty->variadic || f->va
-            || (f->hidden && !(cpp && f->method && f->hidden == 1))
+            || (f->hidden && !(f->hidden == 1 && ((cpp && f->method) || f->ty->base->is_struct())))
             || (f->ty->base->kind != TypeKind::Void && !argument(f->ty->base))
             || !std::all_of(f->ty->params.begin(), f->ty->params.end(), argument))
             fatal("--native-object: unsupported C ABI signature for '{}'", interner().name(f->name));

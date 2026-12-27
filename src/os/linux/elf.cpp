@@ -406,8 +406,8 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
 // A host linker owns process startup, TLS and shared library resolution. Keep the
 // source-carrying -c format separate and reject code requiring a fixed address.
 void write_native_object(const char* path, LinkImage& img, const IR::Module& m) {
-    enum : u16 { Text = 1, Rodata, Data, Bss, RelaText, RelaData, Symtab, Strtab, Stack, Shstrtab, Count };
-    enum : u32 { Abs64 = 1, Pc32 = 2, Plt32 = 4, GotPcRel = 9 };
+    enum : u16 { Text = 1, Rodata, Data, Bss, Tdata, Tbss, RelaText, RelaData, Symtab, Strtab, Stack, Shstrtab, Count };
+    enum : u32 { Abs64 = 1, Pc32 = 2, Plt32 = 4, GotPcRel = 9, TlsGD = 19 };
     String text(reinterpret_cast<const char*>(img.code), img.code_size);
     String ro, rela, syms(24, '\0'), names(1, '\0'), sections(1, '\0');
     auto put = [](String& dst, auto... v) { (put_le(dst, v), ...); };
@@ -435,8 +435,46 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
         if (fn->text_pos < 0) fatal("missing local callback '{}'", fn->name);
         callbacks.emplace(fn, symbol(fn->name, 2, Text, u64(fn->text_pos)));
     }
-    u32 first_global = u32(syms.size() / 24);
     UnorderedMap<String, u32> external;
+    // TLSGD needs an STT_TLS symbol, even for a file-local definition.
+    String tdata;
+    u64 tdata_align = 1, tbss_align = 1, tbss_size = 0;
+    UnorderedMap<i32, u32> tls_syms;
+    for (const Reloc& r : img.relocs)
+        if ((r.kind == RelocKind::CallRel32 || r.kind == RelocKind::CallRel32Off) && r.func->native_tls_index >= 0)
+            tls_syms.emplace(r.func->native_tls_index, 0);
+    auto place_tls = [&](bool pub) {
+        for (usize i = 0; i < m.globals.size(); ++i) {
+            const Global& g = m.globals[i];
+            if (!g.tls || g.native_public != pub || ((!pub || g.native_import) && !tls_syms.contains(i32(i)))) continue;
+            if (g.lazy_guard || !g.relocs.empty())
+                fatal("--native-object: unsupported TLS initializer for '{}'", g.name);
+            u16 section = 0;
+            u64 offset = 0;
+            if (!g.native_import) {
+                if (g.zero) {
+                    section = Tbss;
+                    tbss_align = max<u64>(tbss_align, g.align);
+                    offset = (tbss_size + g.align - 1) & ~(u64(g.align) - 1);
+                    tbss_size = offset + g.size;
+                } else {
+                    section = Tdata;
+                    tdata_align = max<u64>(tdata_align, g.align);
+                    align(tdata, g.align);
+                    offset = tdata.size();
+                    tdata.append(reinterpret_cast<const char*>(g.data.data()), g.data.size());
+                    tdata.resize(offset + g.size, '\0');
+                }
+            }
+            u32 sym = symbol(g.name, pub ? 0x16 : 6, section, offset, g.native_import ? 0 : g.size);
+            tls_syms[i32(i)] = sym;
+            if (pub && !external.emplace(g.name, sym).second)
+                fatal("--native-object: duplicate symbol '{}'", g.name);
+        }
+    };
+    place_tls(false);
+    u32 first_global = u32(syms.size() / 24);
+    place_tls(true);
     for (const auto& [fn, name] : m.host_exports) {
         if (fn->text_pos < 0 || external.contains(name))
             fatal("--native-object: missing or duplicate export '{}'", name);
@@ -503,12 +541,17 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
     };
     // A data-only object still needs to export all its definitions.
     for (usize i = 0; i < m.globals.size(); ++i)
-        if (m.globals[i].native_public && !m.globals[i].native_import) place(i32(i));
+        if (m.globals[i].native_public && !m.globals[i].native_import && !m.globals[i].tls) place(i32(i));
     for (const Reloc& r : img.relocs) {
         u32 sym, kind = Pc32;
         i64 addend = r.addend - 4;
         if (r.kind == RelocKind::CallRel32 || r.kind == RelocKind::CallRel32Off) {
             if (r.func->undefined) {
+                if (r.func->native_tls_index >= 0) {
+                    u32 id = tls_syms.at(r.func->native_tls_index);
+                    if (!id || r.at < 8) fatal("--native-object: invalid TLS descriptor");
+                    put(rela, u64(r.at - 8), (u64(id) << 32) | TlsGD, i64{-4});
+                }
                 auto [it, fresh] = external.try_emplace(r.func->name, 0);
                 if (fresh) it->second = symbol(r.func->name, 0x12, 0, 0);
                 sym = it->second;
@@ -556,18 +599,20 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
         u16{64}, u16{0}, u16{0}, u16{64}, u16{Count}, u16{Shstrtab});
     String headers(64, '\0');
     auto section = [&](const char* name, const String& data, u32 type, u64 flags, u64 alignment,
-                       u32 link = 0, u32 info = 0, u64 entry = 0) {
+                       u32 link = 0, u32 info = 0, u64 entry = 0, u64 nobits = 0) {
         u32 pos = u32(sections.size());
         sections += name;
         sections += '\0';
         align(out, alignment);
-        put(headers, pos, type, flags, u64{0}, u64(out.size()), type == 8 ? bss_size : u64(data.size()), link, info, alignment, entry);
+        put(headers, pos, type, flags, u64{0}, u64(out.size()), type == 8 ? nobits : u64(data.size()), link, info, alignment, entry);
         out += data;
     };
     section(".text", text, 1, 6, img.code_align);
     section(".rodata", ro, 1, 2, ro_align);
     section(".data", data, 1, 3, data_align);
-    section(".bss", "", 8, 3, bss_align);
+    section(".bss", "", 8, 3, bss_align, 0, 0, 0, bss_size);
+    section(".tdata", tdata, 1, 0x403, tdata_align);
+    section(".tbss", "", 8, 0x403, tbss_align, 0, 0, 0, tbss_size);
     section(".rela.text", rela, 4, 0x40, 8, Symtab, Text, 24);
     section(".rela.data", data_rela, 4, 0x40, 8, Symtab, Data, 24);
     section(".symtab", syms, 2, 0, 8, Strtab, first_global, 24);

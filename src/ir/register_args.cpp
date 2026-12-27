@@ -137,17 +137,18 @@ static bool only_addressed(const Function& f, usize k) {
     return true;
 }
 
-void pass_in_registers(Module& m) {
+void pass_in_registers(Module& m, bool native_only) {
     using Pieces = SmallVec<Function::RetPiece, 2>;
     struct Plan {
         Vec<Pieces> pieces;
         Vec<u8> align;
     };
-    Vec<Plan> plans(m.funcs.size());
+    Vec<Plan> plans(m.funcs.size() + m.native_aggregate_imports.size());
     bool any = false;
-    for (usize fi = 0; fi < m.funcs.size(); ++fi) {
-        Function& f = *m.funcs[fi];
-        if (f.arg_pieces.empty() || f.blocks.empty() || f.dispatch_arg >= 0) continue;
+    for (usize fi = 0; fi < plans.size(); ++fi) {
+        Function& f = *(fi < m.funcs.size() ? m.funcs[fi] : m.native_aggregate_imports[fi - m.funcs.size()]);
+        if (f.arg_pieces.empty() || (native_only && !f.native_aggregate)
+            || (f.blocks.empty() && !f.undefined) || f.dispatch_arg >= 0) continue;
         Plan& pl = plans[fi];
         pl.pieces.resize(f.params.size());
         pl.align.resize(f.params.size(), 8);
@@ -156,6 +157,13 @@ void pass_in_registers(Module& m) {
                 pl.pieces[a.param].push_back(a.p);
                 pl.align[a.param] = a.align;
             }
+        // Native arguments were classified in source order. Unlike the
+        // internal ABI, their locations cannot change with optimization.
+        if (f.native_aggregate) {
+            f.byval_plan = i32(fi);
+            any = true;
+            continue;
+        }
         for (usize k = 0; k < pl.pieces.size(); ++k)
             if (!pl.pieces[k].empty() && (pl.pieces[k].back().offset >= 16 || pl.align[k] > 16)
                 && !only_addressed(f, k))
@@ -356,12 +364,27 @@ void pass_in_registers(Module& m) {
         }
     });
     for (Function* f : m.funcs) f->byval_plan = -1;
+    for (Function* f : m.native_aggregate_imports) f->byval_plan = -1;
 }
 
 void return_in_registers(Module& m) {
-    bool any = false;
+    bool any = !m.native_aggregate_imports.empty();
     for (Function* f : m.funcs) {
-        if (f->attrs & (FnAttr::Pure | FnAttr::Const)) f->reg_ret = false;
+        if (!f->native_aggregate && (f->attrs & (FnAttr::Pure | FnAttr::Const))) f->reg_ret = false;
+        if (f->native_aggregate && f->sret_size && !f->reg_ret && !f->blocks.empty()) {
+            // The caller supplied storage in RDI. Return that same address
+            // in RAX on every normal exit, even after calls in the body.
+            Inst* dst = nullptr;
+            for (Inst* i : f->blocks[0]->insts)
+                if (i->op == Op::Arg && i->imm == 0) dst = i;
+            if (!dst) {
+                dst = f->new_inst(Op::Arg, ptr_ty);
+                f->blocks[0]->insert_at(0, dst);
+            }
+            f->ret_ty = ptr_ty;
+            for (Block* b : f->blocks)
+                if (Inst* r = b->terminator(); r && r->op == Op::Ret) set_operands(r, {dst});
+        }
         any |= f->reg_ret;
     }
     if (!any) return;

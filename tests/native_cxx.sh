@@ -69,7 +69,7 @@ for o in -O0 -O3; do
         done
     done
 done
-echo 'struct P{int n;}; int bad(P p){return p.n;} int ok(){return 1;}' > bad.cpp
+echo 'struct P{int n:4;}; int bad(P p){return p.n;} int ok(){return 1;}' > bad.cpp
 if "$c" --native-link -fnative-cxx -c bad.cpp -o bad.o 2>err; then exit 1; fi
 grep -q 'unsupported exported C++ definition' err
 cat > team.cpp <<'EOF'

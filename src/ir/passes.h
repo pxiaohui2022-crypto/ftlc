@@ -205,7 +205,7 @@ bool sroa(Function& f, Sroa how = {});
 bool vector_lane_accesses(const Module& m, Function& f);
 bool vector_from_lane_loads(Function& f);
 bool fold_constant_branches(Function& f);
-void pass_in_registers(Module& m);
+void pass_in_registers(Module& m, bool native_only = false);
 void return_in_registers(Module& m);
 void remove_trivial_phis(Function& f);
 void rebase_on_increment(Function& f);
