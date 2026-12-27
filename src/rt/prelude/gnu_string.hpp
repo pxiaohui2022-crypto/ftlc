@@ -116,6 +116,27 @@ class __ftl_gnu_string {
     return __ftl_gs_K7compareEmmPKcm(this, pos, n, p, k);
   }
   int compare(const string_view& s) const noexcept { return compare(0, npos, s.data(), s.size()); }
+  bool starts_with(string_view s) const noexcept {
+    return s.empty() || (s.size() <= __n && compare(0, s.size(), s.data(), s.size()) == 0);
+  }
+  bool starts_with(char c) const noexcept { return !empty() && front() == c; }
+  bool starts_with(const char* p) const noexcept {
+    for (size_type i = 0; p[i]; ++i)
+      if (i == __n || __p[i] != p[i]) return false;
+    return true;
+  }
+  bool ends_with(string_view s) const noexcept {
+    return s.empty() || (s.size() <= __n && compare(__n - s.size(), s.size(), s.data(), s.size()) == 0);
+  }
+  bool ends_with(char c) const noexcept { return !empty() && back() == c; }
+  bool ends_with(const char* p) const noexcept {
+    size_type n = 0;
+    while (n < __n && p[n]) ++n;
+    return !p[n] && ends_with(string_view(p, n));
+  }
+  bool contains(string_view s) const noexcept { return s.empty() || find(s) != npos; }
+  bool contains(char c) const noexcept { return find(c) != npos; }
+  bool contains(const char* p) const noexcept { return find(p) != npos; }
   bool operator==(const __ftl_gnu_string& s) const noexcept { return compare(s) == 0; }
   bool operator==(const char* s) const { return compare(s) == 0; }
   bool operator==(const string_view& s) const noexcept { return compare(s) == 0; }

@@ -192,8 +192,9 @@ copying, moving, growth and destruction call libstdc++. The subset
 includes data access, indexing, size, capacity, reserve, resize, assign,
 append, push_back, clear, swap and shrink_to_fit. Construction and
 assignment from a string view preserve its full byte count. Comparisons,
-concatenation, find, rfind, substr, at and integer `std::to_string` are
-also available. Bounds errors use libstdc++ exceptions. C++ functions may
+concatenation, find, rfind, substr, at, starts_with, ends_with, contains
+and integer `std::to_string` are also available. Bounds errors use
+libstdc++ exceptions. C++ functions may
 exchange pointers and references to strings and simple records containing
 strings. C++ functions and methods can also pass and return strings by value,
 including naturally aligned records of strings, supported vectors and arithmetic
