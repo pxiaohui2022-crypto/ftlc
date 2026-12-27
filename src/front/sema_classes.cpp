@@ -8925,15 +8925,16 @@ void Parser::flex_storage(Var* g, Type* ty, Expr* init) {
     if (g->data.size() < need) g->data.resize(need, 0);
 }
 
-void Parser::native_inline_tls(Var* g, u32 name, SrcLoc loc) {
-    if (!lex_options.native_object || !g->tls || in_runtime() || !fn_ || (fn_->attrs & FnAttr::Internal)
+void Parser::native_inline_local(Var* g, u32 name, SrcLoc loc) {
+    if (!lex_options.native_object || in_runtime() || !fn_ || (fn_->attrs & FnAttr::Internal)
         || !(fn_->declared_inline || fn_->in_class || fn_->tmpl_inst || fn_->constexpr_kind >= 2)) return;
     if (fn_->ns && ns_prefix(fn_->ns).find("(anonymous") != String::npos) return;
+    if (!g->tls && (!cxx() || fn_->tmpl_inst || fn_->extern_c)) return;
     // Itanium local name: Z <function encoding> E <entity name> [discriminator].
     if (!cxx() || fn_->extern_c || fn_->tmpl_inst || fn_->is_ctor || fn_->method == S_dtor || g->ty->kind == TypeKind::Ref)
-        fatal(loc, "--native-object: unsupported inline TLS scope");
+        fatal(loc, "--native-object: unsupported inline {} scope", g->tls ? "TLS" : "static");
     String scope = native_cxx_name(fn_, true);
-    if (scope.empty()) fatal(loc, "--native-object: cannot encode inline TLS scope");
+    if (scope.empty()) fatal(loc, "--native-object: cannot encode inline {} scope", g->tls ? "TLS" : "static");
     scope.erase(0, 2);
     String id(interner().name(name));
     String sym = "_ZZ" + scope + "E" + std::to_string(id.size()) + id;
@@ -8949,8 +8950,9 @@ void Parser::native_inline_tls(Var* g, u32 name, SrcLoc loc) {
         if (!t->is_struct() || !t->sd) return false;
         return any_of(t->sd->fields, [&](const Field& field) { return self(self, field.ty); });
     };
-    if (owns(owns, g->ty)) fatal(loc, "--native-object: incompatible container layout in inline TLS");
-    g->native_inline_tls = true;
+    if (owns(owns, g->ty)) fatal(loc, "--native-object: incompatible container layout in inline {}",
+                                 g->tls ? "TLS" : "static");
+    g->native_inline_local = true;
     prog_.native_data[g] = std::move(sym);
 }
 
@@ -9035,7 +9037,7 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
         g->ty = ty;
         g->data.assign(ty->size, 0);
     }
-    native_inline_tls(g, name, loc);
+    native_inline_local(g, name, loc);
     auto image = [&] {
         Type* e = ty->elem();
         g->has_init = true;
@@ -9155,17 +9157,17 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
         }
     Type* et = ty->elem();
     bool observable_dtor = destroy_runs_code(ty);
-    if (g->native_inline_tls && elem_needs_dtor(et)) observable_dtor = true;
+    if (g->native_inline_local && elem_needs_dtor(et)) observable_dtor = true;
     if (in_runtime() && et->is_class() && derives_from_named(et, "basic_streambuf")) observable_dtor = false;
     bool constexpr_obj = is_const && !no_ptr_int && et == ty;
     if (c && ty->kind != TypeKind::Ref) constinit_dynamic(g, c, loc);
     if (c && (et->is_class() || (ty->is_ptr() && !ty->mem_of && !in_runtime()))
-        && (!observable_dtor || constexpr_obj || g->native_inline_tls)
+        && (!observable_dtor || constexpr_obj || g->native_inline_local)
         && temps_.size() == tm && const_eval_into(g, c, g->data)) {
         if (is_const) g->const_agg = true;
-        if (!g->native_inline_tls || !observable_dtor) return image();
+        if (!g->native_inline_local || !observable_dtor) return image();
         // A different TU may perform the first access and only register
-        // destruction. Keep a constant initializer in the shared TLS image.
+        // destruction. Keep a constant initializer in the shared image.
         g->has_init = true;
         c = nullptr;
     }
@@ -9182,10 +9184,12 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
     } else if (arch_info.arch == Arch::A64 && !tls)
         seen = asm_expr(AsmOp::AtomicLoad, 8, {int_lit(0, long_type), cast(addr_of(seen), long_type)}, loc);
     s->expr = bin(tls ? ExprKind::Eq : ExprKind::Le, int_type, seen, int_lit(0, long_type));
-    if (g->native_inline_tls) {
+    if (g->native_inline_local) {
         guard->lazy_guard = false;
-        guard->native_inline_tls = true;
+        guard->native_inline_local = true;
         prog_.native_data[guard] = "_ZGV" + prog_.native_data.at(g).substr(2);
+    }
+    if (g->native_inline_local && tls) {
         if (observable_dtor) c = comma(c, native_tls_destructor(g, loc));
         s->body = expr_stmt(comma(c, assign(var_ref(guard, loc), int_lit(1, long_type, loc))), loc);
         s->body->likely = -1;

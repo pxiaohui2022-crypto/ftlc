@@ -754,7 +754,7 @@ struct Global {
     bool readonly = false;
     bool native_public = false;
     bool native_import = false;
-    bool native_inline_tls = false;
+    bool native_inline_local = false;
     Function* native_tls_addr = nullptr;
     struct Reloc {
         u32 offset;

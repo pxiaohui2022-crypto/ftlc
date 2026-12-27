@@ -752,7 +752,7 @@ class Parser {
     String mangle(Type* t);
     String mangle_plain(Type* t);
     String native_cxx_name(Func* f, bool local_scope = false);
-    void native_inline_tls(Var* g, u32 name, SrcLoc loc);
+    void native_inline_local(Var* g, u32 name, SrcLoc loc);
     Expr* native_tls_destructor(Var* g, SrcLoc loc);
     Func* native_tls_atexit_ = nullptr;
     Var* native_tls_dso_ = nullptr;

@@ -449,7 +449,12 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
     // Each inline local has its own COMDAT signature and storage section.
     // The static linker discards duplicate sections, and the GNU dynamic
     // loader resolves STB_GNU_UNIQUE symbols across shared objects.
-    Vec<Pair<const Global*, u32>> tls_groups;
+    Vec<Pair<const Global*, u32>> local_groups;
+    auto member_index = [&]() {
+        if (group_start + 2 * local_groups.size() + 3 >= 0xff00)
+            fatal("--native-object: too many inline local sections");
+        return u16(group_start + 2 * local_groups.size() + 1);
+    };
     for (const Reloc& r : img.relocs)
         if ((r.kind == RelocKind::CallRel32 || r.kind == RelocKind::CallRel32Off) && r.func->native_tls_index >= 0)
             tls_syms.emplace(r.func->native_tls_index, 0);
@@ -461,10 +466,8 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
                 fatal("--native-object: unsupported TLS initializer for '{}'", g.name);
             u16 section = 0;
             u64 offset = 0;
-            if (g.native_inline_tls) {
-                if (group_start + 2 * tls_groups.size() + 3 >= 0xff00)
-                    fatal("--native-object: too many inline TLS sections");
-                section = u16(group_start + 2 * tls_groups.size() + 1);
+            if (g.native_inline_local) {
+                section = member_index();
             } else if (!g.native_import) {
                 if (g.zero) {
                     section = Tbss;
@@ -480,8 +483,8 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
                     tdata.resize(offset + g.size, '\0');
                 }
             }
-            u32 sym = symbol(g.name, g.native_inline_tls ? 0xa6 : pub ? 0x16 : 6, section, offset, g.native_import ? 0 : g.size);
-            if (g.native_inline_tls) tls_groups.push_back({&g, sym});
+            u32 sym = symbol(g.name, g.native_inline_local ? 0xa6 : pub ? 0x16 : 6, section, offset, g.native_import ? 0 : g.size);
+            if (g.native_inline_local) local_groups.push_back({&g, sym});
             tls_syms[i32(i)] = sym;
             if (pub && !external.emplace(g.name, sym).second)
                 fatal("--native-object: duplicate symbol '{}'", g.name);
@@ -521,7 +524,11 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
         if (g.tls || g.lazy_guard) fatal("--native-object: unsupported global '{}'", g.name);
         u16 section = 0;
         Address a{};
-        if (!g.native_import) {
+        if (g.native_inline_local) {
+            if (!g.native_public || g.native_import || !g.relocs.empty())
+                fatal("--native-object: unsupported inline static initializer for '{}'", g.name);
+            section = member_index();
+        } else if (!g.native_import) {
             if (g.relocs.empty() && (g.readonly || contains(m.const_pool, index))) {
                 section = Rodata;
                 ro_align = max<u64>(ro_align, g.align);
@@ -548,7 +555,8 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
         }
         if (g.native_public) {
             if (external.contains(g.name)) fatal("--native-object: duplicate symbol '{}'", g.name);
-            a.symbol = symbol(g.name, 0x11, section, a.offset, g.native_import ? 0 : g.size);
+            a.symbol = symbol(g.name, g.native_inline_local ? 0xa1 : 0x11, section, a.offset, g.native_import ? 0 : g.size);
+            if (g.native_inline_local) local_groups.push_back({&g, a.symbol});
             external.emplace(g.name, a.symbol);
         }
         placed.emplace(index, a);
@@ -634,8 +642,8 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
     }
     String out("\x7f" "ELF\x02\x01\x01", 7);
     out.resize(16, '\0');
-    if (!tls_groups.empty()) out[7] = 3; // ELFOSABI_GNU
-    u16 shstrtab = u16(group_start + 2 * tls_groups.size());
+    if (!local_groups.empty()) out[7] = 3; // ELFOSABI_GNU
+    u16 shstrtab = u16(group_start + 2 * local_groups.size());
     put(out, u16{1}, u16{62}, u32{1}, u64{0}, u64{0}, u64{0}, u32{0},
         u16{64}, u16{0}, u16{0}, u16{64}, u16(shstrtab + 1), shstrtab);
     String headers(64, '\0');
@@ -670,16 +678,17 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
         section(".init_array", String(8, '\0'), 14, 3, 8, 0, 0, 8);
         section(".rela.init_array", init_rela, 4, 0x40, 8, Symtab, Init, 24);
     }
-    for (auto [g, sym] : tls_groups) {
+    for (auto [g, sym] : local_groups) {
         String group;
         put(group, u32{1}, u32(headers.size() / 64 + 1)); // GRP_COMDAT, member index
         section(".group", group, 17, 0, 4, Symtab, sym, 4);
+        u64 flags = g->tls ? 0x603 : 0x203; // ALLOC | WRITE | GROUP, optionally TLS
         if (g->zero) {
-            section((".tbss." + g->name).c_str(), "", 8, 0x603, g->align, 0, 0, 0, g->size);
+            section(((g->tls ? ".tbss." : ".bss.") + g->name).c_str(), "", 8, flags, g->align, 0, 0, 0, g->size);
         } else {
             String image(reinterpret_cast<const char*>(g->data.data()), g->data.size());
             image.resize(g->size, '\0');
-            section((".tdata." + g->name).c_str(), image, 1, 0x603, g->align);
+            section(((g->tls ? ".tdata." : ".data.") + g->name).c_str(), image, 1, flags, g->align);
         }
     }
     section(".shstrtab", sections, 3, 0, 1);

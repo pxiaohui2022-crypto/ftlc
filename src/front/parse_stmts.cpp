@@ -1989,7 +1989,7 @@ Stmt* Parser::local_decl() {
             ty = complete_array(ty, init);
             if (cxx()) check_abstract(ty, name, dloc);
             g->ty = ty;
-            native_inline_tls(g, name, dloc);
+            native_inline_local(g, name, dloc);
             g->data.assign(ty->size, 0);
             if (init) {
                 static_init_ = true;

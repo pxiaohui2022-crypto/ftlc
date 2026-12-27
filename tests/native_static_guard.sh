@@ -66,4 +66,36 @@ int read_value(){static E value{initialize()};return value.n;}
 EOF
 if "$c" --native-link -fnative-cxx -c bad.cpp -o bad.o 2>err; then exit 1; fi
 grep -q 'static local requires native destructor registration' err
+cat >single.hpp <<'SRC'
+extern "C" int init();
+inline int &shared_value() { static int value = init(); return value; }
+SRC
+cat >call.cpp <<'SRC'
+#include "single.hpp"
+extern "C" int *NAME() { return &shared_value(); }
+SRC
+cat >both.cpp <<'SRC'
+extern "C" int *one(), *two();
+extern int runs;
+SRC
+cat >provider.cpp <<'SRC'
+int runs=0;
+extern "C" int init(){return ++runs;}
+SRC
+cat >>both.cpp <<'SRC'
+int main(){int* p = one(); int* q = two();return p!=q||*q!=1||runs!=1;}
+SRC
+"$host" -fPIC -c provider.cpp -o provider.o
+"$host" -fPIC -c both.cpp -o main.o
+for who in one two; do
+  "$c" --native-link -fnative-cxx -std=c++23 -O3 -DNAME=$who -c call.cpp -o $who.f.o
+  "$host" -fPIC -std=c++23 -O3 -DNAME=$who -c call.cpp -o $who.g.o
+done
+for x in g f; do for y in g f;do
+  "$host" main.o provider.o one.$x.o two.$y.o -o both
+  ./both
+  "$host" -shared -Wl,-z,defs,-z,text one.$x.o two.$y.o provider.o -o libboth.so
+  "$host" main.o -L. -lboth '-Wl,-rpath,$ORIGIN' -o both
+  ./both
+done; done
 echo 'native static guard tests passed'
