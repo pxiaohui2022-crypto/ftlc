@@ -6110,6 +6110,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 a_.sse_rr(0x66, 0x6E, d, get_gpr(x, STmp), lane == Ty::I64);
             } else if (!i->imm && skip_[x->id] == Fold::LoadOperand) {
                 at_addr(x->ops[0], STmp, [&](const Mem& m) { a_.vex_rm(1, 3, 0x12, d, 0, m, false); });
+            } else if (!i->imm && v && in_reg(x) && reg_of(x) < ZMM16) {
+                Reg s = reg_of(x);
+                a_.vex_rr(1, 1, 0x14, d, s, s, false);
             } else if (!i->imm) {
                 move_to(d, x);
                 a_.sse_rr(0x66, 0x14, d, d);
@@ -6131,14 +6134,25 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (i->op == Op::Splat && (lane == Ty::F32 || lane == Ty::F64) && i->ty != Ty::V512) {
             Inst* x = i->ops[0];
             u64 bits = x->op == Op::FConst ? std::bit_cast<u64>(x->fimm) : 1;
-            if (bits == 0 || skip_[x->id] == Fold::LoadOperand) {
-                if (bits == 0) {
-                    op3(0xEF, d, d, d);
+            if (bits == 0) {
+                op3(0xEF, d, d, d);
+                return finish(i, d);
+            }
+            // VBROADCAST reads a scalar directly from memory (AVX) or an
+            // independent XMM source (AVX2). Avoid staging it in the result.
+            MemRef mr;
+            if (v && !in_reg(x) && in_memory(x, mr)) {
+                with_mem(mr, [&](const Mem& m) { a_.vex_rm(2, 1, lane == Ty::F32 ? 0x18 : 0x19, d, 0, m, l); });
+                return finish(i, d);
+            }
+            if (v && in_reg(x) && reg_of(x) < ZMM16) {
+                Reg s = reg_of(x);
+                if (l && avx2_) {
+                    a_.vex_rr(2, 1, lane == Ty::F32 ? 0x18 : 0x19, d, 0, s, true);
                 } else {
-                    at_addr(x->ops[0], STmp, [&](const Mem& m) {
-                        if (lane == Ty::F32) a_.vex_rm(2, 1, 0x18, d, 0, m, l);
-                        else a_.vex_rm(2, 1, 0x19, d, 0, m, true);
-                    });
+                    if (lane == Ty::F64) a_.vex_rr(1, 1, 0x14, d, s, s, false);
+                    else a_.vex_rr(1, 0, 0xC6, d, s, s, false), a_.byte(0);
+                    if (l) upper_copy(d);
                 }
                 return finish(i, d);
             }
@@ -6151,9 +6165,16 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 else a_.vex_rr(map, p, op, d, rx, ry, true);
             };
             if (i->op == Op::Splat) {
-                move_to(d, i->ops[0]);
-                if (l || z) wide(2, 1, lane == Ty::F64 ? 0x19 : 0x18, 0, d);
-                else a_.sse_rr(0, 0xC6, d, d), a_.byte(0);
+                Inst* x = i->ops[0];
+                MemRef mr;
+                if (z && !in_reg(x) && in_memory(x, mr)) {
+                    with_mem(mr, [&](const Mem& m) { a_.evex_rm(2, 1, 0x19, d, 0, m, 2, true, 8); });
+                } else if (l || z) {
+                    wide(2, 1, lane == Ty::F64 ? 0x19 : 0x18, 0, get_xmm(x, d));
+                } else {
+                    move_to(d, x);
+                    a_.sse_rr(0, 0xC6, d, d), a_.byte(0);
+                }
             } else if (i->op == Op::FSqrt) {
                 Reg x = get_xmm(i->ops[0], XTmp);
                 if (l || z) wide(1, pp, 0x51, 0, x);
