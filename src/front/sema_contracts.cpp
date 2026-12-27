@@ -179,9 +179,17 @@ void Parser::contract_result() {
 
 bool Parser::has_exc_check(const Expr* e) {
     if (!e) return false;
-    if ((e->kind == ExprKind::Call && e->b) || e->body_stmt()) return true;
-    return has_exc_check(e->a) || has_exc_check(e->b) || has_exc_check(e->third())
-        || any_of(e->cargs(), has_exc_check);
+    if (e->body_stmt()) return true;
+    if (e->kind == ExprKind::Call && e->b) {
+        // Prelude members deliberately lack strict_noexcept. Their cleanup
+        // edge is provisional until finish_exceptions analyzes the body.
+        Func* f = e->fn;
+        if (!lex_options.native_object || !f || !f->runtime || !f->cls || !f->is_noexcept
+            || f->noexcept_false || f->nx_defer || has_coro_) return true;
+        native_contract_methods_.push_back({f, e->loc});
+    } else if (has_exc_check(e->b)) return true;
+    return has_exc_check(e->a) || has_exc_check(e->third())
+        || any_of(e->cargs(), [&](const Expr* arg) { return has_exc_check(arg); });
 }
 
 Stmt* Parser::contract_check(ContractKind kind, usize at) {

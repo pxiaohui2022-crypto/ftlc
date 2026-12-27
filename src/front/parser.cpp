@@ -216,6 +216,9 @@ Program Parser::run() {
     }
     drain_lazy();
     finish_gates();
+    for (auto [f, loc] : native_contract_methods_)
+        if (!f->body || f->may_throw || f->exc_checks || has_coro_)
+            fatal(loc, "--native-object: potentially throwing contract predicates are unsupported");
     // Constant evaluation uses the ordinary contract hooks. Only runtime
     // checks in native objects should reference the host diagnostic path.
     for (auto [check, host] : native_contracts_) check->list().swap(host->list());

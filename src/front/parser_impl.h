@@ -3591,6 +3591,7 @@ class Parser {
     static_assert(S_pre == S_contract_assert + 3);
     bool contract_words_ = false;
     Vec<Pair<Stmt*, Stmt*>> native_contracts_;
+    Vec<Pair<Func*, SrcLoc>> native_contract_methods_;
     void contract_word(usize i, usize user_start);
     [[gnu::always_inline]] bool contract_at(usize k) const {
         return contract_words_ && contract_token(pos_ + k) && contracts();
@@ -3611,7 +3612,7 @@ class Parser {
     void contract_const(Expr* e) const;
     Expr* contract_var(Var* v, SrcLoc loc);
     void contract_result();
-    static bool has_exc_check(const Expr* e);
+    bool has_exc_check(const Expr* e);
     Stmt* contract_check(ContractKind kind, usize at);
     void contract_checks(ContractKind kind, Vec<Stmt*>& out);
     void return_to_post(Stmt* s, Stmt*& value_stmt);

@@ -72,4 +72,36 @@ echo 'bool predicate(int x){ if (x==42) throw 9; return true; }' > throwing.cpp
 echo 'int main(int n,char**) { contract_assert(predicate(n)); }' >>throwing.cpp
 if "$c" --native-link -std=c++26 throwing.cpp -o check 2>err; then exit 1; fi
 grep -q 'potentially throwing contract predicates' err
+cat > members.cpp <<'EOF'
+#include <span>
+static int check(std::span<int> s) pre(s.size()>0) {
+    contract_assert(s.size()==3 && !s.empty());
+    return 0;
+}
+int main(int n, char**) {
+    int a[3]={};
+    return check(std::span<int>(a, n==1 ? 3 : n==2 ? 2 : 0));
+}
+EOF
+for o in -O0 -O3; do
+    "$c" --native-link -fnative-cxx -std=c++26 -fcontracts "$o" members.cpp -o check
+    ./check 2>err
+    test ! -s err
+    for kind in pre assert; do
+        case "$kind" in pre) set -- a b ;; assert) set -- a ;; esac
+        rc=0
+        ./check "$@" 2>err || rc=$?
+        test "$rc" = 134
+        grep -q "assertion_kind: $kind, semantic: enforce" err
+    done
+done
+for predicate in 's.at(0)==0' 's.size()==3 && may_throw()'; do
+    cat > unsafe.cpp <<EOF
+#include <span>
+bool may_throw() noexcept(false) { return true; }
+int main() { int a[3]={}; std::span<int> s(a); contract_assert($predicate); }
+EOF
+    if "$c" --native-link -std=c++26 unsafe.cpp -o check 2>err; then exit 1; fi
+    grep -q 'potentially throwing contract predicates' err
+done
 echo 'native contract tests passed'
