@@ -1534,6 +1534,22 @@ struct ConstEval {
     bool native(Func* f, Args v, i64* out) {
         StringView n = interner().name(f->name);
         if (n.empty()) return false;
+        // The runtime pow implementation dispatches on CPU features and
+        // reads mutable state. Evaluate the built-in operation directly,
+        // after both arguments have passed ordinary constant evaluation.
+        if ((n == "pow" || n == "powf") && f->runtime && f->c_runtime && !f->user_def
+            && !f->ns && !f->method && v.size() == 2 && f->ty->params.size() == 2) {
+            TypeKind k = n == "pow" ? TypeKind::Double : TypeKind::Float;
+            if (f->ty->base->kind == k && f->ty->params[0]->kind == k && f->ty->params[1]->kind == k) {
+                f64 x = dbl(v[0]), y = dbl(v[1]);
+                if (!std::isfinite(x) || !std::isfinite(y) || (x == 0 && y < 0)
+                    || (x < 0 && y != std::trunc(y))) return fail();
+                f64 z = k == TypeKind::Float ? f64(std::pow(f32(x), f32(y))) : std::pow(x, y);
+                if (!std::isfinite(z) || (z == 0 && x != 0)) return fail();
+                *out = fval(z, f->ty->base);
+                return true;
+            }
+        }
         switch (n[0]) {
             case '_': case 'm': case 'c': case 'f': case 'r': case 's': case 'i': break;
             case 'o':

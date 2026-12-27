@@ -216,8 +216,8 @@ Program Parser::run() {
     }
     drain_lazy();
     finish_gates();
-    for (auto [f, loc] : native_contract_methods_)
-        if (!f->body || f->may_throw || f->exc_checks || has_coro_)
+    for (auto [f, loc] : native_contract_callees_)
+        if (!f->body || f->may_throw || f->exc_checks || has_coro_ || (!f->cls && (f->link || f->user_def)))
             fatal(loc, "--native-object: potentially throwing contract predicates are unsupported");
     // Constant evaluation uses the ordinary contract hooks. Only runtime
     // checks in native objects should reference the host diagnostic path.
@@ -225,7 +225,7 @@ Program Parser::run() {
     if (!fp_cast_sites_.empty()) [[unlikely]]
         warn_fp_casts();
     if (lex_options.native_object && global_init_ && !global_init_->body->list().empty())
-        fatal("--native-object: global initialization requires the FTLC runtime");
+        fatal(global_init_->body->list()[0]->loc, "--native-object: global initialization requires the FTLC runtime");
     if (global_init_ && !global_init_->body->list().empty() && prog_.main) {
         Stmt* b = mk_stmt(StmtKind::Block, prog_.main->loc);
         Stmt* init = expr_stmt(call(global_init_, {}, prog_.main->loc), prog_.main->loc);
