@@ -622,6 +622,9 @@ const Entry* Parser::lookup_in(u32 ns, u32 sym, bool via_using, const NsSeen* se
     need_decl(sym);
     if (sym >= table_.size()) return nullptr;
     const auto& st = table_[sym];
+    if (!ns && via_using && parse_setup.native_module_dependency)
+        for (const Entry& e : st)
+            if (!e.depth && !e.member && reachable_module(e.ns) && !type_lookup_hides(e)) return &e;
     const Entry* unnamed = nullptr;
     for (usize i = st.size(); i-- > 0;) {
         if (st[i].depth != 0 || type_lookup_hides(st[i])) continue;
@@ -706,13 +709,18 @@ const Entry* Parser::lookup_ns(const Vec<Entry>& st, u32 sym, bool* local, const
             continue;
         if (&x == skip) continue;
         int r = x.rt && !ns_effective(x.ns) ? lib_rank(sym) : ns_rank(x.ns);
+        // A template's definition context precedes importer globals but
+        // never hides parameters, locals or a nearer namespace.
+        bool dependency = r < 0 && reachable_module(x.ns);
+        if (dependency) r = int(ns_depth(cur_ns_));
         if (!x.rt && in_runtime() && r >= 0) r += 1 << 20;
         bool over_member = best && best->member && !x.member && !x.rt;
         bool nearer = best && r == best_rank && x.ns != best->ns && x.member == best->member && encloses(x.ns, cur_ns_)
             && encloses(best->ns, x.ns);
         bool direct = best && r == best_rank && x.kind == EntryKind::Namespace && best->kind == EntryKind::Namespace
             && encloses(x.ns, cur_ns_) && !encloses(best->ns, cur_ns_);
-        if (r >= 0 && (over_member || nearer || direct || (r < best_rank && !(x.member && best && !best->member)))) {
+        bool bound = dependency && best && !best->ns && r == best_rank;
+        if (r >= 0 && (over_member || nearer || direct || bound || (r < best_rank && !(x.member && best && !best->member)))) {
             best = &x;
             best_rank = r;
         }
@@ -1223,7 +1231,7 @@ const Entry* Parser::lookup_table(u32 sym) const {
 }
 
 const Entry* Parser::lookup_ns_memo(const Vec<Entry>& st, u32 sym) const {
-    if (pos_ >= demand_from_ || !block_usings_.empty() || view_filter_) [[unlikely]]
+    if (pos_ >= demand_from_ || !block_usings_.empty() || view_filter_ || parse_setup.native_module_dependency) [[unlikely]]
         return lookup_ns(st, sym);
     u32 visible_usings = u32(user_using_pos_.size());
     if (visible_usings && user_using_pos_.back() > pos_ && !using_visible(user_using_pos_.back()))

@@ -240,6 +240,9 @@ struct Options {
     Vec<Lang> input_langs;
     String facts;
     String p1689_file, p1689_target;
+    bool modules = false;
+    String module_output, module_dir = ".ftlc-modules";
+    UnorderedMap<String, String> module_paths;
     String plugin_out;
     String profile, pgo_train;
     int opt_level = 0;
@@ -441,6 +444,10 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-fno-gnuc-macros\tdo not define __GNUC__ and the other GCC macros\n"
      "-fcontracts\tC++26 contracts (experimental)\n"
      "-freflection\tExperimental C++26 type, member and enumerator reflection\n"
+     "-fmodules\tbuild or import named C++ modules (x86-64 Linux)\n"
+     "-fmodules-cache-path=DIR\tstore and find FTLC module interfaces in DIR\n"
+     "-fmodule-output=FILE\twrite a compiled interface to FILE\n"
+     "-fmodule-file=NAME=FILE\tuse FILE for named module NAME\n"
      "-pthread\tdefine _REENTRANT (threads need nothing else)\n"},
     {"warnings",
      "-Wall\tmore warnings\n"
@@ -878,7 +885,6 @@ Options parse_args(int argc, char** argv) {
     bool verbose = false;
     bool level_given = false;
     bool ssp_given = false;
-    bool module_scan = false;
     i64 cxx_year = 0;
     for (int i = 1; i < argc; ++i) {
         String a = argv[i];
@@ -946,7 +952,18 @@ Options parse_args(int argc, char** argv) {
             o.preprocess = o.deps = o.deps_only = true, o.user_deps = a == "-MM";
         else if (a.starts_with("-fdeps-file=")) o.p1689_file = a.substr(12);
         else if (a.starts_with("-fdeps-target=")) o.p1689_target = a.substr(14);
-        else if (a == "-fmodules") module_scan = true;
+        else if (a == "-fmodules") o.modules = true;
+        else if (a.starts_with("-fmodule-output=")) {
+            if (a.size() == 16 || !o.module_output.empty()) option_error("expected a single -fmodule-output=FILE");
+            o.module_output = a.substr(16);
+        }
+        else if (a.starts_with("-fmodules-cache-path=")) o.module_dir = a.substr(21);
+        else if (a.starts_with("-fmodule-file=")) {
+            usize eq = a.find('=', 14);
+            if (eq == String::npos || eq == 14 || eq + 1 == a.size()
+                || !o.module_paths.emplace(a.substr(14, eq - 14), a.substr(eq + 1)).second)
+                option_error("expected a unique -fmodule-file=NAME=PATH");
+        }
         else if (a == "-fmodules-ts" || a == "-fdeps-format=p1689r5" || a.starts_with("-fmodule-mapper="))
             continue;
         else if (a.starts_with("-fdeps-format=")) option_error("'%s': expected p1689r5", a.c_str());
@@ -1254,8 +1271,12 @@ Options parse_args(int argc, char** argv) {
         }
         else o.inputs.push_back(argv[i]), o.input_langs.push_back(o.lang);
     }
-    if (module_scan && (!o.preprocess || o.p1689_file.empty()))
-        option_error("-fmodules is only supported for dependency scanning with -E -fdeps-file=...");
+    if (o.modules && !o.preprocess && !o.native_object && !o.syntax_only)
+        option_error("-fmodules requires the native driver");
+    if (o.modules && o.native_object) o.native_cxx = true;
+    if (!o.modules && (!o.module_output.empty() || !o.module_paths.empty() || o.module_dir != ".ftlc-modules"))
+        option_error("module file options require -fmodules");
+    if (o.module_dir.empty()) option_error("empty module cache path");
     if (!o.p1689_file.empty() && o.inputs.size() > 1)
         option_error("-fdeps-file requires a single input");
     if (o.link.hardened && !ssp_given) o.link.ssp_strong = true;
@@ -1288,7 +1309,7 @@ Options parse_args(int argc, char** argv) {
         if (by_ext && (base.ends_with(".so") || base.contains(".so.") || base.ends_with(".dylib")))
             Ftl::fatal("'%s': FTLC does not support shared libraries", o.inputs[k]);
     }
-    for (const String* out : {&o.output, &o.dep_file, &o.facts, &o.p1689_file})
+    for (const String* out : {&o.output, &o.dep_file, &o.facts, &o.p1689_file, &o.module_output})
         if (struct stat os{}; (out != &o.output || o.output_set) && *out != "-" && !out->empty()
                               && stat(out->c_str(), &os) == 0 && !S_ISCHR(os.st_mode))
             for (const char* in : o.inputs)
@@ -2913,6 +2934,8 @@ String p1689_rule(const Vec<Ftl::Token>& ts, usize first, StringView target) {
     return out + "]}],\"version\":0,\"revision\":0}\n";
 }
 
+#include "driver/modules.cpp"
+
 int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Vec<Unit>* front_units = object && units && units->size() == 1 ? nullptr : units;
     using namespace Ftl;
@@ -3088,7 +3111,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
 
     LexResult lx;
     PreludeSelection sel = prelude_selection(src, spliced_known ? &spliced : nullptr, cxx || mixed);
-    sel.all |= every_header;
+    sel.all |= every_header || (opt.modules && !opt.preprocess);
     auto [img, img_size] = library_image();
     const char* lib_from = Ftl::debug_env().libimage ? "image (FTLC_LIBIMAGE)" : "image (embedded)";
     LibraryLoad load;
@@ -3145,6 +3168,15 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     lx.providers_arg = &prov;
     lx.scoped_plugins = sel.scan.unsure ? nullptr : &sel.scan.scoped;
     PreprocessedText pp_text;
+    NativeModules modules{opt, deps};
+    if (opt.modules && !opt.preprocess) {
+        if (!cxx) fatal("-fmodules requires C++");
+        lx.preprocessed = [](void* arg, LexResult& l, usize base) {
+            static_cast<NativeModules*>(arg)->process(l, base);
+            return false;
+        };
+        lx.preprocessed_arg = &modules;
+    }
     if (opt.preprocess) {
         pp_text.input = std::strcmp(opt.input, "-") == 0 ? "<stdin>" : opt.input;
         pp_text.map = user_map, pp_text.markers = opt.linemarkers, pp_text.text = src;
@@ -3246,7 +3278,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Plugin::whole_program = !object;
     parse_setup.main_optional = opt.assembly || object || opt.reactor || opt.native_object;
     parse_setup.native_cxx = opt.native_cxx;
+    if (opt.modules) modules.activate();
     Program prog = parse(lx, user_start, cxx);
+    if (opt.modules) modules.deactivate();
     if (opt.test_crash == 1) raise(SIGSEGV);
     if (opt.test_crash == 2) Ftl::fatal("internal: a check failed (--test-crash=internal)");
     Vec<Token>().swap(lx.tokens);
@@ -3567,6 +3601,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     String exe_bytes;
     if (cache_session) Ftl::output_copy = &exe_bytes;
     exe.write(opt.output.c_str());
+    if (opt.modules) modules.publish();
     Ftl::output_copy = nullptr;
     if (cache_session) cache_session->wrote('x', opt.output, std::move(exe_bytes));
     {
@@ -3846,8 +3881,15 @@ int native_link(int argc, char** argv) {
     if (compile_only && (sources.size() != 1 || inputs || link_args.size() != 2 + usize(contains(link_args, "-pthread"))))
         fatal("--native-link -c requires a single source without linker inputs");
     if (dep && !compile_only) fatal("--native-link: use -c for dependency generation");
-    if (sources.empty() && compile_args.size() > 2)
-        fatal("--native-link: compile options require a source input");
+    if (sources.empty() && compile_args.size() > 2) {
+        bool modules = contains(compile_args, "-fmodules");
+        for (usize i = 2; i < compile_args.size(); ++i) {
+            const String& arg = compile_args[i];
+            if (!modules || !(arg == "-fmodules" || arg.starts_with("-std=c++")
+                              || arg.starts_with("-fmodules-cache-path=") || arg.starts_with("-fmodule-file=")))
+                fatal("--native-link: compile options require a source input");
+        }
+    }
     if (omp) compile_args.push_back("-fopenmp");
     auto build = [&](usize slot, const String& dest) {
         Vec<String> cmd = compile_args;
@@ -3890,6 +3932,22 @@ int main_on_large_stack(int argc, char** argv) {
     auto [rsp_argc, rsp_argv] = expand_response_files(argc, argv);
     argc = rsp_argc, argv = rsp_argv;
     if (argc >= 2 && StringView(argv[1]) == "--native-link") return native_link(argc, argv);
+    // Compiling named modules needs separate machine-code objects. Keep
+    // dependency scans and syntax-only invocations on the frontend path.
+    bool named_modules = false, frontend_only = false;
+    for (int i = 1; i < argc; ++i) {
+        StringView a(argv[i]);
+        if (a == "--") break;
+        if (a == "-fmodules") named_modules = true;
+        if (a == "--native-object" || a == "-E" || a == "-M" || a == "-MM" || a == "-fsyntax-only")
+            frontend_only = true;
+        if (takes_value(a)) ++i;
+    }
+    if (named_modules && !frontend_only) {
+        Vec<char*> args{argv[0], const_cast<char*>("--native-link")};
+        args.insert(args.end(), argv + 1, argv + argc);
+        return native_link(argc + 1, args.data());
+    }
     if (argc >= 2 && std::strcmp(argv[1], "help") == 0) help(argc > 2 ? argv[2] : nullptr);
     if (argc >= 2 && std::strcmp(argv[1], "run") == 0) return Run::main(argc, argv, 2, false);
     if (argc >= 2 && std::strcmp(argv[1], "upgrade") == 0)

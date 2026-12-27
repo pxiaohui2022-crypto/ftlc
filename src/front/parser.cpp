@@ -253,7 +253,8 @@ Program Parser::run() {
     if (parse_setup.native_cxx && cxx())
         for (Func* f : prog_.funcs) {
             if (f == global_init_ || f->compiler_helper || f->extern_c || f == prog_.main || f->runtime || f->implicit || f->tmpl_inst
-                || f->dispatcher || f->declared_inline || (f->is_static && !f->method) || (f->attrs & FnAttr::Internal))
+                || f->dispatcher || f->declared_inline || f->constexpr_kind >= 2
+                || (f->is_static && !f->method) || (f->attrs & FnAttr::Internal))
                 continue;
             // Local classes and closure call operators have no external ABI
             // even when the enclosing free function is externally visible.

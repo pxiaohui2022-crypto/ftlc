@@ -84,10 +84,13 @@ import disabled;
 ''') == ([], [])
 assert scan(ftlc, "import good;", 'a"b\\c\td\ne\r\x01.o', "-fmodules-ts") == ([], ["good"])
 
-# The scanner must not turn on module compilation.
+# Syntax checking must not publish an interface.
 Path("module.cppm").write_text("export module demo;\n")
+subprocess.run([ftlc, "-std=c++26", "-fmodules", "-fsyntax-only", "module.cppm"], check=True)
+assert not Path(".ftlc-modules/demo.fmi").exists()
+Path("module.cppm").write_text("import missing;\n")
 bad = subprocess.run([ftlc, "-std=c++26", "-fmodules", "-fsyntax-only", "module.cppm"],
                      capture_output=True, text=True)
-assert bad.returncode != 0 and "dependency scanning" in bad.stderr, bad
+assert bad.returncode != 0 and "compiled interface" in bad.stderr, bad
 print("P1689 named-module dependency tests passed")
 PY

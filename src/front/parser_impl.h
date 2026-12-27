@@ -3744,6 +3744,13 @@ class Parser {
         return e && e->in_std && !e->rt ? e : lookup_q(qual_std, sym);
     }
     u32 ns_effective(u32 n) const;
+    bool module_root(u32 ns) const {
+        return parse_setup.native_module_dependency && ns && !nss_[ns].parent && nss_[ns].sym
+            && interner().name(nss_[ns].sym).starts_with("<module:");
+    }
+    bool reachable_module(u32 ns) const {
+        return module_root(ns) && parse_setup.native_module_dependency(peek().loc(), nss_[ns].sym);
+    }
     u32 adl_ns(u32 n) const {
         while (n && nss_[n].inl && nss_[n].sym) n = nss_[n].parent;
         return n;

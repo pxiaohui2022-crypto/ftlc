@@ -7074,9 +7074,10 @@ void Parser::native_data_name(Var* g, u32 ns, bool internal, SrcLoc loc) {
     if (g->weak_undef) fatal(loc, "--native-object: unsupported weak global");
     String name(interner().name(g->name));
     String module = itanium_module(native_module_at(loc));
-    if (ns && !user_extern_c_) {
+    if (ns && !module_root(ns) && !user_extern_c_) {
         Vec<StringView> scopes;
         for (u32 n = ns; n; n = nss_[n].parent) {
+            if (module_root(n)) break;
             if (!nss_[n].sym) return;
             scopes.push_back(interner().name(nss_[n].sym));
         }
@@ -7442,6 +7443,10 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         if (!decl_internal_ && ds.is_inline && !g->is_const)
             fatal(loc, "--native-object: unsupported mutable inline global '{}'", interner().name(name));
         native_data_name(g, cur_ns_, decl_internal_ || ds.is_inline, loc);
+        // Keep initializers for constant evaluation. The defining module
+        // owns storage even when the consumer takes a constant's address.
+        if (!decl_internal_ && !ds.is_inline && parse_setup.native_module_imported
+            && parse_setup.native_module_imported(loc)) g->undefined = true;
     }
     if (tu_main_lines_ && ds.is_inline && cxx() && (!ds.is_extern || init || paren)) inline_var_defined_.insert(g);
     if (cxx() && ty->kind == TypeKind::Ref) {

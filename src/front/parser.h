@@ -25,6 +25,7 @@ struct ParseSetup {
     // the global module, including declarations before a module declaration.
     StringView (*native_module_at)(SrcLoc) = nullptr;
     bool (*native_module_imported)(SrcLoc) = nullptr;
+    bool (*native_module_dependency)(SrcLoc, u32) = nullptr;
 };
 extern ParseSetup parse_setup;
 String itanium_module(StringView module, bool partition = false);

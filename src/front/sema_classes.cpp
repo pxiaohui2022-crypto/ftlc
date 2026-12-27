@@ -8462,6 +8462,7 @@ String Parser::native_cxx_name(Func* f) {
             || !sd->unnamed_bits.empty() || sd->local_class || sd->is_closure
             || !ident(interner().name(sd->name))) return false;
         for (u32 n = sd->ns; n; n = nss_[n].parent) {
+            if (module_root(n)) break;
             if (!nss_[n].sym) return false;
             StringView id = interner().name(nss_[n].sym);
             if (!ident(id) || id == "std") return false;
@@ -8492,6 +8493,7 @@ String Parser::native_cxx_name(Func* f) {
         scopes.push_back(interner().name(f->cls->sd->name));
     }
     for (u32 n = f->ns; n; n = nss_[n].parent) {
+        if (module_root(n)) break;
         if (!nss_[n].sym) return {};
         StringView id = interner().name(nss_[n].sym);
         if (!ident(id) || id == "std") return {};
