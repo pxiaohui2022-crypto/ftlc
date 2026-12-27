@@ -148,15 +148,63 @@ Expr* Parser::throw_expr(SrcLoc loc) {
     if (lex_options.native_object && !in_runtime()) {
         if (is(Tok::Semi) || is(Tok::RParen) || is(Tok::Comma) || is(Tok::Colon))
             fatal(loc, "--native-object: rethrow requires a native exception handler");
-        Expr* e = assignment();
-        Type* t = Types::unqual(e->ty);
-        if (!(t->is_integer() || t->is_float()) || t->is_enum || t->bitw || t->size > 8)
-            fatal(loc, "--native-object: unsupported exception type");
         if (fn_ && fn_->strict_noexcept)
             fatal(loc, "--native-object: throwing inside noexcept requires a termination handler");
+        // A direct construction of a standard diagnostic from a narrow
+        // string uses libstdc++'s own exception object, RTTI and destructor.
+        // Never copy the standalone prelude's error or string layout.
+        String helper;
+        usize id = 0;
+        int q = qual_chain(0, &id);
+        if (q == qual_std && peek(id).kind == Tok::Ident &&
+            (peek(id+1).kind == Tok::LParen || peek(id+1).kind == Tok::LBrace)
+            && (peek(id+2).kind == Tok::StrLit || peek(id+2).kind == Tok::Ident)
+            && peek(id+3).kind == (peek(id+1).kind == Tok::LParen ? Tok::RParen : Tok::RBrace)) {
+            const Entry* entry = lookup_q(q, peek(id).sym);
+            Type* type = entry && entry->rt && entry->kind == EntryKind::Type ? static_cast<Type*>(entry->p) : nullptr;
+            if (type && type->is_class() && type->sd && !type->sd->user_class) {
+                StringView name = interner().name(type->sd->name);
+                static constexpr StringView supported[] = {
+                    "logic_error", "domain_error", "invalid_argument", "length_error", "out_of_range",
+                    "runtime_error", "range_error", "overflow_error", "underflow_error"
+                };
+                if (contains(supported, name)) {
+                    String fn = "__throw_" + String(name);
+                    helper = "_ZSt" + std::to_string(fn.size()) + fn + "PKc";
+                    pos_ += id + 2;
+                }
+            }
+        }
+        Expr* e = assignment();
+        if (!helper.empty()) {
+            next(); // End of the checked single-argument constructor.
+            e = rvalue(e);
+            if (!e->ty->is_ptr() || e->ty->base != char_type || (e->ty->pcv & Type::cv_volatile))
+                fatal(loc, "--native-object: standard exception requires a narrow character message");
+        }
+        Type* t = Types::unqual(e->ty);
+        if (helper.empty() && (!(t->is_integer() || t->is_float()) || t->is_enum || t->bitw || t->size > 8))
+            fatal(loc, "--native-object: unsupported exception type");
         if (!temps_.empty()) fatal(loc, "--native-object: unsupported exception temporary");
         Expr* cleanup = live_.size() > exc_boundary_ ? exc_cleanup() : nullptr;
         Type* vp = ptr(void_type);
+        auto unwind = [&](Expr* seq, Expr* transfer) {
+            if (!cleanup) return comma(seq, transfer);
+            // A throw helper never returns. Its continuation is the cleanup
+            // landing pad, entered with the unwinder's exception pointer in RAX.
+            Var* exception = new_temp(vp, loc);
+            Func* resume = internal_func(interner().intern("_Unwind_Resume"), void_type, {vp});
+            resume->extern_c = true;
+            resume->attrs |= FnAttr::NoReturn;
+            seq = comma(seq, assign(var_ref(exception, loc), transfer));
+            return comma(comma(seq, cleanup), call(resume, {var_ref(exception, loc)}, loc));
+        };
+        if (!helper.empty()) {
+            Func* raise = internal_func(interner().intern(helper), cleanup ? vp : void_type, {t});
+            raise->native_cleanup = cleanup != nullptr;
+            raise->extern_c = true;
+            return unwind(nullptr, call(raise, {e}, loc));
+        }
         Func* alloc = internal_func(interner().intern("__cxa_allocate_exception"), vp, {ulong_type});
         Func* raise = internal_func(interner().intern("__cxa_throw"), cleanup ? vp : void_type, {vp, vp, vp});
         raise->native_cleanup = cleanup != nullptr;
@@ -176,15 +224,7 @@ Expr* Parser::throw_expr(SrcLoc loc) {
         seq = comma(seq, assign(un(ExprKind::Deref, t, var_ref(p, loc)), var_ref(value, loc)));
         Expr* transfer = call(raise, {cast(var_ref(p, loc), vp), cast(addr_of(var_ref(info, loc)), vp),
                                       cast(int_lit(0, long_type), vp)}, loc);
-        if (!cleanup) return comma(seq, transfer);
-        // __cxa_throw never returns. Its continuation is the cleanup landing
-        // pad, entered with the unwinder's exception pointer in RAX.
-        Var* exception = new_temp(vp, loc);
-        Func* resume = internal_func(interner().intern("_Unwind_Resume"), void_type, {vp});
-        resume->extern_c = true;
-        resume->attrs |= FnAttr::NoReturn;
-        seq = comma(seq, assign(var_ref(exception, loc), transfer));
-        return comma(comma(seq, cleanup), call(resume, {var_ref(exception, loc)}, loc));
+        return unwind(seq, transfer);
     }
     init_exceptions();
     Expr* seq = nullptr;
