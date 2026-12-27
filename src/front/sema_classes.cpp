@@ -8466,12 +8466,12 @@ struct ItaniumSubst {
 }
 
 String Parser::native_cxx_name(Func* f, bool local_scope) {
-    // A non-static method has one hidden object pointer. It participates
-    // in the calling convention, but never in the encoded parameter list.
+    // The result address precedes this in the internal signature. Neither
+    // pointer contributes to the encoded parameter list.
     bool method = f->method != 0;
     bool has_this = method && !f->is_static;
-    bool sret = !method && f->ty->base->is_struct();
-    if (f->hidden != (has_this || sret ? 1 : 0) || f->va || f->ty->variadic || f->ty->kind != TypeKind::Func) return {};
+    bool sret = f->ty->base->is_struct();
+    if (f->hidden != has_this + sret || f->va || f->ty->variadic || f->ty->kind != TypeKind::Func) return {};
     auto external_enum = [&](Type* t) {
         while (t->kind == TypeKind::Ptr && t->base) t = t->base;
         if (!t->is_enum) return true;
@@ -8521,8 +8521,10 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
         // GNU string has the host layout, but still needs host lifetime calls.
         u32 align = 1;
         for (const Field& field : sd->fields) {
-            bool str = field.ty->is_struct() && field.ty->sd && field.ty->sd->gnu_string;
-            if ((!str && !scalar(field.ty)) || field.ty->kind == TypeKind::Ref || field.bit_width || field.no_unique
+            Type* elem = field.ty;
+            while (elem->kind == TypeKind::Array && elem->count > 0) elem = elem->base;
+            if ((!scalar(elem) && !native_aggregate_type(elem) && !native_owned_type(elem))
+                || elem->kind == TypeKind::Ref || field.bit_width || field.no_unique
                 || field.in_union || field.anon_of || field.align || field.packed_align) return false;
             align = max(align, field.ty->align);
         }
@@ -8544,8 +8546,8 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
     };
     bool special = f->is_ctor || f->method == S_dtor;
     if (special ? !has_this || f->ty->base->kind != TypeKind::Void : !ident(name)) return {};
-    auto by_value = [](Type* p) {
-        return native_aggregate_type(p) || native_owned_type(p);
+    auto by_value = [&](Type* p) {
+        return native_aggregate_type(p) || (!method && native_owned_type(p));
     };
     // A non-template function's return type is not part of a local name.
     if (!local_scope && (sret ? !by_value(f->ty->base) : !simple(f->ty->base))) return {};
@@ -8553,8 +8555,8 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
     Vec<StringView> scopes;
     if (method) {
         if (!plain_class(f->cls) || f->is_virtual || f->vol_method || f->xobj
-            || (has_this && (f->ty->params.empty() || f->ty->params[0]->kind != TypeKind::Ptr
-                || f->ty->params[0]->base != f->cls))) return {};
+            || (has_this && (f->ty->params.size() <= usize(sret) || f->ty->params[sret]->kind != TypeKind::Ptr
+                || f->ty->params[sret]->base != f->cls))) return {};
         scopes.push_back(interner().name(f->cls->sd->name));
     }
     for (u32 n = f->ns; n; n = nss_[n].parent) {
@@ -8599,7 +8601,7 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
     for (usize j = f->hidden; j < f->ty->params.size(); ++j) {
         Type* p = f->ty->params[j];
         if (p->copy_in) {
-            if (method || !by_value(p->base)) return {};
+            if (!by_value(p->base)) return {};
             p = p->base;
             if (!p->sd->std_array && !p->sd->std_span && !native_vector_element(p)
                 && !ident(interner().name(p->sd->name))) return {};
