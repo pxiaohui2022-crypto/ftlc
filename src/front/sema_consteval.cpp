@@ -2182,6 +2182,9 @@ struct ConstEval {
             case StmtKind::Break: return Brk;
             case StmtKind::Continue: return Cont;
             case StmtKind::Try:
+                // Only standalone handlers have four saved-state statements.
+                // A native try starts directly with the user's first statement.
+                if (s->expr) return exec(s->body);
                 for (usize i = 4; i < s->body->clist().size(); ++i)
                     if (Flow f = exec(s->body->clist()[i]); f != Next || !ok) return f;
                 return Next;

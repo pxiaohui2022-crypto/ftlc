@@ -85,7 +85,10 @@ String line_program(const LinkImage& img, u64 text, Files& files) {
 
 String frame_section(const LinkImage& img, u64 text, NativeEh* eh = nullptr) {
     String out;
-    bool cleanup = eh && any_of(img.funcs, [](const FuncDebug& d) { return !d.cleanups.empty(); });
+    auto needs_lsda = [](const FuncDebug& d) {
+        return !d.cleanups.empty() || (d.func && d.func->native_terminate);
+    };
+    bool cleanup = eh && any_of(img.funcs, needs_lsda);
     constexpr u8 dw_rsp = 7, dw_ra = 16;
     put_le<u32>(out, 0);
     put_le<u32>(out, eh ? 0 : 0xffffffff);
@@ -117,7 +120,12 @@ String frame_section(const LinkImage& img, u64 text, NativeEh* eh = nullptr) {
             if (!cleanup) out += '\0';
             else {
                 out += '\x04';
-                if (!d.cleanups.empty()) {
+                if (needs_lsda(d)) {
+                    // A gap in the GNU call-site table invokes terminate.
+                    // In noexcept functions only the protected try ranges
+                    // may catch exceptions. Calls in the handler, including
+                    // rethrow, and surrounding code must remain uncovered.
+                    bool terminate = d.func && d.func->native_terminate;
                     eh->refs.push_back({u32(out.size()), u32(eh->table.size()), true});
                     String sites, actions;
                     Vec<u8> types;
@@ -144,11 +152,12 @@ String frame_section(const LinkImage& img, u64 text, NativeEh* eh = nullptr) {
                     for (auto p : d.cleanups) {
                         if (p.start < last || p.start >= p.end || p.landing >= d.end)
                             fatal("invalid native cleanup site");
-                        site(last, p.start, 0, 0);
+                        if (terminate && !p.type) continue;
+                        if (!terminate) site(last, p.start, 0, 0);
                         site(p.start, p.end, p.landing - d.start, p.type);
                         last = p.end;
                     }
-                    site(last, d.end, 0, 0);
+                    if (!terminate) site(last, d.end, 0, 0);
                     String body(1, '\x03'); // udata4 call sites.
                     put_uleb(body, sites.size());
                     body += sites;

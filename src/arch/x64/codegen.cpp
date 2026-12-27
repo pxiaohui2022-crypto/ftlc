@@ -120,6 +120,7 @@ struct Image {
     u64 fold_hash_ = 0;
     Function* fold_into(Function* f, const FuncCode& fc, const Vec<i32>& pooled) {
         fold_words_.resize(fold_from_);
+        if (f->native_terminate || (fc.dbg && !fc.dbg->cleanups.empty())) return nullptr;
         if (link.debug || link.symbols || !f->fnptr_table.empty() || f->align > 16 || !fc.asm_calls.empty())
             return nullptr;
         u64 h = 0;
@@ -4910,6 +4911,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     static inline const Vec<Function*> no_table_;
     bool tail_call(const Inst* c) const {
+        if (f_.native_terminate) return false;
         if (!opt_ || c->op != Op::Call || !c->callee || has_stack_args(c)) return false;
         if (c->callee->native_return_bytes || c->callee->native_indirect || c->callee->native_tls_index >= 0) return false;
         const Vec<Inst*>& in = c->block->insts;

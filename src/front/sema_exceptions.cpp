@@ -156,7 +156,7 @@ Expr* Parser::throw_expr(SrcLoc loc) {
             rethrow->compiler_helper = false;
             return call(rethrow, {}, loc);
         }
-        if (fn_ && fn_->strict_noexcept)
+        if (fn_ && fn_->strict_noexcept && try_fn_ != fn_)
             fatal(loc, "--native-object: throwing inside noexcept requires a termination handler");
         // A direct construction of a standard diagnostic from a narrow
         // string uses libstdc++'s own exception object, RTTI and destructor.
@@ -306,8 +306,9 @@ Expr* Parser::native_std_what(Var* v, SrcLoc loc) {
 }
 
 Stmt* Parser::native_try_stmt(SrcLoc loc) {
-    if (!fn_ || native_try_fn_ == fn_ || fn_->strict_noexcept)
-        fatal(loc, "--native-object: unsupported nested or noexcept try block");
+    if (!fn_ || native_try_fn_ == fn_)
+        fatal(loc, "--native-object: unsupported nested try block");
+    if (fn_->strict_noexcept) fn_->attrs |= FnAttr::NoInline;
     Override enclosing(native_try_fn_, fn_);
     Stmt* t = mk_stmt(StmtKind::Try, loc);
     Type* vp = ptr(void_type);
@@ -332,6 +333,8 @@ Stmt* Parser::native_try_stmt(SrcLoc loc) {
     Type* base = nullptr;
     bool by_ref = false, constant = false;
     if (!accept(Tok::Ellipsis)) {
+        if (fn_->strict_noexcept)
+            fatal(hl, "--native-object: noexcept try requires catch (...)");
         DeclSpec ds = decl_spec();
         ty = declarator(ds, &name, nullptr);
         by_ref = ty->kind == TypeKind::Ref;

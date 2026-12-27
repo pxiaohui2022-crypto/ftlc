@@ -1949,6 +1949,7 @@ class Lowerer {
     Block* native_handler_ = nullptr;
     void try_stmt(Stmt* s) {
         if (opts_.native_object && s->expr) {
+            f_->native_terminate = src_->strict_noexcept;
             Block* after = new_block();
             native_try_ = s;
             native_handler_ = new_block();
