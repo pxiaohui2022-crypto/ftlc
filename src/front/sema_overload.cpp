@@ -2537,7 +2537,12 @@ bool Parser::deleted_instance(Func* f) {
     auto ds = deleted_member_specs_.find(t);
     if (ds == deleted_member_specs_.end()) return false;
     for (const auto& [key, inst] : t->func_inst)
-        if (inst == f) return contains(ds->second, key);
+        if (inst == f)
+            for (const auto& [spec, reason] : ds->second)
+                if (key == spec) {
+                    if (reason) delete_reasons_[f] = reason;
+                    return true;
+                }
     return false;
 }
 
@@ -2546,10 +2551,28 @@ Expr* Parser::soft_error(SrcLoc loc, const char* msg) {
     fatal(loc, "{}", msg);
 }
 
+// Some special-member checks only retain the class and a deletion bit.
+String Parser::deleted_special_reason(Type* t, u8 bit) {
+    if (deleted_special_reasons_.empty() || !t->is_struct()) return {};
+    Func* match = nullptr;
+    for (auto [f, k] : deleted_special_reasons_)
+        if (k == bit && f->cls->sd == t->sd) {
+            if (match && match != f) return {};
+            match = f;
+        }
+    return match ? ": " + lx_.strings[delete_reasons_.at(match) - 1] : String();
+}
+
 void Parser::deleted_call(Func* f, SrcLoc loc, const char* what) {
     diag_kind(DiagKind::DeletedFunction, {{DiagEntity::Func, f}});
     bool member_spec = f->inst_of && f->cls;
     if (!diag_quiet() && !f->runtime && f->loc.line && !member_spec) diag_secondary(f->loc, 0, "declared deleted here");
+    auto reason = delete_reasons_.find(f);
+    if (reason == delete_reasons_.end() && f->inst_of && !deleted_specs_.contains(f))
+        reason = delete_reasons_.find(f->inst_of);
+    if (reason != delete_reasons_.end())
+        fatal(loc, "call to deleted {} '{}': {}", what ? what : "function", Types::signature(f, true),
+              lx_.strings[reason->second - 1]);
     fatal(loc, "call to deleted {} '{}'", what ? what : "function", Types::signature(f, true));
 }
 

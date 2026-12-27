@@ -402,6 +402,7 @@ struct RawLexer {
     int depth = 0;
     bool lazy_bodies = false, in_directive = false, saw_assign = false;
     bool wide_escape = false;
+    bool uneval_escape = false;
     bool in_define = false;
     bool in_if = false;
     bool at_line_start = true;
@@ -691,6 +692,7 @@ struct RawLexer {
     }
     [[gnu::noinline]] bool decode_quoted(char quote, bool wide, String& s) {
         wide_escape = false;
+        uneval_escape = false;
         if (quote == '"' && !wide)
             if (const char* close = literal_end(p)) quick_literal(close, s);
         while (p < end && *p != quote) {
@@ -730,6 +732,7 @@ struct RawLexer {
             }
             char e = r[1];
             if (u8(e - '0') < 8) {
+                uneval_escape = true;
                 u32 v = u32(e - '0'), d = u8(r[2] - '0');
                 if (d >= 8) {
                     r += 2;
@@ -759,6 +762,8 @@ struct RawLexer {
     }
     int escape() {
         char c = *p++;
+        // Numeric and conditional escapes cannot appear in an unevaluated string.
+        if (StringView("\\\"'?abfnrtv").find(c) == StringView::npos) uneval_escape = true;
         switch (c) {
             case 'n': return '\n';
             case 't': return '\t';
@@ -1973,6 +1978,7 @@ struct RawLexer {
                 t.kind = Tok::StrLit;
                 if (wide) t.suffix = SufWide | (prefix == 'u' ? SufChar16 : prefix == 'U' ? SufChar32 : 0);
                 else if (prefix == '8') t.suffix = SufStr8;
+                else if (uneval_escape && lex_options.cxx26) t.suffix = SufUnevalEscape;
                 t.str = u32(out.strings.size());
                 out.strings.push_back(std::move(s));
             } else if (lazy_bodies && c == '{' && depth == 0 && !in_directive && !saw_assign && !toks.empty()

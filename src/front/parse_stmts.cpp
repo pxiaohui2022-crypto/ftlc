@@ -2359,14 +2359,14 @@ void Parser::finish_local(const LocalDeclarator& ld) {
         && default_init_ill_formed(ty, (dcv & Var::obj_const) != 0)) [[unlikely]] {
         StringView vn = interner().name(name);
         if (dcv & Var::obj_const) fatal(dloc, "uninitialized 'const {}'", vn);
-        fatal(dloc, "call to deleted default constructor of '{}'", Types::display(ty));
+        fatal(dloc, "call to deleted default constructor of '{}'{}", Types::display(ty), deleted_special_reason(ty, SmCtor));
     }
     if (cxx() && !paren && (!init || (init->kind == ExprKind::InitList && init->args().empty())) && ty->is_class()
         && ty->sd && !in_runtime()
         && (deleted_default_ctors_.contains(ty->sd) || ty->sd->sm.del(SmCtor)
             || (!init && implicit_default_ctor_deleted(ty)))) [[unlikely]] {
         diag_kind(DiagKind::DeletedFunction, {{DiagEntity::Type, ty}});
-        fatal(dloc, "call to deleted default constructor of '{}'", Types::display(ty));
+        fatal(dloc, "call to deleted default constructor of '{}'{}", Types::display(ty), deleted_special_reason(ty, SmCtor));
     }
     ty = complete_array(ty, init);
     if (cxx()) check_abstract(ty, name, dloc);

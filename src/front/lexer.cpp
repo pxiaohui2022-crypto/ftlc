@@ -201,7 +201,7 @@ static void finish_tokens(Vec<Token>& toks, LexResult& out, usize base, bool che
                 } else {
                     out.strings[merged_str] += out.strings[x.str];
                 }
-                l->suffix |= x.suffix & (SufWide | SufChar16 | SufChar32 | SufStr8);
+                l->suffix |= x.suffix & (SufWide | SufChar16 | SufChar32 | u8(SufStr8) | u8(SufUnevalEscape));
                 return;
             }
         }

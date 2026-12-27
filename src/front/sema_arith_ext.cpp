@@ -1145,7 +1145,7 @@ Expr* Parser::cast_full(Expr* e, Type* to, bool expl) {
             for (Func* d : it->second)
                 if (!d->cls && d->ns == e->fn->ns && !func_has_type(f, to->base) && func_has_type(d, to->base)) {
                     if (sfinae_fails()) return int_lit(0, to, e->loc);
-                    fatal(e->loc, "call to deleted function '{}'", Types::signature(d, true));
+                    deleted_call(d, e->loc);
                 }
         Expr* a = func_address(f, e->loc);
         if (a->kind == ExprKind::Int && a->ty != to) a->ty = to;

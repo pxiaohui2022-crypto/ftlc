@@ -3866,7 +3866,12 @@ class Parser {
     UnorderedSet<const Func*> deleted_specs_;
     UnorderedSet<const Func*> kept_specs_;
     UnorderedSet<const Func*> deleted_convs_;
-    UnorderedMap<const TemplateDef*, Vec<String>> deleted_member_specs_;
+    UnorderedMap<const TemplateDef*, Vec<Pair<String, u32>>> deleted_member_specs_;
+    // One-based literal indices, keyed by the selected Func or its TemplateDef.
+    UnorderedMap<const void*, u32> delete_reasons_;
+    Vec<Pair<Func*, u8>> deleted_special_reasons_;
+    String deleted_special_reason(Type* t, u8 bit);
+    u32 delete_reason();
     void note_deleted_template(TemplateDef* td, usize semi);
     void deleted_overload_check(const Vec<Func*>& cands, Func* best, const Vec<Expr*>& args, SrcLoc loc,
                                 const char* what, bool obj_first, bool copy_init);

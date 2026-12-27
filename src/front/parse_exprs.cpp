@@ -354,7 +354,8 @@ void Parser::check_implicit_assign(Expr* l, Expr* r, SrcLoc loc) {
         if (fn_ && fn_ == trait_fn_ ? user || !implicit_assign_deleted(t, is_rvalue(r)) : probe_assignable(ref(t), from))
             return;
     } else if (!implicit_assign_deleted(t, is_rvalue(r))) return;
-    fatal(loc, "call to deleted {} assignment operator of '{}'", is_rvalue(r) ? "move" : "copy", Types::display(t));
+    fatal(loc, "call to deleted {} assignment operator of '{}'{}", is_rvalue(r) ? "move" : "copy", Types::display(t),
+          deleted_special_reason(t, is_rvalue(r) ? SmMoveAssign : SmCopyAssign));
 }
 
 bool Parser::user_copy_deep(Type* t) {
@@ -5434,7 +5435,7 @@ Expr* Parser::finish_class_cast(Type* ty, Vec<Expr*>& args, Expr* list, bool is_
         if (args.empty() && ty->is_class() && ty->sd && deleted_default_ctors_.contains(ty->sd)) {
             if (sfinae_fails()) return int_lit(0, int_type, loc);
             diag_kind(DiagKind::DeletedFunction, {{DiagEntity::Type, ty}});
-            fatal(loc, "call to deleted default constructor of '{}'", Types::display(ty));
+            fatal(loc, "call to deleted default constructor of '{}'{}", Types::display(ty), deleted_special_reason(ty, SmCtor));
         }
         if (args.empty() && ty->is_class() && ty->sd && !ty->sd->polymorphic && !has_user_ctor(ty)
             && none_of(ty->sd->fields, [](const Field& f) { return f.init_pos != 0; })) {

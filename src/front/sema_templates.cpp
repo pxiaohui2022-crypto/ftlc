@@ -1389,6 +1389,7 @@ bool Parser::member_specialization() {
     if (!mt) return false;
     usize start = pos_;
     bool deleted = false;
+    u32 reason = 0;
     bool has_body = false;
     {
         usize j = name_end;
@@ -1407,6 +1408,11 @@ bool Parser::member_specialization() {
             has_body = toks_[j].kind == Tok::LBrace || toks_[j].kind == Tok::LazyBody;
             deleted = toks_[j].kind == Tok::Assign && toks_[j + 1].kind == Tok::Ident
                 && toks_[j + 1].sym == S_delete;
+            if (deleted) {
+                Override saved(pos_, j + 2);
+                reason = delete_reason();
+                expect(Tok::Semi);
+            }
         }
     }
     auto add_spec = [&](TemplateDef* m, const Vec<TArg>& args) {
@@ -1431,7 +1437,7 @@ bool Parser::member_specialization() {
                     lazy_queue_.push_back(old);
                 }
             }
-        } else if (!in_runtime()) deleted_member_specs_[m].push_back(std::move(key)), deleted_templates_ = true;
+        } else if (!in_runtime()) deleted_member_specs_[m].push_back({std::move(key), reason}), deleted_templates_ = true;
         skip_declaration();
         return true;
     };

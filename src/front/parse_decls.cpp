@@ -6309,9 +6309,12 @@ void Parser::top_level() {
                 );
             if (cxx() && is(Tok::Assign) && is_ident(S_delete, 1)) {
                 if (last_contracts_) fatal(toks_[last_contracts_].loc(), "a deleted function cannot have contract specifiers");
+                pos_ += 2;
+                u32 reason = delete_reason();
                 if (!spec_pending_ && !in_runtime() && depth() == 0 && !lookup_in(cur_ns_, name, false)
                     && interner().name(name) != "swap") {
                     Func* f = declare_func(decl_name, ty, dloc, params);
+                    if (reason) delete_reasons_[f] = reason;
                     deleted_specs_.insert(f);
                     deleted_templates_ = true;
                 }
@@ -6320,6 +6323,7 @@ void Parser::top_level() {
                     d->name = name;
                     d->ns = cur_ns_;
                     d->ty = ty;
+                    if (reason) delete_reasons_[d] = reason, d->loc = dloc;
                     deleted_fns_[name].push_back(d);
                     if (tu_main_lines_ && depth() == 0) unit_edit(UnitEdit::Deleted, name, d, 0, dloc);
                 } else if (spec_pending_ && !in_runtime()) {
@@ -6331,11 +6335,11 @@ void Parser::top_level() {
                         Func* f = declare_func(decl_name, ty, dloc, params);
                         td->func_inst[targ_key(template_args(td, spec_args_))] = f, ++td->func_epoch, forget_func_hits();
                         f->tmpl_inst = true;
+                        if (reason) delete_reasons_[f] = reason;
                         deleted_specs_.insert(f);
                         deleted_templates_ = true;
                     }
                 }
-                pos_ += 2;
                 spec_pending_ = false;
                 spec_td_ = nullptr;
                 spec_args_.clear();
@@ -7395,7 +7399,7 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     }
     if (cxx() && !init && !paren && ty->is_class() && !in_runtime() && implicit_default_ctor_deleted(ty)) [[unlikely]] {
         diag_kind(DiagKind::DeletedFunction, {{DiagEntity::Type, ty}});
-        fatal(loc, "call to deleted default constructor of '{}'", Types::display(ty));
+        fatal(loc, "call to deleted default constructor of '{}'{}", Types::display(ty), deleted_special_reason(ty, SmCtor));
     }
     if (dynamic && cxx()) flex_storage(g, ty, init);
     auto based = [&](auto& self, Type* t) -> bool {

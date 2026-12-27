@@ -2953,14 +2953,16 @@ Type* Parser::class_body(Type* st, u32 name) {
                     break;
                 }
                 if (is_friend && is(Tok::Assign) && is_ident(S_delete, 1)) {
+                    pos_ += 2;
+                    u32 reason = delete_reason();
                     if (!in_runtime()) {
                         Func* d = arena().make<Func>();
                         d->name = fname;
                         d->ns = friend_ns >= 0 ? u32(friend_ns) : cur_ns_;
                         d->ty = ft;
+                        if (reason) delete_reasons_[d] = reason, d->loc = dloc;
                         deleted_fns_[fname].push_back(d);
                     }
-                    pos_ += 2;
                     expect(Tok::Semi);
                     method = true;
                     break;
@@ -4316,19 +4318,25 @@ void Parser::member_tail_rest(Func* f, Vec<Var*>& params, bool listed) {
             f->lazy = arena().make<LazyBody>(0, params);
         } else if (is_ident(S_delete)) {
             next();
+            u32 reason = delete_reason();
+            if (reason) delete_reasons_[f] = reason;
             bool copy_move = false;
             if (SpecialMember k = special_member_kind(f->cls->sd, f); k != SpecialMember::None) {
                 StructDef* sd = f->cls->sd;
                 copy_move = true;
                 deleted_cm_ = {f, sd->sm};
                 sd->sm.declared = true;
-                sd->sm.deleted |= k == SpecialMember::MoveAssign ? u8{SmMoveAssign} : sm_bit(k);
+                u8 bit = k == SpecialMember::MoveAssign ? u8{SmMoveAssign} : sm_bit(k);
+                sd->sm.deleted |= bit;
+                if (reason) deleted_special_reasons_.push_back({f, bit});
                 if (!in_runtime()) deleted_sms_.push_back(f);
             }
             if (f->is_ctor) deleted_ctor_classes_.insert(f->cls->sd);
             if (f->is_ctor && f->ty->params.size() == 1u && !f->req_pos
-                && none_of(f->cls->sd->methods.vec, [](const Func* m) { return m->is_ctor && m->req_pos && m->ty->params.size() == 1u; }))
+                && none_of(f->cls->sd->methods.vec, [](const Func* m) { return m->is_ctor && m->req_pos && m->ty->params.size() == 1u; })) {
                 deleted_default_ctors_.insert(f->cls->sd);
+                if (reason) deleted_special_reasons_.push_back({f, SmCtor});
+            }
             std::erase(f->cls->sd->methods.vec, f);
             if (StringView mn = interner().name(f->method); !in_runtime() && mn.starts_with("operator ")
                 && !mn.starts_with("operator new") && !mn.starts_with("operator delete")
@@ -6458,8 +6466,9 @@ Expr* Parser::copy_into(Expr* dst, Expr* src, SrcLoc loc, bool construct, InitKi
         diag_kind(DiagKind::DeletedFunction, {{DiagEntity::Type, cls}});
         copied_var_entity(src);
         bool m = mv && cls->sd->sm.del(construct ? SmMoveCtor : SmMoveAssign);
-        fatal(loc, "call to deleted {} {} of '{}'", m ? "move" : "copy", construct ? "constructor" : "assignment operator",
-              Types::display(cls));
+        u8 bit = construct ? (m ? SmMoveCtor : SmCopyCtor) : (m ? SmMoveAssign : SmCopyAssign);
+        fatal(loc, "call to deleted {} {} of '{}'{}", m ? "move" : "copy", construct ? "constructor" : "assignment operator",
+              Types::display(cls), deleted_special_reason(cls, bit));
     }
     if (copy_init && construct && cxx() && cls->is_struct() && cls->sd->user_class && !in_runtime()) {
         bool any = false, implicit_one = false;
@@ -7606,6 +7615,7 @@ void Parser::out_of_class_body(Type* cls, u32 name, Type* fty, Vec<Var*>& params
             std::erase(cls->sd->methods.vec, target);
             deleted_fns_[target->method].push_back(target);
             pos_ += 2;
+            if (u32 reason = delete_reason()) delete_reasons_[target] = reason;
             return void(expect(Tok::Semi));
         }
     if (target->body && yields(target)) {
