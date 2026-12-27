@@ -1548,6 +1548,7 @@ template <class T> struct __ftl_vec_reverse_types {
   using reverse_iterator = __ftl_rev<T>;
   using const_reverse_iterator = __ftl_rev<const T>;
 };
+void __ftl_str_length_fail(const char*);
 [[ftl::hooks(lib_vec_members = __ftl_vec_members)]];
 template <class T> struct __ftl_vec_members {
   T* __p;
@@ -1557,9 +1558,17 @@ template <class T> struct __ftl_vec_members {
   }
   unsigned long max_size() const noexcept { return 0x7fffffffffffffffUL / sizeof(T); }
   allocator<T> get_allocator() const noexcept { return allocator<T>(); }
+  void __check_growth(unsigned long n, const char* message) const {
+    if constexpr (__builtin_ftl_native_object()) {
+      // Host-backed allocations report failure at the actual allocation.
+      if (n > max_size()) __ftl_str_length_fail(message);
+    } else {
+      if (n > max_size()) throw length_error(message);
+      if ((long)n > __cap && n > (1UL << 30) / sizeof(T)) __ftl_alloc_guard((long)n, (long)sizeof(T));
+    }
+  }
   void assign(unsigned long n, const T& x) {
-    if (n > max_size()) throw length_error("cannot create std::vector larger than max_size()");
-    if ((long)n > __cap && n > (1UL << 30) / sizeof(T)) __ftl_alloc_guard((long)n, (long)sizeof(T));
+    __check_growth(n, "cannot create std::vector larger than max_size()");
     if constexpr (is_scalar_v<T> && sizeof(T) <= 16) {
       T c = x;
       __ftl_vec_assign_fill((__ftl_vec*)this, (long)n, (const char*)&c, (long)sizeof(T));
@@ -1597,8 +1606,7 @@ template <class T> struct __ftl_vec_members {
     return d;
   }
   void reserve(unsigned long n) {
-    if (n > max_size()) throw length_error("vector::reserve");
-    if ((long)n > __cap && n > (1UL << 30) / sizeof(T)) __ftl_alloc_guard((long)n, (long)sizeof(T));
+    __check_growth(n, "vector::reserve");
     if constexpr (is_trivially_relocatable_v<T>) {
       if ((long)n > __cap) __ftl_vec_set_capacity((__ftl_vec*)this, (long)n, (long)sizeof(T));
     } else if ((long)n > __cap) {
@@ -1714,13 +1722,11 @@ template <class T> struct __ftl_vec_members {
   }
   void resize(unsigned long n) {
     static_assert(is_default_constructible_v<T> && is_move_constructible_v<T>, "vector::resize: T is not DefaultInsertable and MoveInsertable");
-    if (n > max_size()) throw length_error("vector::_M_default_append");
-    if ((long)n > __cap && n > (1UL << 30) / sizeof(T)) __ftl_alloc_guard((long)n, (long)sizeof(T));
+    __check_growth(n, "vector::_M_default_append");
     __resize<false>((long)n, nullptr);
   }
   void resize(unsigned long n, const T& x) {
-    if (n > max_size()) throw length_error("vector::_M_fill_append");
-    if ((long)n > __cap && n > (1UL << 30) / sizeof(T)) __ftl_alloc_guard((long)n, (long)sizeof(T));
+    __check_growth(n, "vector::_M_fill_append");
     __resize<true>((long)n, &x);
   }
   template <bool Fill> void __resize(long n, const T* x) {

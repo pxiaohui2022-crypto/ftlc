@@ -1,4 +1,6 @@
 // MIT License, see LICENSE
+#include "front/native_omp_depend.h"
+#include "front/native_omp_transparent.h"
 // The task packet is a closure whose values are snapshotted on encounter.
 // Only trivially copyable fields enter the null-copy-function libgomp ABI.
 static constexpr StringView omp_task_prelude = R"(
@@ -14,6 +16,10 @@ extern "C" void GOMP_taskwait() noexcept;
 extern "C" void GOMP_taskwait_depend(void**) noexcept;
 extern "C" void GOMP_taskwait_depend_nowait(void**) noexcept;
 extern "C" void GOMP_taskyield() noexcept;
+struct __ftl_omp_dep_owner {
+    void** p;
+    ~__ftl_omp_dep_owner() { if (p) __ftl_omp_red_free(p); }
+};
 template<class T, class E> struct __ftl_omp_first {
     T* p;
     alignas(T) unsigned char storage[sizeof(T)];
@@ -103,8 +109,13 @@ static void omp_task_split(Vec<Token>& tokens, usize first, u32 begin, u32 end) 
         mask.push_back(tokens[mid]);
         if (loop) task.push_back(tokens[mid + 1]);
         usize k = mid + 1 + loop;
-        if (loop && word(k) == "simd") task.push_back(tokens[k++]);
+        bool simd = loop && word(k) == "simd";
+        if (simd) task.push_back(tokens[k++]);
+        usize collapse = 0;
         Vec<Token> shared;
+        auto share = [&](Token var) {
+            if (none_of(shared, [&](const Token& t) { return t.sym == var.sym; })) shared.push_back(var);
+        };
         while (!marker(k, end)) {
             usize a = k;
             StringView c = word(k);
@@ -128,15 +139,28 @@ static void omp_task_split(Vec<Token>& tokens, usize first, u32 begin, u32 end) 
                 if (!modifier || word(a + 2) != "parallel") route(task);
             } else {
                 route(task);
-                if (c == "shared" || c == "default") route(team);
-                if (c == "firstprivate" || c == "lastprivate" || c == "reduction") {
+                if (c == "collapse") collapse = a;
+                if (c == "default") route(team);
+                if (c == "shared" || c == "firstprivate" || c == "lastprivate" || c == "reduction" || c == "linear") {
                     usize v = a + (c == "reduction" ? 4 : 2);
-                    for (; v + 1 < k; v += 2)
-                        if (at(v) == Tok::Ident && none_of(shared, [&](const Token& t) { return t.sym == tokens[v].sym; }))
-                            shared.push_back(tokens[v]);
+                    for (; v + 1 < k; v += 2) {
+                        if (at(v) == Tok::Ident) share(tokens[v]);
+                        if (at(v + 1) != Tok::Comma) break;
+                    }
                 }
             }
             if (at(k) == Tok::Comma && marker(++k, end)) fatal(tokens[j].loc(), "trailing comma in OpenMP combined clause");
+        }
+        if (parallel && simd) {
+            // External iteration variables implicitly have to be written
+            // back. Resolve their outer binding even with default(none).
+            usize pos = collapse;
+            auto no_emit = [](StringView) {};
+            OmpLoopPlan<decltype(no_emit)> probe{tokens, result, pos, tokens[j].loc(), begin, end, no_emit};
+            if (collapse) probe.clause();
+            pos = k+1;
+            probe.read_dimensions();
+            for (const auto& d : probe.dims) if (d.decl.empty()) share(d.var);
         }
         if (!shared.empty()) {
             auto add = [&](Tok kind, u32 sym = 0) {
@@ -170,11 +194,59 @@ static void omp_task_split(Vec<Token>& tokens, usize first, u32 begin, u32 end) 
     }
 }
 
+template<class Emit, class Item>
+static void omp_task_check(const Emit& emit, const Item& v) {
+    if (!lex_options.cxx)
+        emit("_Static_assert((__builtin_classify_type((" + v.type + ")0)==1 || __builtin_classify_type(("
+             + v.type + ")0)==8) && sizeof(" + v.type + ")<=8, \"expected arithmetic OpenMP task reduction\");");
+    else
+        emit("static_assert(std::is_arithmetic_v<" + v.type + "> && sizeof(" + v.type
+             + ") <= 8, \"expected arithmetic OpenMP task reduction\");");
+}
+
+template<class Emit, class Items>
+static void omp_task_remap(const Emit& emit, Vec<Token>& out, SrcLoc loc, const Items& items,
+                           usize reductions, bool simd) {
+    bool c_lang = !lex_options.cxx;
+    emit("void* __ftl_remap[] = {");
+    for (const auto& v : items) if (!v.op.empty()) emit("(void*)" + v.outside + ",");
+    emit("}; GOMP_task_reduction_remap(" + std::to_string(reductions) + ", 0, __ftl_remap);");
+    usize slot = 0;
+    for (const auto& v : items) if (!v.op.empty()) {
+        String ptr = "__ftl_remap[" + std::to_string(slot++) + "]";
+        String flag = "((unsigned char*)" + ptr + ")[sizeof(" + v.type + ")]";
+        // Keep a SIMD sum in a local accumulator, not a reference to
+        // libgomp's per-thread cell. Publish once per generated task.
+        if (simd && v.op == "+") {
+            emit(v.type);
+            out.push_back(v.var);
+            emit(" = 0;");
+            continue;
+        }
+        if (c_lang) {
+            omp_c_marker(out, loc, "__ftl.omp.c.ref");
+            emit("(");
+        } else emit(v.type + "&");
+        out.push_back(v.var);
+        emit(c_lang ? ", (" + v.type + "*)" + ptr + ");" : "= *(" + v.type + "*)" + ptr + ";");
+        emit("if (!" + flag + ") {" + flag + "=1;");
+        out.push_back(v.var);
+        if (c_lang && (v.op == "max" || v.op == "min")) emit(omp_c_limit(v.type, v.op == "max"));
+        else if (v.op == "max") emit("= std::numeric_limits<" + v.type + ">::lowest();");
+        else if (v.op == "min") emit("= std::numeric_limits<" + v.type + ">::max();");
+        else if (v.op == "&") emit("= ~(" + v.type + ")0;");
+        else emit(v.op == "*" || v.op == "&&" ? "=1;" : "=0;");
+        emit("}");
+    }
+}
+
+#include "front/native_omp_target_reduction.h"
+
 // Consume one task construct. The enclosing dispatcher owns structured-block
 // validation and recursive expansion of directives inside the task.
-template<class Emit, class Body>
+template<class Emit, class Body, class Skip>
 static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 end, SrcLoc loc,
-                               Vec<Token>& out, const Emit& emit, const Body& body, const String& leave) {
+                               Vec<Token>& out, const Emit& emit, const Body& body, const String& leave, const Skip& skip) {
     auto kind = [&]() { return i < in.size() ? in[i].kind : Tok::Eof; };
     auto name = [&]() -> StringView {
         if (kind() == Tok::Ident) return interner().name(in[i].sym);
@@ -193,8 +265,11 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
         return in[i - 1];
     };
     StringView directive = name();
+    OmpDependPlan<const Emit> deps{in,out,i,loc,end,emit};
+    if (directive == "depobj") { ++i; deps.depobj(); return true; }
     bool loop = directive == "taskloop", wait = directive == "taskwait";
-    if (!loop && !wait && directive != "task" && directive != "taskgroup" && directive != "taskyield") return false;
+    bool graph = directive == "taskgraph";
+    if (!loop && !wait && !graph && directive != "task" && directive != "taskgroup" && directive != "taskyield") return false;
     bool c_lang = !lex_options.cxx;
     ++i;
     if (directive == "taskyield") {
@@ -207,6 +282,8 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
     bool simd = loop && name() == "simd";
     if (simd) ++i;
     OmpLoopPlan<const Emit> plan{in, out, i, loc, begin, end, emit};
+    OmpSimdClauses<const Emit> lanes{plan};
+    OmpAllocatePlan<const Emit> allocation{in,out,i,loc,end,emit};
 
     // GOMP_TASK_FLAG_* from GCC's gomp-constants.h. The taskloop uses a
     // normalized increasing unsigned induction even for descending loops.
@@ -215,21 +292,29 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
         Up = 256, Grainsize = 512, If = 1024, Nogroup = 2048, Detach = 8192, Strict = 16384
     };
     unsigned flags = loop ? Up : 0;
-    bool nowait = false;
+    bool nowait = false, threadset = false, transparent = false;
+    int impex = 0;
     using Tokens = Vec<Token>;
-    Tokens condition, final, priority, chunk, simdlen, safelen, simd_condition;
+    Tokens condition, final, priority, chunk, impex_expr;
     Token event{};
-    Vec<Tokens> ins, outs, mutexes, sets;
     String sharing;
     struct Item {
         Token var;
         StringView clause;
         String type, outside, op;
         bool last = false;
+        String step;
         bool registers() const { return clause == "task_reduction" || clause == "reduction"; }
     };
     usize registrations = 0, reductions = 0;
     Vec<Item> items;
+    struct Linear { Token var; String step; };
+    Vec<Linear> linear;
+    auto add_item = [&](Token var, StringView clause, String op, bool last) -> Item& {
+        String id = std::to_string(items.size());
+        items.push_back({var, clause, "__ftl_task_type" + id, "__ftl_task_out" + id, op, last, {}});
+        return items.back();
+    };
     auto append = [&](const Tokens& tokens) { out.insert(out.end(), tokens.begin(), tokens.end()); };
     auto expression = [&](Tok stop, bool list = false) {
         usize start = i;
@@ -246,51 +331,82 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
         if (i == start) fatal(loc, "empty OpenMP task expression");
         return Tokens(in.begin() + start, in.begin() + i);
     };
+    if (graph) {
+        // OpenMP 6.0 14.3 permits execution without creating a record.
+        // Evaluate each clause once and retain the implicit taskgroup.
+        emit("{");
+        bool id=false, reset=false, test=false, nogroup=false;
+        while (!marker(end)) {
+            StringView key=name();
+            bool* seen=key=="graph_id" ? &id : key=="graph_reset" ? &reset :
+                       key=="if" ? &test : key=="nogroup" ? &nogroup : nullptr;
+            if (!seen || *seen) fatal(loc,"unsupported or repeated OpenMP taskgraph clause");
+            *seen=true;
+            ++i;
+            if (key=="nogroup") emit("int __ftl_nogroup=");
+            if (key=="nogroup" && kind()!=Tok::LParen) emit("1;");
+            else {
+                take(Tok::LParen);
+                if (key=="if" && name()=="taskgraph" && i+1<in.size() && in[i+1].kind==Tok::Colon) i+=2;
+                if (key=="graph_id") emit(c_lang ? "__auto_type __ftl_graph_id=(" : "auto __ftl_graph_id=(");
+                else emit(key=="nogroup" ? "!!(" : "(void)!!(");
+                append(expression(Tok::RParen));
+                emit(");");
+                take(Tok::RParen);
+                if (key=="graph_id") emit(c_lang ? omp_c_integral("__ftl_graph_id")
+                    : "static_assert(std::is_integral_v<decltype(__ftl_graph_id)>,\"invalid OpenMP graph_id\");");
+            }
+            if (accept(Tok::Comma) && marker(end)) fatal(loc,"trailing comma in OpenMP taskgraph");
+        }
+        ++i;
+        if (nogroup) emit("if (!__ftl_nogroup)");
+        emit("GOMP_taskgroup_start();");
+        body(i,false,false);
+        if (nogroup) emit("if (!__ftl_nogroup)");
+        emit("GOMP_taskgroup_end(); }");
+        return true;
+    }
     while (!marker(end)) {
         StringView c = name();
         if (c.empty()) fatal(loc, "expected OpenMP task clause");
-        if (group && c != "task_reduction") fatal(loc, "unsupported OpenMP taskgroup clause");
+        if (group && c != "task_reduction" && c != "allocate") fatal(loc, "unsupported OpenMP taskgroup clause");
         if (loop && c == "collapse") {
             plan.clause();
             if (accept(Tok::Comma) && marker(end)) fatal(loc, "trailing comma in OpenMP taskloop directive");
             continue;
         }
         ++i;
-        if (c == "depend" && !loop) {
-            take(Tok::LParen);
-            StringView dep = name();
-            if (dep != "in" && dep != "out" && dep != "inout" && dep != "inoutset" && (wait || dep != "mutexinoutset"))
-                fatal(loc, "unsupported OpenMP task dependence type");
-            auto& deps = dep == "in" ? ins : dep == "inoutset" ? sets : dep == "mutexinoutset" ? mutexes : outs;
-            ++i;
-            take(Tok::Colon);
-            do {
-                Tokens item = expression(Tok::RParen, true);
-                if (item.size() == 1 && item.front().kind == Tok::Ident && interner().name(item.front().sym) == "omp_all_memory") {
-                    if (&deps != &outs) fatal(loc, "OpenMP omp_all_memory requires out or inout");
-                    item.clear();
-                }
-                // libgomp identifies dependences by the first storage
-                // address, including for contiguous array sections.
-                for (usize k = 0; k < item.size(); ++k) {
-                    if (item[k].kind != Tok::Colon) continue;
-                    if (item.back().kind != Tok::RBrack || !k || k + 3 != item.size()
-                        || (item[k + 1].kind != Tok::Ident && (item[k + 1].kind != Tok::IntLit || item[k + 1].ival <= 0)))
-                        fatal(loc, "unsupported OpenMP task array section");
-                    if (item[k - 1].kind == Tok::LBrack) {
-                        item[k].kind = Tok::IntLit;
-                        item[k++].ival = 0;
-                    }
-                    item.erase(item.begin() + k, item.end() - 1);
-                    break;
-                }
-                deps.push_back(std::move(item));
-            } while (accept(Tok::Comma));
-            take(Tok::RParen);
+        if (c == "allocate" && !wait) allocation.parse(false);
+        else if (c == "affinity" && !loop && !wait) deps.parse(false,true);
+        else if (c == "depend" && !loop) {
+            deps.parse(wait);
             flags |= Depend;
         } else if (wait) {
             if (c != "nowait" || nowait) fatal(loc, "unsupported or repeated OpenMP taskwait clause");
             nowait = true;
+        } else if (c == "transparent" && !transparent) {
+            transparent=true;
+            impex=3;
+            if (accept(Tok::LParen)) {
+                if (name()==directive && i+1<in.size() && in[i+1].kind==Tok::Colon) i+=2;
+                impex_expr=expression(Tok::RParen);
+                take(Tok::RParen);
+                impex=-1;
+                if (impex_expr.size()==1 && impex_expr[0].kind==Tok::Ident) {
+                    StringView val=interner().name(impex_expr[0].sym);
+                    impex=val=="omp_not_impex" ? 0 : val=="omp_import" ? 1 :
+                          val=="omp_export" ? 2 : val=="omp_impex" ? 3 : -1;
+                }
+            }
+        } else if (c == "threadset" && !threadset) {
+            // omp_pool permits (but does not require) free-agent threads.
+            // libgomp schedules GOMP_task and GOMP_taskloop on this team.
+            threadset=true;
+            take(Tok::LParen);
+            if (name()==directive && i+1<in.size() && in[i+1].kind==Tok::Colon) i+=2;
+            if (name()!="omp_team" && name()!="omp_pool") fatal(loc,"expected omp_team or omp_pool");
+            ++i;
+            take(Tok::RParen);
         } else if (c == "detach" && !loop && !(flags & Detach)) {
             take(Tok::LParen);
             event = take(Tok::Ident);
@@ -331,9 +447,7 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
                     } else fatal(loc, "repeated OpenMP task data item");
                 }
                 if (merged) continue;
-                String id = std::to_string(items.size());
-                items.push_back({v, c, "__ftl_task_type" + id, "__ftl_task_out" + id, op, c == "lastprivate"});
-                registrations += items.back().registers();
+                registrations += add_item(v, c, op, c == "lastprivate").registers();
                 reductions += !op.empty();
             } while (accept(Tok::Comma));
             take(Tok::RParen);
@@ -345,24 +459,24 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
             ++i;
             take(Tok::RParen);
         } else if (simd && (c == "simdlen" || c == "safelen")) {
-            auto& len = c == "simdlen" ? simdlen : safelen;
+            auto& len = c == "simdlen" ? lanes.length : lanes.safe;
             if (!len.empty()) fatal(loc, "repeated OpenMP SIMD length clause");
             take(Tok::LParen);
-            len = expression(Tok::RParen);
-            take(Tok::RParen);
+            len = lanes.argument();
         } else if (simd && (c == "aligned" || c == "nontemporal")) {
+            lanes.hint(c == "aligned");
+        } else if (simd && c == "order") {
+            lanes.order();
+        } else if (simd && c == "linear") {
             take(Tok::LParen);
-            do { take(Tok::Ident); } while (accept(Tok::Comma));
-            if (c == "aligned" && accept(Tok::Colon) && take(Tok::IntLit).ival <= 0)
-                fatal(loc, "invalid OpenMP SIMD alignment");
-            take(Tok::RParen);
-        } else if (simd && c == "if" && i + 2 < in.size() && in[i + 1].kind == Tok::Ident
-                   && interner().name(in[i + 1].sym) == "simd" && in[i + 2].kind == Tok::Colon) {
-            if (!simd_condition.empty()) fatal(loc, "repeated OpenMP SIMD if clause");
+            Tokens vars;
+            do { vars.push_back(take(Tok::Ident)); } while (accept(Tok::Comma));
+            String step = lanes.linear_step();
+            for (Token v : vars) linear.push_back({v, step});
+            plan.lastprivate = true;
+        } else if (simd && c == "if") {
             take(Tok::LParen);
-            i += 2;
-            simd_condition = expression(Tok::RParen);
-            take(Tok::RParen);
+            lanes.parse_if(plan.read(Tok::RParen), true, true, condition, "taskloop");
         } else if (c == "if" || c == "final" || c == "priority" || (loop && (c == "grainsize" || c == "num_tasks"))) {
             Tokens& t = c == "if" ? condition : c == "final" ? final : c == "priority" ? priority : chunk;
             if (!t.empty()) fatal(loc, "repeated or incompatible OpenMP task clause");
@@ -379,50 +493,65 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
     }
     ++i;
     emit("{");
-    if (flags & Depend) {
-        // GCC's extended dependence layout has a zero sentinel, counts
-        // for out, mutex and in, then pointers to typed inoutset entries.
-        for (usize k = 0; k < sets.size(); ++k) {
-            emit("void* __ftl_set" + std::to_string(k) + "[] = {(void*)&(");
-            append(sets[k]);
-            emit("), (void*)5};");
+    allocation.prepare([&](u32 name) {
+        for (const auto& v : items) if (v.var.sym==name && v.registers()) {
+            // libgomp's task-reduction registration currently ignores an
+            // allocator in descriptor[3]. Never silently drop a user handle.
+            if (!allocation.find(name)->allocator.empty())
+                fatal(v.var.loc(), "libgomp task reductions do not support an explicit allocator");
+            return true;
         }
-        bool extended = !sets.empty() || !mutexes.empty();
-        emit("void* __ftl_deps[] = {");
-        if (extended) emit("(void*)0,");
-        emit("(void*)" + std::to_string(outs.size() + ins.size() + mutexes.size() + sets.size()) + ", (void*)" + std::to_string(outs.size()));
-        if (extended) emit(", (void*)" + std::to_string(mutexes.size()) + ", (void*)" + std::to_string(ins.size()));
-        for (const auto* set : {&outs, &mutexes, &ins})
-            for (auto& item : *set) {
-                if (item.empty()) { emit(", (void*)0"); continue; }
-                emit(", (void*)&(");
-                append(item);
-                emit(")");
-            }
-        for (usize k = 0; k < sets.size(); ++k) emit(", (void*)__ftl_set" + std::to_string(k));
-        emit("};");
+        return any_of(items,[&](const auto& v) { return v.var.sym==name && !plan.index(name)
+            && (v.clause=="private" || v.clause=="firstprivate" || v.clause=="lastprivate"); });
+    });
+    bool proxy=impex && omp_transparent_edges(deps,items,begin,skip,loop,flags&Depend);
+    if (proxy) flags|=Depend;
+    if (impex<0) {
+        emit(c_lang ? "__auto_type __ftl_impex=(" : "auto __ftl_impex=(");
+        append(impex_expr);
+        emit(");");
+        emit(c_lang ? "_Static_assert(__builtin_types_compatible_p(__typeof__(__ftl_impex),omp_impex_t),"
+                    : "static_assert(std::is_same_v<decltype(__ftl_impex),omp_impex_t>,");
+        emit("\"expected OpenMP impex type\");");
     }
+    deps.prepare();
     if (wait) {
         if (nowait && !(flags & Depend)) fatal(loc, "OpenMP taskwait nowait requires depend");
         if (!(flags & Depend)) emit("GOMP_taskwait();");
         else if (nowait) emit("GOMP_taskwait_depend_nowait(__ftl_deps);");
         else emit("GOMP_taskwait_depend(__ftl_deps);");
+        deps.finish();
         emit("}");
         return true;
     }
-    for (const auto* len : {&simdlen, &safelen}) if (!len->empty()) {
-        emit(c_lang ? "_Static_assert((" : "static_assert((");
-        append(*len);
-        emit(")>0, \"expected positive OpenMP SIMD length\");");
-    }
-    if (!simdlen.empty() && !safelen.empty()) {
-        emit(c_lang ? "_Static_assert((" : "static_assert((");
-        append(simdlen);
-        emit(")<=(");
-        append(safelen);
-        emit("), \"OpenMP simdlen exceeds safelen\");");
-    }
     if (loop) plan.declare();
+    if (simd) {
+        auto find_item = [&](u32 sym) -> Item* {
+            for (auto& v : items) if (v.var.sym == sym) return &v;
+            return nullptr;
+        };
+        // A linear item starts from a firstprivate snapshot, but the
+        // last logical iteration publishes its final value to the outer
+        // item only if that item is shared between generated tasks.
+        for (const auto& l : linear) {
+            Item* v = find_item(l.var.sym);
+            if (!v) v = &add_item(l.var, "shared", "", false);
+            if ((v->clause != "shared" && v->clause != "firstprivate") || v->last)
+                fatal(l.var.loc(), "conflicting OpenMP taskloop linear clauses");
+            v->last = v->clause == "shared";
+            v->clause = "linear";
+            if (!plan.index(l.var.sym)) v->step = l.step;
+        }
+        for (const auto& d : plan.dims) {
+            if (!d.decl.empty()) continue;
+            Item* v = find_item(d.var.sym);
+            if (!v) v = &add_item(d.var, "lastprivate", "", true);
+            if (v->clause == "shared") v->last = true;
+            if (v->clause == "linear" || v->clause == "firstprivate" || v->clause == "shared")
+                v->clause = v->last ? "lastprivate" : "private";
+            if (v->last) plan.lastprivate = true;
+        }
+    }
     if (flags & Detach) {
         emit(c_lang ? "_Static_assert(sizeof(omp_event_handle_t)==sizeof(void*) && __builtin_types_compatible_p(__typeof__("
                     : "static_assert(sizeof(omp_event_handle_t)==sizeof(void*) && std::is_same_v<decltype(");
@@ -442,22 +571,23 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
         out.push_back(check);
         out.push_back(v.var);
         emit(";");
-        if (v.clause == "private" || v.last || !v.op.empty()) {
+        if (v.clause == "private" || v.last || !v.op.empty() || !v.step.empty() || allocation.find(v.var.sym)) {
             emit(c_lang ? "typedef __typeof__(" : "using " + v.type + " = std::remove_reference_t<decltype(");
             out.push_back(v.var);
             emit(c_lang ? ") " + v.type + ";" : ")>;");
         }
-        if (v.last || !v.op.empty()) {
+        if (!c_lang && v.clause=="firstprivate") if (auto* spec=allocation.find(v.var.sym)) {
+            emit("__ftl_omp_task_alloc<"+v.type+"> "+v.type+"_alloc(__ftl_omp_address(");
+            out.push_back(v.var);
+            emit("),"+spec->allocator_arg()+","+spec->align_arg()+");");
+        }
+        if (v.last || !v.op.empty() || !v.step.empty()) {
             emit((c_lang ? v.type : String("auto")) + "* " + v.outside + (c_lang ? " = &" : " = __ftl_omp_address("));
             out.push_back(v.var);
             emit(c_lang ? ";" : ");");
         }
-        if (!v.op.empty() && c_lang)
-            emit("_Static_assert((__builtin_classify_type((" + v.type + ")0)==1 || __builtin_classify_type(("
-                 + v.type + ")0)==8) && sizeof(" + v.type + ")<=8, \"expected arithmetic OpenMP task reduction\");");
-        else if (!v.op.empty())
-            emit("static_assert(std::is_arithmetic_v<" + v.type + "> && sizeof(" + v.type
-                 + ") <= 8, \"expected arithmetic OpenMP task reduction\");");
+        if (!v.step.empty()) lanes.snapshot(v.type, v.outside);
+        if (!v.op.empty()) omp_task_check(emit,v);
     }
     // libgomp stores one aligned chunk per thread. Its descriptor has a
     // seven-word header followed by sorted address / offset / owner triples.
@@ -467,12 +597,30 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
         flags |= Nogroup;
         emit("GOMP_taskgroup_start();");
     }
+    bool over_aligned=false;
+    auto offset_of=[&](usize slot) {
+        return over_aligned ? std::to_string(slot)+"UL*__ftl_slot_stride" : std::to_string(16*slot);
+    };
     if (registrations) {
-        emit("unsigned long __ftl_group[] = {" + std::to_string(registrations) + ", "
-             + std::to_string(((registrations + 3) / 4) * 64) + ", 64, ~0UL, 0, 0, 0");
+        // Specify alignment before registration. Both the per-thread
+        // stride and each item's offset have to preserve it. The runtime
+        // remains sole owner of the taskgroup and its backing allocation.
+        for (const auto& v : items) if (v.registers()) {
+            auto* spec=allocation.find(v.var.sym);
+            if (!spec || spec->align.empty()) continue;
+            if (!over_aligned) emit("unsigned long __ftl_slot_stride=64UL;");
+            over_aligned=true;
+            emit("if (__ftl_slot_stride<"+spec->align+") __ftl_slot_stride="+spec->align+";");
+        }
+        String n=std::to_string(registrations);
+        if (over_aligned)
+            emit("if (__ftl_slot_stride>~0UL/"+n+"/omp_get_num_threads()) __builtin_trap();");
+        String layout=over_aligned ? n+"*__ftl_slot_stride,__ftl_slot_stride"
+            : std::to_string(((registrations + 3) / 4) * 64)+",64";
+        emit("unsigned long __ftl_group[] = {" + n + ", " + layout + ", ~0UL, 0, 0, 0");
         usize slot = 0;
         for (const auto& v : items) if (v.registers())
-            emit(", (unsigned long)" + v.outside + ", " + std::to_string(16 * slot++) + ", 0");
+            emit(", (unsigned long)" + v.outside + ", " + offset_of(slot++) + ", 0");
         emit("}; GOMP_taskgroup_reduction_register(__ftl_group);");
     }
     auto finish_group = [&]() {
@@ -482,7 +630,7 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
                  "unsigned char* __ftl_base=(unsigned char*)__ftl_group[2] + __ftl_tid*__ftl_group[1];");
             usize slot = 0;
             for (const auto& v : items) if (v.registers()) {
-                String offset = std::to_string(16 * slot++);
+                String offset = offset_of(slot++);
                 String dst = "*" + v.outside;
                 emit("if (__ftl_base[" + offset + " + sizeof(" + v.type + ")]) {"
                      "const " + v.type + " __ftl_value = *(" + v.type + "*)(__ftl_base+" + offset + ");");
@@ -495,7 +643,7 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
         }
     };
     if (group) {
-        body(i, false);
+        body(i, false, false);
         finish_group();
         emit("}");
         return true;
@@ -505,6 +653,7 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
     if (condition.empty()) emit("1");
     else append(condition);
     emit("); unsigned __ftl_flags = " + std::to_string(flags) + ";");
+    if (proxy && impex<0) emit("if (!__ftl_impex) __ftl_flags &= ~8u;");
     if (!final.empty()) {
         emit("if (");
         append(final);
@@ -545,13 +694,18 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
     if (flags & Detach) emit(", __ftl_event");
     // GOMP_taskloop_ull writes its two bounds to the first 16 bytes.
     if (loop && c_lang) emit(", __ftl_b, __ftl_e");
+    if (proxy && impex<0) emit(", __ftl_impex");
+    allocation.capture();
     if (loop) plan.capture();
     for (const auto& v : items) {
-        if (v.clause == "firstprivate" || v.clause == "shared") {
+        if (!c_lang && v.clause=="firstprivate" && allocation.find(v.var.sym))
+            emit(", "+v.type+"_alloc");
+        else if (v.clause == "firstprivate" || v.clause == "shared") {
             emit(v.clause == "shared" ? ", &" : ",");
             out.push_back(v.var);
         }
         if (v.last || !v.op.empty()) emit(", " + v.outside);
+        if (!v.step.empty()) emit(", " + v.outside + "_base");
     }
     emit(c_lang ? "] {" : loop ? "](__ftl_omp_u64 __ftl_b, __ftl_omp_u64 __ftl_e) mutable {" : "]() mutable {");
     if (flags & Detach) {
@@ -566,42 +720,82 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
             emit(v.type);
             out.push_back(v.var);
             emit(";");
+            allocation.bind(v.var);
+        } else if (v.clause=="firstprivate" && allocation.find(v.var.sym)) {
+            if (!c_lang) {
+                emit(v.type+"&");
+                out.push_back(v.var);
+                emit(" = *"+v.type+"_alloc.p;");
+                continue;
+            }
+            String src=v.type+"_src";
+            emit(v.type+"* "+src+"=&");
+            out.push_back(v.var);
+            emit("; "+v.type);
+            out.push_back(v.var);
+            emit(";");
+            omp_c_marker(out,loc,"__ftl.omp.c.copy");
+            emit("(");
+            out.push_back(v.var);
+            emit(",*"+src+");");
+            allocation.bind(v.var);
         }
-    if (reductions) {
-        emit("void* __ftl_remap[] = {");
-        for (const auto& v : items) if (!v.op.empty()) emit("(void*)" + v.outside + ",");
-        emit("}; GOMP_task_reduction_remap(" + std::to_string(reductions) + ", 0, __ftl_remap);");
+    if (reductions) omp_task_remap(emit,out,loc,items,reductions,simd);
+    // The SIMD constituent (including its linear steps and any
+    // unmodified if-expression) is encountered in each generated task.
+    if (simd) {
+        lanes.declare();
+        lanes.worker_condition();
+    }
+    usize before = out.size();
+    if (loop) plan.open_range(true);
+    bool copy_linear = false;
+    for (const auto& v : items) if (!v.step.empty()) {
+        lanes.initialize(v.var, v.type, v.outside, v.step);
+        copy_linear |= v.last;
+    }
+    if (loop) plan.open_points();
+    if (simd && lanes.enabled()) {
+        Tokens marks;
+        if (!lanes.dynamic() && plan.transforms.empty()) lanes.mark(marks, in[i], true);
+        for (const auto& v : items) if (v.op == "+") lanes.mark(marks, v.var);
+        lanes.attach(before, marks);
+    }
+    if (copy_linear) emit("do {");
+    body(i, loop, lanes.concurrent);
+    if (proxy && (impex&2)) {
+        // Publish completion to successors only after the exporting
+        // parent's child is complete. An importer does not wait here.
+        if (impex<0) emit("if (__ftl_impex&2)");
+        emit("GOMP_taskwait();");
+    }
+    if (copy_linear) {
+        emit("} while (0); if (__ftl_i == __ftl_n-1");
+        plan.transform_last();
+        emit(") {");
+        for (const auto& v : items) if (v.last && !v.step.empty()) {
+            emit("*" + v.outside + " = ");
+            out.push_back(v.var);
+            emit(";");
+        }
+        emit("}");
+    }
+    if (loop) plan.close();
+    if (simd && reductions) {
         usize slot = 0;
         for (const auto& v : items) if (!v.op.empty()) {
             String ptr = "__ftl_remap[" + std::to_string(slot++) + "]";
+            if (v.op != "+") continue;
             String flag = "((unsigned char*)" + ptr + ")[sizeof(" + v.type + ")]";
-            if (c_lang) {
-                omp_c_marker(out, loc, "__ftl.omp.c.ref");
-                emit("(");
-            } else emit(v.type + "&");
+            String dest = "*(" + v.type + "*)" + ptr;
+            emit("if (!" + flag + ") {" + flag + " = 1; " + dest + " = 0;} " + dest + " += ");
             out.push_back(v.var);
-            emit(c_lang ? ", (" + v.type + "*)" + ptr + ");" : "= *(" + v.type + "*)" + ptr + ";");
-            emit("if (!" + flag + ") {" + flag + "=1;");
-            out.push_back(v.var);
-            if (c_lang && (v.op == "max" || v.op == "min")) emit(omp_c_limit(v.type, v.op == "max"));
-            else if (v.op == "max") emit("= std::numeric_limits<" + v.type + ">::lowest();");
-            else if (v.op == "min") emit("= std::numeric_limits<" + v.type + ">::max();");
-            else if (v.op == "&") emit("= ~(" + v.type + ")0;");
-            else emit(v.op == "*" || v.op == "&&" ? "=1;" : "=0;");
-            emit("}");
+            emit(";");
         }
     }
-    if (!simd_condition.empty()) {
-        emit(c_lang ? "(void)(_Bool)(" : "(void)static_cast<bool>(");
-        append(simd_condition);
-        emit(");");
-    }
-    if (loop) plan.open_range();
-    body(i, loop);
-    if (loop) plan.close();
     if (plan.lastprivate) {
         emit("if (__ftl_e == __ftl_n) {");
-        for (const auto& v : items) if (v.last) {
+        for (const auto& v : items) if (v.last && v.step.empty()) {
             if (plan.index(v.var.sym)) {
                 if (plan.prefix) fatal(loc, "unsupported nonrectangular OpenMP taskloop lastprivate index");
                 emit("*" + v.outside + " = " + plan.after_index(v.var.sym) + ";");
@@ -617,6 +811,7 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
     }
     if (!leave.empty()) emit(leave + ":;");
     emit("});");
+    deps.finish();
     if (registrations) finish_group();
     emit("}");
     return true;

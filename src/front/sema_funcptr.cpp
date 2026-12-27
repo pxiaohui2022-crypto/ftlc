@@ -110,6 +110,10 @@ i64 Parser::func_id(Func* f, Type* sig) {
 
 Expr* Parser::func_address(Func* f, SrcLoc loc) {
     Type* vt = visible_func_type(f);
+    // Immediate functions have no host address. Preserve the evaluator's
+    // dispatch ID even when the rest of this TU targets native objects.
+    if (meta_info_ && f->constexpr_kind == 3 && consteval_only_type(vt))
+        return int_lit(func_id(f, vt), ptr(vt), loc);
     if (fn_ && (no_odr_use_fn_ == fn_ || requires_fn_ == fn_) && !func_ids_.contains(f))
         return int_lit(-1, ptr(vt), loc);
     // Only the compiler's outlined worker is callable by a host runtime.
@@ -128,6 +132,18 @@ Expr* Parser::func_address(Func* f, SrcLoc loc) {
     if (lex_options.native_object && !in_runtime()) {
         if (f->runtime || f->hidden || f->va || !native_callback_type(vt))
             fatal(loc, "--native-object: unsupported callback signature");
+        // A named-module template can be instantiated by several TUs.
+        // Taking its address must resolve through the same weak ELF name
+        // in all of them, even when the direct calls were fully inlined.
+        TemplateDef* td = f->inst_of;
+        if (!td && f->is_static && f->cls && f->cls->is_struct()) td = f->cls->sd->tmpl;
+        if (td && !td->runtime && !native_template_module(td).empty() && !native_explicit_funcs_.contains(f)
+            && !native_instance_funcs_.contains(f) && !prog_.native_cxx_names.contains(f)) {
+            if (String name = native_template_scope(f, loc); !name.empty()) {
+                prog_.native_cxx_names.emplace(f, std::move(name));
+                prog_.native_weak_instances.insert(f);
+            }
+        }
         // Preserve the symbolic address through constant initialization.
         // Code references load a GOT slot, data references get R_X86_64_64.
         use(f);
@@ -324,6 +340,9 @@ Type* Parser::member_ptr_type(Type* cls, Type* member, bool const_fn) {
         Vec<Type*> ps{ptr(cls)};
         ps.insert(ps.end(), member->params.begin(), member->params.end());
         *t = *ptr(func(member->base, ps, member->variadic));
+        if (lex_options.native_object && !in_runtime() && cls->is_struct() && cls->sd
+            && (!cls->sd->polymorphic || native_vtables_.contains(cls->sd)) && native_callback_type(t->base))
+            t->size = 16;
         t->base->nx = member->nx;
         t->base->count = member->count;
     } else {
@@ -416,13 +435,28 @@ Expr* Parser::member_pointer(SrcLoc loc) {
     return r;
 }
 Expr* Parser::member_pointer_at(SrcLoc loc) {
-    if (lex_options.reflection && is(Tok::LBrack) && peek(1).kind == Tok::Colon)
-        return reflected_member_pointer(reflection_splice(), loc);
-    if (is(Tok::ColonColon) && peek(1).kind == Tok::Ident && peek(2).kind == Tok::ColonColon) next();
-    if (!is(Tok::Ident)) return nullptr;
     usize start = pos_;
     Type* dcls = nullptr;
-    if (is_ident(S_decltype) && peek(1).kind == Tok::LParen) {
+    if (splice_at(is(Tok::KwTemplate))) {
+        bool templated = accept(Tok::KwTemplate);
+        MetaEntity m = reflection_splice();
+        if (templated) {
+            if (m.kind != MetaKind::Template || !m.tmpl->is_class || !is(Tok::Lt)) return nullptr;
+            dcls = instantiate_class(m.tmpl, parse_template_arg_list(m.tmpl));
+        } else {
+            if (!is(Tok::ColonColon)) return reflected_member_pointer(m, loc);
+            if (m.kind != MetaKind::Type) return nullptr;
+            dcls = m.owner;
+        }
+        if (!dcls || !dcls->is_class() || !is(Tok::ColonColon)) return nullptr;
+        dcls = nested_type(dcls);
+        if (!dcls || !dcls->is_class() || !is(Tok::ColonColon)) return nullptr;
+        --pos_;
+    } else {
+        if (is(Tok::ColonColon) && peek(1).kind == Tok::Ident && peek(2).kind == Tok::ColonColon) next();
+        if (!is(Tok::Ident)) return nullptr;
+    }
+    if (!dcls && is_ident(S_decltype) && peek(1).kind == Tok::LParen) {
         usize j = closer(pos_ + 1);
         if (toks_[j].kind == Tok::Eof || toks_[j + 1].kind != Tok::ColonColon || toks_[j + 2].kind != Tok::Ident
             || toks_[j + 3].kind == Tok::ColonColon)
@@ -557,6 +591,8 @@ Expr* Parser::member_pointer_at(SrcLoc loc) {
     if (const Field* fd = find_field(cls, m, &off, &via)) {
         pos_ += 2 + w;
         check_member_access(cls, m, loc);
+        if (fd->bit_width || fd->ty->kind == TypeKind::Ref)
+            fatal(loc, "cannot form a pointer to a bit-field or reference member");
         if (via) {
             find_field_nv(via->ty, m, &off);
             cls = via->ty;
@@ -647,11 +683,35 @@ Expr* Parser::member_pointer_at(SrcLoc loc) {
     return r;
 }
 
+Var* Parser::native_method_slot(Func* f) {
+    for (auto [method, address] : prog_.native_callbacks) if (method == f) return address;
+    Var* slot = new_global("__ftl_method." + std::to_string(global_serial_++), int_type);
+    prog_.native_callbacks.push_back({f, slot});
+    return slot;
+}
+
 Expr* Parser::member_fn_pointer(Func* f, Type* cls, SrcLoc loc) {
     use(f);
-    Func* target = f->is_virtual ? dispatcher_of(f) : f;
     Type* mt = member_fn_type(f, cls);
-    return int_lit(func_id(target, mt->base), mt, loc);
+    Func* target = f->is_virtual && !mt->native_pmf() ? dispatcher_of(f) : f;
+    Expr* result = int_lit(func_id(target, mt->base), mt, loc);
+    if (mt->native_pmf()) {
+        if (f->in_class && !f->runtime && !f->cls->sd->tmpl && !native_class_modules_.contains(f->cls->sd)) {
+            if (String symbol = native_cxx_name(f); !symbol.empty()) {
+                prog_.native_cxx_names.emplace(f, std::move(symbol));
+                prog_.native_weak_instances.insert(f);
+            }
+        }
+        Var* value = new_global("__ftl_pmf." + std::to_string(global_serial_++), array(long_type, 2));
+        value->data.resize(16);
+        if (f->is_virtual) {
+            i64 slot = 1 + 8*i64(native_virtual_slot(f));
+            std::memcpy(value->data.data(), &slot, 8);
+        } else value->relocs.push_back({0, -1, native_method_slot(target), 0});
+        value->has_init = true;
+        result->pmf_image = value;
+    }
+    return result;
 }
 Type* Parser::member_fn_type(Func* f, Type* cls) {
     Type* mft = own_fn_type(f);
@@ -809,6 +869,29 @@ Expr* Parser::member_ptr_conversion(Expr* e, Type* to) {
     else if (is_base_of(to_cls, from_cls, &off) && !vbase_path(to_cls, from_cls, &vo)) delta = -i64(off);
     else return nullptr;
     if (to->kind == TypeKind::Ptr) {
+        if (to->native_pmf() || e->ty->native_pmf()) {
+            if (!to->native_pmf() || !e->ty->native_pmf())
+                fatal(e->loc, "--native-object: unsupported polymorphic member pointer conversion");
+            if (e->kind == ExprKind::Int) {
+                Expr* result = int_lit(e->ival, to, e->loc);
+                if (!e->ival) return result;
+                if (!e->pmf_image || e->pmf_image->data.size() != 16) fatal(e->loc, "invalid member pointer constant");
+                Var* g = new_global("__ftl_pmf." + std::to_string(global_serial_++), array(long_type, 2));
+                g->data = e->pmf_image->data;
+                g->relocs = e->pmf_image->relocs;
+                i64 adj;
+                std::memcpy(&adj, g->data.data() + 8, 8);
+                adj += delta;
+                std::memcpy(g->data.data() + 8, &adj, 8);
+                g->has_init = true;
+                result->pmf_image = g;
+                return result;
+            }
+            Expr* temp = var_ref(new_temp(to, e->loc), e->loc);
+            Expr* save = assign(temp, un(ExprKind::Cast, to, e));
+            Expr* adj = member(temp, 8, long_type);
+            return comma(comma(save, assign(adj, bin(ExprKind::Add, long_type, adj, int_lit(delta, long_type)))), temp);
+        }
         auto& v = mfp_bases_[sig_key(to->base)];
         String bs = sig_key(e->ty->base);
         if (none_of(v, [&](const MfpBase& b) { return b.base_sig == bs; }))
@@ -1027,7 +1110,22 @@ Expr* Parser::call_dispatcher(Func* d, Expr* fp, Vec<Expr*> a, SrcLoc loc) {
 }
 
 Expr* Parser::call_through_pointer(Expr* fp, Type* fty, Vec<Expr*>& args, SrcLoc loc) {
-    if (lex_options.native_object && !in_runtime() && !native_callback_type(fty))
+    // The local dispatcher uses FTLC function IDs. Native callbacks and
+    // ABI member-pointer pairs instead provide a machine address.
+    bool native = lex_options.native_object && !in_runtime() && (!fp->ty->mem_of || fp->ty->native_pmf())
+        && !(meta_info_ && consteval_only_type(fty));
+    if (native && !cxx() && fty->noproto && fty->params.empty() && !fty->variadic) {
+        // In C through C17, f() has no prototype. The actual operands
+        // determine the ABI registers after the default argument promotions.
+        // Calling the internal FTLC ID dispatcher with an ELF address is invalid.
+        Vec<Type*> ps;
+        for (Expr*& a : args) {
+            a = promote_vararg(decay(a));
+            ps.push_back(a->ty);
+        }
+        fty = func(fty->base,ps,false);
+    }
+    if (native && !native_callback_type(fty))
         fatal(loc, "--native-object: unsupported callback signature");
     if (!cxx() && fty->params.empty() && !fty->variadic && !args.empty() && !fty->noproto && !in_runtime())
         fatal(loc, "too many arguments to function");
@@ -1098,15 +1196,41 @@ Expr* Parser::call_through_pointer(Expr* fp, Type* fty, Vec<Expr*>& args, SrcLoc
     if (args.size() < fty->params.size() || (args.size() > fty->params.size() && !fty->variadic))
         fatal(loc, "too {} arguments to function of type '{}'", args.size() < fty->params.size() ? "few" : "many",
               Types::display(fty));
-    if (lex_options.native_object && !in_runtime()) {
+    if (native) {
+        if (fp->ty->native_pmf() && fp->kind == ExprKind::Int && fp->ival) {
+            Func* target = func_of_id(fp->ival);
+            if (target && target->cls && target->cls->sd == fp->ty->mem_of->sd
+                && !target->is_virtual && target->constexpr_kind >= 2)
+                return call_func(target, args, loc);
+        }
         Vec<Type*> ps = fty->params;
         ps.insert(ps.begin(), long_type);
         Func* d = internal_func(interner().intern("__ftl_native_indirect"), fty->base, ps);
         d->extern_c = true;
         d->native_indirect = true;
+        if (fp->ty->native_pmf()) {
+            Expr* pair = var_ref(new_temp(fp->ty, loc), loc);
+            Expr* save = assign(pair, fp);
+            args[0] = bin(ExprKind::Add, args[0]->ty, args[0], member(pair, 8, long_type));
+            Expr* target = member(pair, 0, long_type);
+            if (native_vtables_.contains(fp->ty->mem_of->sd)) {
+                native_virtual_indirect_.insert(d);
+                Expr* self = var_ref(new_temp(args[0]->ty, loc), loc);
+                save = comma(save, assign(self, args[0]));
+                args[0] = self;
+                Expr* point = un(ExprKind::Deref, long_type, un(ExprKind::Cast, ptr(long_type), self));
+                Expr* delta = bin(ExprKind::Sub, long_type, target, int_lit(1, long_type));
+                Expr* at = bin(ExprKind::Add, long_type, point, delta);
+                Expr* slot = un(ExprKind::Deref, long_type, un(ExprKind::Cast, ptr(long_type), at));
+                target = cond_of({long_type, bin(ExprKind::BitAnd, long_type, target, int_lit(1, long_type)), slot, target}, loc);
+            }
+            return comma(save, call_dispatcher(d, target, args, loc));
+        }
         return call_dispatcher(d, fp, args, loc);
     }
-    Expr* r = call_dispatcher(dispatcher_for(fty, false), fp, args, loc);
+    Func* d = dispatcher_for(fty, false);
+    if (lex_options.native_object && fp->ty->mem_of) d->native_member_dispatch = true;
+    Expr* r = call_dispatcher(d, fp, args, loc);
     if (!cxx() && r->ty != fty->base && r->ty->is_ptr() && fty->base->is_ptr()) r->ty = fty->base;
     return r;
 }
@@ -1878,7 +2002,7 @@ bool Parser::build_fn_dispatchers() {
         constexpr usize fp_table_min = 5;
         Func* raw_fn = nullptr;
         bool table = false;
-        if (!info.wrapper && !sret && !info.fty->variadic && info.fty->base->kind != TypeKind::Ref) {
+        if (!d->native_member_dispatch && !info.wrapper && !sret && !info.fty->variadic && info.fty->base->kind != TypeKind::Ref) {
             auto word = [](Type* t) { return t->kind == TypeKind::Ref ? !t->copy_in : t->is_scalar() && t->size <= 8; };
             bool raw = info.fty->base->kind == TypeKind::Void || word(info.fty->base);
             int ints = 0, floats = 0;

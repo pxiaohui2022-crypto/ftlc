@@ -35,7 +35,10 @@ template<class Emit> struct OmpLoopPlan {
     bool scheduled = false, nonmonotonic = false, distributed = false;
     String schedule = "static";
     Vec<Token> chunk;
+    Vec<Token> ordered_arg;
+    usize doacross = 0;
     usize collapse = 0, braces = 0, prefix = 0;
+    usize collapsed() const { return collapse ? collapse : 1; }
     struct Dimension {
         Token var;
         String type, lo, hi, step, count;
@@ -45,6 +48,8 @@ template<class Emit> struct OmpLoopPlan {
         i64 low_slope = 0, high_slope = 0;
     };
     Vec<Dimension> dims;
+#include "front/native_omp_nest.h"
+#include "front/native_omp_transform.h"
 
     Tok kind() const { return i < in.size() ? in[i].kind : Tok::Eof; }
     bool word(StringView name) const {
@@ -193,6 +198,12 @@ template<class Emit> struct OmpLoopPlan {
             if (ordered) fatal(loc, "repeated OpenMP ordered clause");
             ordered = true;
             ++i;
+            if (kind() == Tok::LParen) {
+                ++i;
+                ordered_arg = read(Tok::RParen);
+                unwrap(ordered_arg);
+                if (ordered_arg.empty()) fatal(loc, "missing OpenMP ordered depth");
+            }
             return true;
         }
         if (word("collapse")) {
@@ -200,10 +211,7 @@ template<class Emit> struct OmpLoopPlan {
             ++i;
             take(Tok::LParen);
             auto n = read(Tok::RParen);
-            unwrap(n);
-            if (n.size() != 1 || n[0].kind != Tok::IntLit || n[0].ival <= 0)
-                fatal(loc, "expected a positive OpenMP collapse count");
-            collapse = usize(n[0].ival);
+            collapse = literal_count(n);
             return true;
         }
         if (!word("schedule")) return false;
@@ -462,11 +470,15 @@ __ftl_omp_u64 __ftl_pos = __ftl_i - __ftl_origin;
     void read_dimensions() {
         if (nonmonotonic && (ordered || schedule == "static"))
             fatal(loc, "incompatible nonmonotonic OpenMP schedule");
-        usize n = collapse ? collapse : 1;
+        usize n = doacross ? doacross : collapsed();
         for (usize k = 0; k < n; ++k) {
-            if (k && kind() == Tok::LBrace) ++braces, ++i;
+            if (k) read_nest();
+            if ((!k && transform_only) || transform_at()) n = read_transforms(k,n);
             parse_dimension();
         }
+        if (prefix && !transforms.empty()) fatal(loc, "OpenMP tile requires rectangular loops");
+        if ((prefix || ordered || !transforms.empty()) && intervening)
+            fatal(loc, "unsupported imperfect OpenMP loop nest with ordering, transformation or dependent bounds");
         if (prefix && (scheduled || ordered)) fatal(loc, "OpenMP schedule or ordered on non-rectangular loop");
     }
     void declare() {
@@ -475,15 +487,17 @@ __ftl_omp_u64 __ftl_pos = __ftl_i - __ftl_origin;
     }
     void emit_bounds() {
         for (const auto& d : dims) if (!d.parent) emit_dimension(d);
+        transform_bounds();
         if (prefix) {
             emit("__ftl_omp_u64 __ftl_n = 0;");
             rows(true);
-        } else if (dims.size() == 1) emit("const __ftl_omp_u64 __ftl_n = " + dims[0].count + ";");
+        } else if (collapsed() == 1) emit("const __ftl_omp_u64 __ftl_n = " + transform_count(0,0) + ";");
         else {
             emit("__ftl_omp_u64 __ftl_n = 1;");
-            for (const auto& d : dims) {
-                emit("if (" + d.count + " && __ftl_n > ~0ULL / " + d.count + ") __builtin_trap();");
-                emit("__ftl_n *= " + d.count + ";");
+            for (usize k = 0; k < collapsed(); ++k) {
+                String n = transform_count(0,k);
+                emit("if (" + n + " && __ftl_n > ~0ULL / " + n + ") __builtin_trap();");
+                emit("__ftl_n *= " + n + ";");
             }
         }
         if (!chunk.empty() && !cyclic()) {
@@ -503,8 +517,9 @@ __ftl_omp_u64 __ftl_pos = __ftl_i - __ftl_origin;
             if (d.parent) continue;
             emit(", " + d.lo);
             if (!d.stride.empty()) emit(", " + d.step);
-            if (dims.size() > 1 || lastprivate) emit(", " + d.count);
+            if (dims.size() > 1 || lastprivate || !transforms.empty()) emit(", " + d.count);
         }
+        transform_capture();
         if (!chunk.empty() && !cyclic()) emit(", __ftl_chunk");
         if (distributed) emit(", __ftl_dist, __ftl_total");
         emit(", __ftl_n");
@@ -530,7 +545,7 @@ __ftl_omp_u64 __ftl_pos = __ftl_i - __ftl_origin;
         for (const auto& d : dims) if (d.var.sym == sym) return value(d, d.count);
         fatal(loc, "unknown OpenMP lastprivate index");
     }
-    void open() {
+    void open(bool separate_points = false) {
         if (serial) emit("const __ftl_omp_u64 __ftl_b = 0, __ftl_e = __ftl_n;");
         else if (dispatch()) {
             String size = !chunk.empty() ? "__ftl_chunk" : schedule == "static" || schedule == "auto" ? "0" : "1";
@@ -553,26 +568,36 @@ const __ftl_omp_u64 __ftl_e = __ftl_b + __ftl_q + (__ftl_tid < __ftl_r);
         if (distributed)
             emit("const __ftl_omp_u64 __ftl_db = __ftl_b+__ftl_dist, __ftl_de = __ftl_e+__ftl_dist;"
                  "{ const __ftl_omp_u64 __ftl_b = __ftl_db, __ftl_e = __ftl_de;");
-        open_range();
+        open_range(separate_points);
+    }
+    // Preserve a unit-stride typed induction for the SIMD vectorizer.
+    void open_typed(const Dimension& d, const String& low, const String& high, u8 hint = 0) {
+        emit("const " + d.type + " __ftl_stop = " + value(d, high) + ";");
+        usize at = out.size();
+        emit("for (" + d.type);
+        out[at].suffix = hint;
+        out.push_back(d.var);
+        emit(" = " + value(d, low) + ";");
+        out.push_back(d.var);
+        emit(d.down ? " > __ftl_stop; --" : " < __ftl_stop; ++");
+        out.push_back(d.var);
+        emit(") {");
     }
     // taskloop supplies its own half-open range instead of a workshare.
-    void open_range() {
+    void open_range(bool separate_points = false) {
+        if (!transforms.empty()) return open_transform(separate_points);
         const Dimension& outer = dims.front();
-        if (!cyclic() && !lastprivate && dims.size() == 1 && !outer.closed && outer.stride.empty()) {
-            // Preserve a unit-stride typed induction for the SIMD vectorizer.
-            emit("const " + outer.type + " __ftl_stop = " + value(outer, "__ftl_e") + "; for (" + outer.type);
-            out.push_back(outer.var);
-            emit(" = " + value(outer, "__ftl_b") + ";");
-            out.push_back(outer.var);
-            emit(outer.down ? " > __ftl_stop; --" : " < __ftl_stop; ++");
-            out.push_back(outer.var);
-            emit(") {");
-            return;
-        }
+        if (!cyclic() && !lastprivate && dims.size() == 1 && !outer.closed && outer.stride.empty())
+            return open_typed(outer, "__ftl_b", "__ftl_e");
         if (prefix) rows(false);
         else {
             if (!cyclic()) emit("for (__ftl_omp_u64 __ftl_i = __ftl_b; __ftl_i < __ftl_e; ++__ftl_i) {");
             if (dims.size() > 1) emit("__ftl_omp_u64 __ftl_pos = __ftl_i;");
+        }
+        if (braces && !prefix && !ordered && separate_points && (intervening || !checked_nest)) {
+            decode_nest();
+            if (!separate_points) open_nest();
+            return;
         }
         for (usize k = dims.size(); k-- > prefix;) {
             const auto& d = dims[k];
@@ -583,13 +608,16 @@ const __ftl_omp_u64 __ftl_e = __ftl_b + __ftl_q + (__ftl_tid < __ftl_r);
             if (k > prefix) emit("__ftl_pos /= " + d.count + ";");
         }
     }
-    void close(const String& leave = {}) {
+    void close(const String& leave = {}, bool defer_end = false) {
+        close_nest();
         for (usize k = 0; k < braces; ++k) take(Tok::RBrace);
+        for (usize k = 0; k < extra_loops; ++k) emit("}");
         emit("}");
         for (usize k = 0; k < prefix; ++k) emit("}");
         if (distributed) emit("}");
         if (dispatch()) emit("} while (" + routine() + "_next(&__ftl_b,&__ftl_e));");
         if (!leave.empty()) emit(leave + ":;");
-        if (dispatch()) emit("GOMP_loop_end_nowait();");
+        if (dispatch() && !defer_end) emit("GOMP_loop_end_nowait();");
+        transform_finish();
     }
 };

@@ -114,8 +114,10 @@ void Parser::push_static_init(Var* g, Expr* c, SrcLoc loc, bool lazy, bool was_r
     if (lex_options.native_object && !lazy && !prog_.native_data.contains(g))
         fatal(loc, "--native-object: dynamic initialization of static members and variable templates is unsupported");
     global_init_->body->list().push_back(expr_stmt(c, loc));
-    if (native_template_statics_.contains(g))
+    if (native_template_statics_.contains(g)) {
         native_template_inits_.emplace(global_init_->body->list().back(), g);
+        if (g->tls) g->tls_dyn = true, g->tls_undef = false;
+    }
     if (!lazy) return;
     lazy_statics_.push_back({global_init_, global_init_->body->list().size() - 1, g});
     g->referenced = was_referenced;
@@ -520,10 +522,27 @@ int Parser::qual_chain_slow(usize k, usize* end, int ns) const {
     while (peek(k).kind == Tok::Ident && peek(k + 1).kind == Tok::ColonColon) {
         u32 s = peek(k).sym;
         const Entry* own_std = s == S_std && ns > 0 ? lookup_in(u32(ns), s) : nullptr;
+        if (s == S_std && ns == qual_none && parse_setup.native_private_headers)
+            for (u32 n = cur_ns_; n && !own_std; n = nss_[n].parent)
+                own_std = lookup_in(n, s, false);
         if ((s == S_std && !(own_std && own_std->kind == EntryKind::Namespace))
             || (is_ident(S_npos, k + 2) &&
                 peek(k + 3).kind != Tok::LParen && !own_npos(k, ns))) {
+            bool named_member = s == S_std && ns <= 0 && peek(k + 2).kind == Tok::Ident
+                && std_member_usings_.contains(peek(k + 2).sym);
+            if (!named_member && s == S_std && ns <= 0 && parse_setup.native_private_standard && !in_runtime()
+                && parse_setup.native_private_standard(peek(k).loc()))
+                fatal(peek(k).loc(), "namespace 'std' is not visible through a private module import");
+            if (!named_member && s == S_std && ns <= 0 && parse_setup.native_private_headers
+                && peek(k + 2).kind == Tok::Ident && hidden_standard_member(peek(k + 2).sym, peek(k).loc()))
+                fatal(peek(k).loc(), "'std::{}' is not visible through a private module import", interner().name(peek(k + 2).sym));
             if (ns < 0) ns = -2;
+            k += 2;
+            continue;
+        }
+        if (s == meta_sym_ && meta_sym_ && (ns == qual_std || (ns == 0 && k >= 2 && is_ident(S_std, k - 2))
+            || (ns == qual_none && standard_using(s, false) && !lookup(s)))) {
+            ns = int(meta_namespace_.value);
             k += 2;
             continue;
         }
@@ -585,8 +604,12 @@ bool Parser::standard_using(u32 sym, bool global) const {
 }
 
 bool Parser::hidden_standard_entry(const Entry* e, u32 sym, bool global) const {
-    if (!parse_setup.native_standard_only || (e && (!e->rt || e->depth || e->ns)) || in_runtime()
-        || !parse_setup.native_standard_only(peek().loc()) || standard_using(sym, global)) return false;
+    if (!parse_setup.native_standard_only || (e && (!e->rt || e->depth || e->ns)) || in_runtime()) return false;
+    if (parse_setup.native_private_headers && !global_lib_usings_.contains(sym)
+        && ((e && (e->kind == EntryKind::Template || e->kind == EntryKind::Type))
+            || (!global && standard_using(sym, false)))
+        && hidden_standard_member(sym, peek().loc())) return true;
+    if (!standard_restricts(sym, peek().loc(), global)) return false;
     StringView name = interner().name(sym);
     // These hooks are also callable without a prelude entry.
     if (!e) return name == "printf" || name == "scanf";
@@ -601,6 +624,8 @@ bool Parser::hidden_standard_entry(const Entry* e, u32 sym, bool global) const {
 }
 
 const Entry* Parser::lookup_q(int q, u32 sym) const {
+    if (meta_sym_ && sym == meta_sym_ && (q == qual_std || (q == qual_none &&
+        standard_using(sym, false) && !lookup(sym)))) return &meta_namespace_;
     need_decl(sym);
     if (q == -2) {
         if (sym < table_.size())
@@ -658,15 +683,31 @@ bool Parser::using_visible(usize at) const {
     return false;
 }
 
+// Reopening a namespace in a hidden declaration must also see the
+// original API in that namespace. A declaration supplied only by the
+// importer cannot take part in that lookup.
+bool Parser::module_binding(const Entry& e, u32 sym, u32 from) const {
+    if (!parse_setup.native_module_dependency) return false;
+    if (module_scope(e.ns)) return reachable_module(e.ns);
+    if (!reachable_module(from)) return false;
+    auto it = module_bindings_.find(u64(e.ns) << 32 | sym);
+    return it != module_bindings_.end() && parse_setup.native_module_visible(peek().loc(), it->second);
+}
+
 const Entry* Parser::lookup_in(u32 ns, u32 sym, bool via_using, const NsSeen* seen) const {
     need_decl(sym);
     if (sym >= table_.size()) return nullptr;
+    if (via_using) ns = visible_namespace(ns);
     const auto& st = table_[sym];
     if (via_using && parse_setup.native_module_dependency)
         for (const Entry& e : st)
-            if (!e.depth && !e.member && reachable_module(e.ns) && same_module_scope(e.ns, ns)
+            if (!e.depth && !e.member && module_binding(e, sym, ns)
+                && (same_module_scope(e.ns, ns) || same_module_scope(ns_effective(e.ns), ns))
                 && !type_lookup_hides(e)) return &e;
     const Entry* unnamed = nullptr;
+    // An exported alias or using-directive names the namespace entity,
+    // not all declarations stored in its provider's private scope.
+    bool external = via_using && module_scope(ns) && !module_root(ns) && !reachable_module(ns);
     for (usize i = st.size(); i-- > 0;) {
         if (st[i].depth != 0 || type_lookup_hides(st[i])) continue;
         if (view_filter_ && st[i].kind == EntryKind::Type && !st[i].rt && view_hides(st[i].p)) [[unlikely]]
@@ -678,23 +719,24 @@ const Entry* Parser::lookup_in(u32 ns, u32 sym, bool via_using, const NsSeen* se
         u32 n = st[i].ns;
         bool via_unnamed = false;
         while (n != ns && n && nss_[n].inl) via_unnamed |= nss_[n].sym == 0, n = nss_[n].parent;
-        if (n != ns) continue;
+        if (external || n != ns) continue;
         if (!via_unnamed) return &st[i];
         if (!unnamed) unnamed = &st[i];
     }
     if (unnamed) return unnamed;
     if (via_using)
         for (usize i = 0; i < nss_[ns].usings.size(); ++i)
-            if (nss_[ns].usings[i] != ns && using_visible(nss_[ns].using_pos[i])
+            if (nss_[ns].usings[i] != ns && using_visible_in(ns, nss_[ns].using_pos[i])
                 && !demand_hidden(nss_[ns].using_pos[i])) {
                 const NsSeen here{ns, seen};
+                u32 target = visible_namespace(nss_[ns].usings[i]);
                 bool cycle = false;
-                for (const NsSeen* p = &here; p && !cycle; p = p->up) cycle = p->ns == nss_[ns].usings[i];
+                for (const NsSeen* p = &here; p && !cycle; p = p->up) cycle = p->ns == target;
                 if (cycle) continue;
-                if (const Entry* e = lookup_in(nss_[ns].usings[i], sym, true, &here)) return e;
+                if (const Entry* e = lookup_in(target, sym, true, &here)) return e;
             }
     if (via_using && ns && nss_[ns].using_std_pos
-        && (nss_[ns].using_std_pos == SIZE_MAX || using_visible(nss_[ns].using_std_pos)))
+        && (nss_[ns].using_std_pos == SIZE_MAX || using_visible_in(ns, nss_[ns].using_std_pos)))
         for (usize i = st.size(); i-- > 0;)
             if (st[i].rt && st[i].depth == 0 && st[i].ns == 0) return &st[i];
     static const u32 sym_pmr = interner().intern("pmr");
@@ -752,11 +794,11 @@ const Entry* Parser::lookup_ns(const Vec<Entry>& st, u32 sym, bool* local, const
         int r = x.rt && !ns_effective(x.ns) ? lib_rank(sym) : ns_rank(x.ns);
         // A template's definition context precedes importer globals but
         // never hides parameters, locals or a nearer namespace.
-        bool dependency = r < 0 && reachable_module(x.ns);
+        bool dependency = r < 0 && module_binding(x, sym, cur_ns_);
         if (dependency) {
             u32 scope = cur_ns_;
             for (int rank = 0;; ++rank) {
-                if (same_module_scope(x.ns, scope)) { r = rank; break; }
+                if (same_module_scope(x.ns, scope) || same_module_scope(ns_effective(x.ns), scope)) { r = rank; break; }
                 if (!scope) break;
                 scope = nss_[scope].parent;
             }
@@ -924,7 +966,75 @@ u32 Parser::seq_at(usize pos) const {
     return false;
 }
 
+void Parser::check_module_redeclaration(SrcLoc loc, u32 sym, SrcLoc prior) const {
+    if (module_export(loc) && parse_setup.native_module_unexported && parse_setup.native_module_unexported(prior))
+        fatal(loc, "exported declaration of '{}' follows a non-exported declaration", interner().name(sym));
+}
+
+// A using-declaration exports the named entities (including every overload),
+// not just the spelling of the name. A type alias has its own exemption.
+void Parser::check_module_export(SrcLoc loc, u32 sym, const Entry& target) const {
+    if (!module_export(loc) || target.rt) return;
+    auto check = [&](SrcLoc origin, bool internal = false) {
+        if (internal || (parse_setup.native_module_unexported && parse_setup.native_module_unexported(origin)
+                         && !parse_setup.native_module_at(origin).empty()))
+            fatal(loc, "cannot export using-declaration for '{}': name does not have external linkage", interner().name(sym));
+    };
+    if (target.kind == EntryKind::Func || target.kind == EntryKind::Template) {
+        TemplateDef* td = target.kind == EntryKind::Template ? static_cast<TemplateDef*>(target.p) : nullptr;
+        Func* f = td ? td->plain : static_cast<Func*>(target.p);
+        for (; f; f = f->next_overload)
+            if (!f->runtime && (native_func_modules_.contains(f) || (f->attrs & FnAttr::Internal)))
+                check(f->loc, f->attrs & FnAttr::Internal);
+        for (; td; td = td->next)
+            if (!td->runtime && !td->is_alias && td->pos < toks_.size())
+                check(module_introduction(td, toks_[td->pos].loc()));
+        return;
+    }
+    if (target.kind == EntryKind::Type && (target.value < 0 || !class_head_name(static_cast<Type*>(target.p), sym))) return;
+    if (auto it = module_introductions_.find(target.p); it != module_introductions_.end()) check(it->second);
+}
+
+// [basic.link] A non-inline body, a private module fragment and a
+// declaration of a TU-local function do not expose body-only references.
+bool Parser::module_exposure_body() const {
+    if (!fn_ || fn_->runtime || parse_setup.native_module_init.empty()
+        || (!fn_->declared_inline && fn_->constexpr_kind < 2)
+        || (fn_->attrs & FnAttr::Internal) || internal_namespace(fn_->ns)
+        || (fn_->cls && fn_->cls->sd && (fn_->cls->sd->local_class || fn_->cls->sd->is_closure))
+        || parse_setup.native_module_at(fn_->loc).empty() || parse_setup.native_module_imported(fn_->loc)) return false;
+    SrcLoc first = parse_setup.native_private_begin;
+    return !first.line || fn_->loc.line < first.line || (fn_->loc.line == first.line && fn_->loc.col < first.col);
+}
+
 void Parser::declare(u32 sym, EntryKind kind, void* p, i64 value, SrcLoc loc) {
+    // Namespace declarations in a dependency can conflict with a later
+    // declaration in this scope even when lookup cannot name the namespace.
+    if (parse_setup.native_module_dependency && !depth() && !class_body_depth_ && !in_runtime()
+        && kind != EntryKind::Namespace && !parse_setup.native_module_imported(loc) && sym < table_.size())
+        for (const Entry& e : table_[sym])
+            if (!e.depth && e.kind == EntryKind::Namespace && module_scope(e.ns) && nss_[u32(e.value)].sym == sym
+                && same_module_scope(e.ns, cur_ns_))
+                fatal(loc, "'{}' redeclared as a different kind of entity", interner().name(sym));
+    if (!parse_setup.native_module_init.empty() && kind == EntryKind::Var && p && !depth() && !class_body_depth_
+        && !in_runtime() && !bringing_ && (decl_internal_ || internal_namespace(cur_ns_)))
+        module_local_vars_.insert(static_cast<const Var*>(p));
+    if (!parse_setup.native_module_init.empty() && kind == EntryKind::Var && p && depth() && !class_body_depth_
+        && !in_runtime() && module_exposure_body()) {
+        Type* t = static_cast<Var*>(p)->ty;
+        while (t && (t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref || t->kind == TypeKind::Array)) t = t->base;
+        const EnumDef* en = t && t->is_enum ? enum_def(Types::unqual(t)) : nullptr;
+        if ((en && !en->local && internal_namespace(en->ns))
+            || (t && t->is_class() && t->sd && !t->sd->local_class && internal_namespace(t->sd->ns)))
+            fatal(loc, "inline definition exposes TU-local type of '{}'", interner().name(sym));
+    }
+    if (parse_setup.native_module_dependency && !depth() && !class_body_depth_ && !in_runtime()
+        && !module_scope(cur_ns_) && parse_setup.native_module_imported(loc))
+        module_bindings_.try_emplace(u64(cur_ns_) << 32 | sym, loc);
+    if (parse_setup.native_module_at && p && loc.line && !depth() && !class_body_depth_ && !in_runtime() && !bringing_
+        && (kind == EntryKind::Var || kind == EntryKind::Template
+            || (kind == EntryKind::Type && !value && class_head_name(static_cast<Type*>(p), sym))))
+        module_introductions_.try_emplace(p, loc);
     if (lex_options.reflection && kind == EntryKind::Type && value < 0 && value >= -i64(meta_aliases_.size()))
         meta_alias_sites_.try_emplace(usize(-value), loc);
     if (lex_options.reflection && !in_runtime() && depth() == 0 && !class_body_depth_ && !bringing_

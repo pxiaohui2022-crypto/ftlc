@@ -10,9 +10,13 @@
             }
         } else if (Types::unqual(seq->ty) != p->meta_range_) {
             Type* t = Parser::unref(seq->ty);
-            i64 base = addr(seq);
+            i64 base = seq->is_lvalue() ? addr(seq) : eval(seq);
             i64 count;
             if (t->kind == TypeKind::Array) count = t->count;
+            else if (t->is_vector()) {
+                count = load(base + p->vec_off(HookId::vec_size), Types::long_type);
+                base = load(base + p->vec_off(HookId::vec_data), Types::char_ptr_type);
+            }
             else if (t->sd->std_array) count = t->sd->bindings[1].second.value;
             else {
                 const auto& fields = t->sd->fields;

@@ -22,6 +22,23 @@ struct Count {
     explicit Count(int x):n(x) {}
     Count& operator=(const Count&)=delete;
 };
+namespace stats {
+struct Counter { int n; };
+#pragma omp declare reduction(collect:Counter:omp_out.n+=omp_in.n) initializer(omp_priv=Counter{0})
+#pragma omp declare reduction(+:Counter:omp_out.n+=omp_in.n) initializer(omp_priv=Counter{0})
+}
+struct Metric {
+    int n;
+    #pragma omp declare reduction(add:Metric:omp_out.n+=omp_in.n) initializer(omp_priv=Metric{0})
+};
+int check_lookup() {
+    stats::Counter a{1},b{2},c{3},d{4};
+    Metric metric{5};
+    int i0=0;
+    #pragma omp parallel for reduction(stats::collect:a) reduction(collect:b) reduction(stats::operator+:c) reduction(+:d,i0) reduction(Metric::add:metric)
+    for(int j=0;j<40;++j) { a.n+=j; b.n+=j; c.n+=j; d.n+=j; metric.n+=j; i0+=j; }
+    return i0!=780 || a.n!=781 || b.n!=782 || c.n!=783 || d.n!=784 || metric.n!=785 ? 9 : 0;
+}
 int check_user(int team) {
     Sample s{3.25,1}, a[3]{}, b[5]{};
     double x=0.25;
@@ -66,6 +83,24 @@ void add(int* p,int lo,int len) {
     #pragma omp parallel for schedule(dynamic,3) reduction(+:p[lo:len])
     for(int i=0;i<160;++i) p[lo+i%len]++;
 }
+static void add_rows(int (*a)[4],int lo,int n) {
+    #pragma omp parallel for reduction(+:a[lo:n][:])
+    for(int i=0;i<36;++i) a[lo+i/4%n][i%4]++;
+}
+int check_sections() {
+    int x[3][5][4]{},y[5][4]{},z[3]{};
+    #pragma omp parallel for reduction(+:x[1][2:3][0:4],z[1])
+    for(int i=0;i<36;++i) { x[1][2+i/4%3][i%4]++; z[1]++; }
+    if(z[0] || z[1]!=36 || z[2]) return 10;
+    add_rows(y,1,3);
+    for(int i=0;i<3;++i) for(int j=0;j<5;++j) for(int k=0;k<4;++k) {
+        if(x[i][j][k]!=(i==1&&j>=2?3:0)) return 11;
+        if(y[j][k]!=(j>=1&&j<4?3:0)) return 12;
+    }
+    #pragma omp parallel for reduction(+:y[2][1:2])
+    for(int i=0;i<18;++i) y[2][1+i%2]++;
+    return y[2][0]!=3 || y[2][1]!=12 || y[2][2]!=12 || y[2][3]!=3 ? 13 : 0;
+}
 int main() {
     int team=0;
     #pragma omp parallel
@@ -74,6 +109,10 @@ int main() {
         { team=omp_get_num_threads(); }
     }
     int e=check_user(team);
+    if(e) return e;
+    e=check_lookup();
+    if(e) return e;
+    e=check_sections();
     if(e) return e;
     e=check_arrays();
     if(e) return e;
@@ -136,6 +175,24 @@ reject empty_section <<'EOF'
 int main(){int v[4]={};
 #pragma omp parallel for reduction(+:v[1:0])
 for(int i=0;i<5;++i)v[1]++;
+}
+EOF
+reject bounds <<'EOF'
+int main(){int a[5]{};
+#pragma omp parallel for reduction(+:a[1:5])
+for(int i=0;i<10;++i)a[1]++;
+}
+EOF
+reject nonintegral <<'EOF'
+int main(){int a[5]{};
+#pragma omp parallel for reduction(+:a[2.5:1])
+for(int i=0;i<10;++i)a[2]++;
+}
+EOF
+reject noncontiguous <<'EOF'
+int main(){int a[5][3]{};
+#pragma omp parallel for reduction(+:a[1:3][0:2])
+for(int i=0;i<18;++i)a[1+i/2%3][i%2]++;
 }
 EOF
 reject out_of_scope <<'EOF'

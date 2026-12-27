@@ -4304,6 +4304,7 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         return vec_convert(v, to, loc);
     }
     if (nullary("__builtin_ftl_optimizing")) return int_lit(lex_options.optimize ? 1 : 0, bool_type, loc);
+    if (nullary("__builtin_ftl_native_object")) return int_lit(lex_options.native_object ? 1 : 0, bool_type, loc);
     if (nullary("__builtin_ftl_cxx26")) return int_lit(lex_options.cxx26 ? 1 : 0, bool_type, loc);
     if (nullary("__builtin_ftl_stack_protector")) return int_lit(stack_protector, int_type, loc);
     if (nullary("__builtin_ftl_hardened")) {
@@ -4625,6 +4626,15 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         String shown;
         u32 line = presumed_line_file(loc, &shown);
         String expr = text ? String(lx_.strings[text->ival]) : String();
+        if (lex_options.native_object) {
+            // The ELF host takes four arguments. The standalone runtime
+            // packs the function name after the file name instead.
+            Expr* fail = native_c_host_call("__assert_fail", void_type,
+                {decay(str_literal(expr, loc)), decay(str_literal(shown, loc)), int_lit(line, uint_type, loc),
+                 decay(str_literal(assert_func_name(), loc))}, loc);
+            c->c = comma(fail, int_lit(0, int_type, loc));
+            return cast(c, void_type);
+        }
         shown += '\0';
         shown += assert_func_name();
         c->c = rt_call(HookId::rt_assert_fail,

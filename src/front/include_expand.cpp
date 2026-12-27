@@ -115,6 +115,30 @@ String (*included_text_filter)(StringView) = nullptr;
 StringView read_included(const char* path, String& owned) {
     StringView s = read_included_file(path, owned);
     if (included_text_filter) owned = included_text_filter(s), s = owned;
+    // Older GNU headers do not provide the OpenMP 6.0 free-agent
+    // queries. An assigned thread always has a valid team index. Check
+    // membership at the requested level, including inactive teams.
+    if (StringView(path).ends_with("/omp.h") && s.find("_LIBGOMP_OMP_LOCK_DEFINED")!=StringView::npos
+        && s.find("omp_is_free_agent")==StringView::npos && s.find("omp_impex_t")==StringView::npos) {
+        if (s.data()!=owned.data()) owned=String(s);
+        owned+=R"(
+#if defined(__FTLC_OPENMP_SUBSET__) && !defined(__FTLC_OMP_TASK_TYPES)
+#define __FTLC_OMP_TASK_TYPES 1
+typedef enum omp_impex_t {
+    omp_not_impex=0, omp_import=1, omp_export=2, omp_impex=3
+} omp_impex_t;
+static inline int omp_ancestor_is_free_agent(int level) {
+    if (level<0 || level>omp_get_level()) return 0;
+    int number=omp_get_ancestor_thread_num(level);
+    return number<0 || number>=omp_get_team_size(level);
+}
+static inline int omp_is_free_agent(void) {
+    return omp_ancestor_is_free_agent(omp_get_level());
+}
+#endif
+)";
+        s=owned;
+    }
     return s;
 }
 

@@ -208,7 +208,11 @@ struct __ftl_otable : __ftl_value_maker<__ftl_otable<K, V, H, E, M, IB>, __ftl_c
     *q = p->bn;
   }
   void reindex(unsigned long cnt) {
-    Node** fresh = (Node**)__ftl_buckets(cnt, nullptr, nullptr);
+    Node** fresh;
+    if constexpr (__builtin_ftl_native_object())
+      fresh = (Node**)__ftl_node_alloc(cnt * sizeof(void*));
+    else
+      fresh = (Node**)__ftl_buckets(cnt, nullptr, nullptr);
     if (nb != 2) free(b);
     b = fresh;
     nb = cnt;

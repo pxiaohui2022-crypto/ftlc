@@ -1936,7 +1936,7 @@ TemplateDef* Parser::member_var_template_of_instance(usize k) {
     return nullptr;
 }
 
-bool Parser::var_template_spec(TemplateDef* td) {
+bool Parser::var_template_spec(TemplateDef* td, bool explicit_export) {
     int ang = 0;
     for (usize k = pos_;; ++k) {
         Tok tk = toks_[k].kind;
@@ -2009,6 +2009,8 @@ bool Parser::var_template_spec(TemplateDef* td) {
         td->is_var = true;
         td->name = primary->name;
         td->args_pos = k + 1;
+        if (!td->params.empty() && !member && explicit_export)
+            fatal(toks_[k].loc(), "cannot export a partial specialization");
         if (!(tu_main_lines_ && any_of(primary->partials, [&](TemplateDef* p) {
                 return p->pos < tu_start_ && p->params.size() == td->params.size() && same_args_tokens(p, td);
             })))
@@ -2066,6 +2068,10 @@ bool Parser::after_typename(usize k) {
 
 void Parser::template_decl(TemplateDef* pre) {
     SrcLoc loc = peek().loc();
+    // [module.interface] constrains the name-declaration immediately
+    // following export, not every declaration inside an exported namespace.
+    bool explicit_export = parse_setup.native_explicit_export && parse_setup.native_explicit_export(loc)
+        && module_export(loc);
     auto class_body_after = [&](usize j) {
         usize k = j + 2 + (toks_[j + 2].kind == Tok::Ident && (toks_[j + 2].sym == S_final));
         return toks_[k].kind == Tok::LBrace || (toks_[k].kind == Tok::Colon && toks_[k + 1].kind != Tok::Colon);
@@ -2105,6 +2111,8 @@ void Parser::template_decl(TemplateDef* pre) {
         if (parse_setup.native_module_at && !old->runtime && !td->runtime
             && primary_module(native_template_module(old)) != primary_module(native_template_module(td)))
             fatal(loc, "redeclaration of template '{}' conflicts with a different module", interner().name(old->name));
+        if (parse_setup.native_module_at && !old->runtime && !old->is_alias && old->pos < toks_.size())
+            check_module_redeclaration(loc, old->name, module_introduction(old, toks_[old->pos].loc()));
     };
     if (is_ident(S_concept)) {
         next();
@@ -2302,6 +2310,8 @@ void Parser::template_decl(TemplateDef* pre) {
             fatal(peek(1).loc(), "'{}' is not a class template", String(interner().name(peek(1).sym)));
         TemplateDef* primary = class_qual_tmpl_ ? class_qual_tmpl_ : static_cast<TemplateDef*>(e->p);
         if (primary->runtime && !in_runtime()) note_program_spec(primary, nullptr, pos_ + 2);
+        if (!td->params.empty() && !td->outer && explicit_export)
+            fatal(peek(1).loc(), "cannot export a partial specialization");
         td->is_class = true;
         td->name = primary->name;
         pos_ += 2;
@@ -2404,7 +2414,8 @@ void Parser::template_decl(TemplateDef* pre) {
         if (class_qual_ns_ >= 0) td->ns = u32(class_qual_ns_);
         const Entry* e = class_qual_ns_ >= 0 ? lookup_in(td->ns, td->name) : lookup(td->name);
         if (e && e->kind == EntryKind::Template && static_cast<TemplateDef*>(e->p)->is_class
-            && static_cast<TemplateDef*>(e->p)->ns == td->ns
+            && (static_cast<TemplateDef*>(e->p)->ns == td->ns
+                || module_redeclaration_scope(e->ns, native_template_module(static_cast<TemplateDef*>(e->p)), loc))
             && (static_cast<TemplateDef*>(e->p)->runtime == td->runtime
                 || (fwd && in_user_std_ && !static_cast<TemplateDef*>(e->p)->class_fwd))) {
             TemplateDef* old = static_cast<TemplateDef*>(e->p);
@@ -2424,7 +2435,7 @@ void Parser::template_decl(TemplateDef* pre) {
         declare(td->name, EntryKind::Template, td, 0, loc);
         return;
     }
-    if (var_template_spec(td)) return;
+    if (var_template_spec(td, explicit_export)) return;
     if (member_var_template_def(td)) return;
     if (var_template_decl(td)) {
         if (lx_.sections && !in_runtime() && attrs_in(td->pos, SIZE_MAX).section)
@@ -3186,11 +3197,23 @@ void Parser::targ_key_rare(const TArg& a, String& k) {
             k += hex[c >> 4];
             k += hex[c & 15];
         }
+        if (auto it = union_images_.find(o); it != union_images_.end())
+            for (const auto& m : it->second) {
+                k += "#", k += std::to_string(m.offset), k += ".";
+                k += interner().name(m.owner->name), k += ".";
+                k += interner().name(m.name);
+            }
         for (const Var::Reloc& r : o->relocs) {
             k += ':', k += std::to_string(r.offset), k += ':', k += std::to_string(r.string_index);
             object_key(r.target);
             k += '+';
             k += std::to_string(r.addend);
+            for (u32 id = u32(r.member_path); id; id = member_paths_[id - 1].parent) {
+                const auto& step = member_paths_[id - 1];
+                k += "#", k += std::to_string(step.offset), k += ".";
+                k += interner().name(step.owner->sd->name), k += ".";
+                k += interner().name(step.name);
+            }
         }
         k += "}";
         return;
@@ -3433,6 +3456,11 @@ Vec<TArg> Parser::parse_template_arg_list(TemplateDef* td_in, const Vec<Template
         if (td_in && !td_in->params.empty()) v.reserve(td_in->params.size());
         do {
             TemplateDef* td = one ? td_in : overloads_agree_on_kind_at(v.size());
+            if (lex_options.reflection && is(Tok::LBrack) && peek(1).kind == Tok::Colon) {
+                Tok next = toks_[skip_group(toks_, pos_)].kind;
+                if (next == Tok::Comma || next == Tok::Gt || next == Tok::Shr || next == Tok::Ellipsis)
+                    fatal(peek().loc(), "a splice expression used as a template argument must be parenthesized");
+            }
             if (!one && (is(Tok::StrLit) || is(Tok::LBrace))
                 && (!td || (!td->is_class && !nttp_class_type(td, v.size())))) {
                 auto has_class = [&](TemplateDef* o) { return !o->is_class && nttp_class_type(o, v.size()); };
@@ -3686,7 +3714,8 @@ Vec<TArg> Parser::parse_template_arg_list(TemplateDef* td_in, const Vec<Template
                         if (!qual_converts(g->ty, pt))
                             fatal(e->loc, "conversion from '{}' to '{}' in a converted constant expression",
                                   Types::display(g->ty), Types::display(pt));
-                        g = nttp_global(pt, g->relocs[0].target, g->relocs[0].addend), g->nttp = true;
+                        const auto& r = g->relocs[0];
+                        g = nttp_global(pt, r.target, r.addend, r.member_path), g->nttp = true;
                     }
                     v.push_back({nullptr, 0, g});
                     v.back().ref = (g == e->var && !(g->nttp && !rp))
@@ -4445,11 +4474,11 @@ Type* Parser::guide_type(TemplateDef* g, const Vec<TArg>& bound, bool params) {
     return r;
 }
 
-Var* Parser::nttp_global(Type* ty, Var* to, i64 off) {
+Var* Parser::nttp_global(Type* ty, Var* to, i64 off, u64 path) {
     Var* g = new_var(interner().intern("__nttp" + std::to_string(nttp_counter_++)), ty);
     g->global = g->is_const = true;
     if (to) {
-        g->has_init = true, g->data.assign(target_ptr_size, 0), g->relocs.push_back({0, -1, to, off});
+        g->has_init = true, g->data.assign(target_ptr_size, 0), g->relocs.push_back({0, -1, to, off, path});
         prog_.globals.push_back(g);
     }
     return g;
@@ -4491,7 +4520,7 @@ Var* Parser::nttp_address_or_float_global(TemplateDef* td, usize i, Expr* e, usi
         && e->var->data.size() == target_ptr_size) {
         const Var::Reloc& r = e->var->relocs[0];
         if (!r.target) return e->var;
-        Var* g = nttp_global(Types::unqual(e->ty), r.target, r.addend);
+        Var* g = nttp_global(Types::unqual(e->ty), r.target, r.addend, r.member_path);
         g->nttp = true;
         return g;
     }
@@ -4499,7 +4528,8 @@ Var* Parser::nttp_address_or_float_global(TemplateDef* td, usize i, Expr* e, usi
     bool addr = e->kind == ExprKind::AddrOf || (e->ty->kind == TypeKind::Array && decl != '&');
     if (e->kind == ExprKind::Var && e->var->global && e->var->ty->kind == TypeKind::Ref && e->ty->is_ptr()
         && e->var->relocs.size() == 1) {
-        Var* g = nttp_global(e->ty, e->var->relocs[0].target, e->var->relocs[0].addend);
+        const auto& r = e->var->relocs[0];
+        Var* g = nttp_global(e->ty, r.target, r.addend, r.member_path);
         g->nttp = true;
         return g;
     }
@@ -4515,7 +4545,7 @@ Var* Parser::nttp_address_or_float_global(TemplateDef* td, usize i, Expr* e, usi
         && unqual(sub.var->ty) == unqual(e->ty))
         return sub.var;
     if (sub.kind == ConstVal::Sym && sub.var && sub.var->global) {
-        Var* g = nttp_global(decl == '&' ? ref(e->ty) : Types::unqual(e->ty), sub.var, sub.i);
+        Var* g = nttp_global(decl == '&' ? ref(e->ty) : Types::unqual(e->ty), sub.var, sub.i, sub.member_path);
         g->nttp = decl != '&';
         return g;
     }
@@ -4553,7 +4583,8 @@ static bool structural(const Type* t) {
 
 bool Parser::const_copy_into(Var* g, Expr* init, Expr* c) {
     Var* src = init->kind == ExprKind::Var ? init->var : nullptr;
-    if (!src || !src->global || !src->const_agg || !src->has_init || !src->relocs.empty() || src->data.size() != src->ty->size)
+    if (!src || !src->global || !src->const_agg || !src->has_init || !src->relocs.empty() || src->data.size() != src->ty->size
+        || union_images_.contains(src))
         return const_eval_into(g, c, g->data);
     Type* tys[2] = {g->ty, init->ty};
     String key(reinterpret_cast<const char*>(tys), sizeof tys);
@@ -4605,7 +4636,38 @@ Var* Parser::intern_nttp_object(Var* g) {
     {
         const void* id = ty->is_class() ? static_cast<const void*>(ty->sd) : Types::unqual(ty);
         String key(reinterpret_cast<const char*>(&id), sizeof id);
+        auto members = union_images_.find(g);
+        if (members != union_images_.end()) {
+            auto& image = members->second;
+            std::sort(image.begin(), image.end(), [](const UnionMember& a, const UnionMember& b) {
+                if (a.offset != b.offset) return a.offset < b.offset;
+                if (a.owner->def_pos != b.owner->def_pos) return a.owner->def_pos < b.owner->def_pos;
+                return a.name < b.name;
+            });
+            // A smaller member may follow a larger one. Bytes remaining
+            // outside the active subobject cannot affect template identity.
+            for (const auto& m : image)
+                for (const auto& f : m.owner->fields) {
+                    if (f.name != m.name || u64(m.offset) + m.size > g->data.size()) continue;
+                    auto* bytes = g->data.data() + m.offset;
+                    if (f.bit_width && !f.bit_offset && f.bit_width < u64(m.size) * 8) {
+                        u32 n = f.bit_width / 8;
+                        bytes[n] &= u8((1u << (f.bit_width % 8)) - 1);
+                        std::memset(bytes + n + 1, 0, m.size - n - 1);
+                    } else if (f.ty->size < m.size) {
+                        std::memset(bytes + f.ty->size, 0, m.size - f.ty->size);
+                    }
+                }
+        }
         key.append(reinterpret_cast<const char*>(g->data.data()), g->data.size());
+        usize count = members == union_images_.end() ? 0 : members->second.size();
+        key.append(reinterpret_cast<const char*>(&count), sizeof count);
+        if (count)
+            for (const auto& m : members->second) {
+                key.append(reinterpret_cast<const char*>(&m.owner), sizeof m.owner);
+                key.append(reinterpret_cast<const char*>(&m.offset), sizeof m.offset);
+                key.append(reinterpret_cast<const char*>(&m.name), sizeof m.name);
+            }
         key.append(reinterpret_cast<const char*>(g->relocs.data()), g->relocs.size() * sizeof(Var::Reloc));
         Var*& same = nttp_objects_[key];
         if (same) return same;
@@ -6421,6 +6483,7 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
             pop_scope();
             pop_scope();
             restore(s);
+            if (meta_info_) note_local_args(f, args);
             return f;
         };
         auto no_candidate = [&] {
@@ -6605,6 +6668,7 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
     f->inst_of = td;
     pop_scope();
     restore(s);
+    if (meta_info_) note_local_args(f, args);
     return f;
 }
 
@@ -9302,6 +9366,204 @@ bool Parser::heads_another_spec(const TemplateDef* m, usize q, const TemplateDef
     return !same_head(m, own, 0) && (other(ct) || any_of(ct->partials, other));
 }
 
+bool Parser::native_instantiation(bool declaration) {
+    usize start = pos_, from = start + (declaration ? 2 : 1);
+    bool cls = toks_[from].kind == Tok::KwClass || toks_[from].kind == Tok::KwStruct;
+    bool member = false;
+    usize name = from;
+    for (; toks_[name].kind != Tok::Eof && toks_[name].kind != Tok::Semi; ++name) {
+        if (toks_[name].kind == Tok::LParen) return false;
+        if (toks_[name].kind != Tok::Ident) continue;
+        if (toks_[name+1].kind == Tok::LParen && !cls) break;
+        if (toks_[name+1].kind == Tok::Lt) {
+            usize end = angle_end(name+1);
+            if (!end) return false;
+            if (toks_[end].kind == Tok::Semi || toks_[end].kind == Tok::LParen) break;
+            if (!cls && toks_[end].kind == Tok::ColonColon) {
+                usize id = end + 1 + (toks_[end+1].kind == Tok::Tilde);
+                if (toks_[id].kind == Tok::Ident && (toks_[id].sym == S_operator
+                    || toks_[id+1].kind == Tok::Semi || toks_[id+1].kind == Tok::LParen)) {
+                    member = true;
+                    break;
+                }
+            }
+            name = end-1;
+        }
+    }
+    if (toks_[name].kind != Tok::Ident) return false;
+    usize first = name;
+    while (first >= from+2 && toks_[first-1].kind == Tok::ColonColon && toks_[first-2].kind == Tok::Ident) first -= 2;
+    int q = -1;
+    for (usize i = first; i < name; i += 2) {
+        const Entry* e = q < 0 ? lookup(toks_[i].sym) : lookup_in(q, toks_[i].sym);
+        if (!e || e->kind != EntryKind::Namespace) return false;
+        q = int(e->value);
+    }
+    const Entry* e = q < 0 ? lookup(toks_[name].sym) : lookup_in(q, toks_[name].sym);
+    if (!e || e->kind != EntryKind::Template) return false;
+    TemplateDef* td = static_cast<TemplateDef*>(e->p);
+    if (td->runtime || native_template_module(td).empty() || td->is_class != (cls || member) || td->is_alias) return false;
+    SrcLoc loc = toks_[name].loc();
+    bool define = !declaration && !parse_setup.native_module_imported(loc);
+    Type* written = nullptr;
+    if (!cls && !member) {
+        pos_ = from;
+        DeclSpec ds = decl_spec();
+        u32 sym = 0;
+        Vec<Var*> params;
+        Override skip(skip_decl_t_args_, true);
+        Override scope(qual_class_, static_cast<Type*>(nullptr));
+        written = declarator(ds, &sym, &params);
+        if (sym != td->name || qual_class_ || !is(Tok::Semi) || td->is_var == (written->kind == TypeKind::Func))
+            fatal(loc, "invalid explicit instantiation of '{}'", interner().name(td->name));
+    }
+    auto data = [&](Var* g) {
+        // A plain extern declaration has no initializer or storage to
+        // instantiate. Only a suppressed definition may be re-enabled.
+        if (g->undefined && !native_instance_data_.contains(g)) {
+            if (define) fatal(loc, "explicit instantiation requires a variable definition");
+            return;
+        }
+        auto [it, fresh] = native_instance_data_.try_emplace(g, define);
+        if (!fresh && it->second) fatal(loc, "duplicate explicit instantiation of '{}'", interner().name(td->name));
+        it->second = define;
+        g->referenced = true;
+        g->undefined = !define;
+        g->native_inline_local = define;
+        if (g->tls) g->tls_undef = !define && (!constinit_vars_.contains(g) || destroy_runs_code(g->ty));
+    };
+    auto function = [&](Func* f) {
+        if (!f || f->implicit || f->defaulted || f->req_unsat || !deferred_constraint_holds(f)) return;
+        auto [it, fresh] = native_instance_funcs_.try_emplace(f, define);
+        if (!fresh && it->second) fatal(loc, "duplicate explicit instantiation of '{}'", interner().name(td->name));
+        it->second = define;
+        if (fresh) {
+            String symbol = native_template_scope(f, loc);
+            if (symbol.empty()) fatal(loc, "--native-object: cannot encode explicit instantiation");
+            prog_.native_cxx_names.emplace(f, std::move(symbol));
+        }
+        if (define) {
+            if (f->is_ctor || f->method == S_dtor)
+                prog_.native_cxx_base_names.emplace(f, native_template_scope(f, loc, true));
+            use(f);
+        }
+    };
+    pos_ = name+1;
+    Vec<TArg> supplied;
+    if (is(Tok::Lt)) supplied = parse_template_arg_list(td);
+    if (written && !td->is_var) {
+        if (td->next) {
+            TemplateDef* match = nullptr;
+            for (TemplateDef* cand = td; cand; cand = cand->next) {
+                if (cand->is_class || cand->is_var || supplied.size() > cand->params.size()) continue;
+                Vec<TArg> got = supplied;
+                signature_pattern(cand);
+                deduce_spec_rest(cand, got, written);
+                if (!spec_sig_matches(cand, got, written) || !check_constraints(cand, got)) continue;
+                if (match && match->def != cand && cand->def != match)
+                    fatal(loc, "ambiguous explicit instantiation");
+                match = cand;
+            }
+            if (!match) fatal(loc, "explicit instantiation does not match any function template");
+            td = match;
+        }
+        deduce_spec_rest(td, supplied, written);
+    }
+    Vec<TArg> args = template_args(td, supplied);
+    if (cls || member) {
+        Override instantiate(explicit_inst_, cls);
+        Type* t = instantiate_class(td, args);
+        complete_lazy(t);
+        if (!t->sd || !t->sd->complete) fatal(loc, "explicit instantiation requires a class definition");
+        // A non-virtual base needs no VTT argument. Require the complete
+        // hierarchy to use ordinary, naturally aligned subobjects.
+        auto natural = [&](auto& self, Type* cls) -> bool {
+            const StructDef& sd = *cls->sd;
+            if (!sd.complete || sd.polymorphic || sd.packed_layout || sd.pragma_pack || sd.lib_base || sd.is_union
+                || !sd.unnamed_bits.empty() || !sd.vbases.empty()) return false;
+            u32 align = 1;
+            for (const BaseSpec& b : sd.bases) {
+                if (b.is_virtual || !self(self, b.ty) || b.offset % b.ty->align) return false;
+                align = max(align, b.ty->align);
+            }
+            for (const Field& f : sd.fields) {
+                if (f.bit_width || f.no_unique || f.in_union || f.anon_of || f.align || f.packed_align) return false;
+                Type* elem = f.ty->elem();
+                if (elem->mem_of || (!elem->is_arith() && !elem->is_ptr() && !native_aggregate_type(elem))) return false;
+                align = max(align, f.ty->align);
+            }
+            return cls->align == align && align <= 8;
+        };
+        if (t->sd->polymorphic || t->sd->packed_layout || t->sd->pragma_pack
+            || (!t->sd->bases.empty() && !natural(natural, t)))
+            fatal(loc, "--native-object: unsupported explicit class instantiation layout");
+        if (member) {
+            expect(Tok::ColonColon);
+            bool dtor = accept(Tok::Tilde);
+            Type* conversion = nullptr;
+            u32 id = out_of_line_name(conversion);
+            bool ctor = !dtor && id == td->name;
+            if (dtor && id != td->name) fatal(loc, "invalid explicit instantiation of a destructor");
+            if ((ctor || dtor || conversion) != (first == from)) fatal(loc, "invalid explicit instantiation return type");
+            usize suffix = pos_;
+            pos_ = from;
+            bool inl = false;
+            Type* ret = conversion ? conversion : out_of_line_return(first, inl);
+            if (inl || pos_ != first) fatal(loc, "invalid explicit instantiation return type");
+            pos_ = suffix;
+            if (is(Tok::Semi)) {
+                for (auto [sym, g] : t->sd->statics)
+                    if (sym == id && same_type(ret, g->ty) && native_template_statics_.contains(g)) {
+                        data(g);
+                        next();
+                        return true;
+                    }
+            } else {
+                Vec<Var*> params;
+                Override scope(cur_class_, t);
+                Type* sig = declarator(ret, nullptr, &params);
+                if (sig->kind == TypeKind::Func)
+                    for (Func* m : t->sd->methods)
+                        if (m->cls == t && !m->tmpl_inst && !m->implicit && !m->defaulted
+                            && (ctor ? m->is_ctor : m->method == (dtor ? S_dtor : id))
+                            && same_visible_params(m, sig) && same_type(m->ty->base, sig->base)
+                            && same_object_param(m) && deferred_constraint_holds(m)) {
+                            if (define && !m->body && !m->lazy && !attach_out_of_line(m)) break;
+                            function(m);
+                            expect(Tok::Semi);
+                            return true;
+                        }
+            }
+            fatal(loc, "explicit instantiation does not match a defined class template member");
+        }
+        if (native_instance_classes_.contains(t)) fatal(loc, "duplicate explicit instantiation of class");
+        if (define) native_instance_classes_.insert(t);
+        for (auto [id, g] : t->sd->statics)
+            if (native_template_statics_.contains(g) && (native_instance_data_.contains(g) || !g->undefined)) data(g);
+        for (Func* m : t->sd->methods)
+            if (m->cls == t && !m->tmpl_inst && !m->implicit && !m->defaulted
+                && (!define || m->body || m->lazy || attach_out_of_line(m))) function(m);
+    } else if (td->is_var) {
+        Override in_init(fn_, global_init_func());
+        Expr* ref = var_template_ref(td, loc, &args);
+        ref = comma_last(ref);
+        if (ref && ref == vtmpl_const_expr_ && native_vtmpl_const_.contains(vtmpl_const_key_))
+            ref = vtmpl_object(ref, loc);
+        if (!ref || ref->kind != ExprKind::Var || !same_type(written, ref->var->ty))
+            fatal(loc, "explicit instantiation does not match the variable template");
+        if (define && !td->var_init) fatal(loc, "explicit instantiation requires a definition");
+        data(ref->var);
+    } else {
+        Func* f = instantiate_func(td, args);
+        if (!f || !is(Tok::LParen) || !same_visible_params(f, written) || !same_type(f->ty->base, written->base))
+            fatal(loc, "explicit instantiation does not match the function template");
+        while (!is(Tok::Semi) && !is(Tok::Eof)) next();
+        function(f);
+    }
+    expect(Tok::Semi);
+    return true;
+}
+
 void Parser::define_static_members(Type* inst, const TemplateDef* only, const Type* in_member) {
     TemplateDef* td = inst->sd->tmpl;
     for (TemplateDef* m : td->members) {
@@ -9348,7 +9610,7 @@ void Parser::define_static_members(Type* inst, const TemplateDef* only, const Ty
             pos_ = is(Tok::RParen) ? pos_ + 1 : closer(pos_) + 1;
         note_section(g, m->pos, pos_);
         if (native_template_statics_.contains(g)) {
-            g->undefined = false;
+            g->undefined = g->tls_undef = false;
             native_inline_storage(g, g->loc);
         }
         static_member_definition(g, g->loc, implicit_instance(inst->sd));
@@ -11206,7 +11468,15 @@ int Parser::pack_index(usize size) {
     expect(Tok::LBrack);
     Override gt(no_gt_, false);
     Override ice(ice_, true);
-    i64 i = const_int(conditional());
+    Expr* index = conditional();
+    if (index->ty->is_class())
+        if (Func* convert = unambiguous_conversion(index, ulong_type, false)) {
+            check_func_access(index->ty, convert, loc);
+            index = conversion_call(convert, index, loc);
+        }
+    if (!index->ty->is_integer() || scoped_enum(index->ty))
+        fatal(loc, "pack index must be a converted constant expression of type size_t");
+    i64 i = const_int(index);
     expect(Tok::RBrack);
     if (i < 0 || usize(i) >= size) fatal(loc, "pack index {} is out of bounds for a pack of size {}", i, size);
     return int(i);

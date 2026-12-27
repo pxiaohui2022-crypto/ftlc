@@ -954,6 +954,21 @@ struct source_location {
   constexpr unsigned line() const noexcept { return __line; }
   constexpr unsigned column() const noexcept { return __col; }
 };
+//@section meta
+// Message storage belongs to the constant evaluator. Both encodings use UTF-8
+// on this target. Keep a length as the message may contain embedded NULs.
+class __ftl_meta_exception : public exception {
+  const char* __text;
+  const char8_t* __utf8;
+  size_t __length;
+  unsigned long __origin;
+  source_location __site;
+ public:
+  __ftl_meta_exception() = delete;
+  constexpr const char* what() const noexcept override { return __text; }
+  constexpr u8string_view u8what() const noexcept { return u8string_view(__utf8, __length); }
+  constexpr source_location where() const noexcept { return __site; }
+};
 //@section contracts
 namespace contracts {
 enum class assertion_kind : unsigned short { pre = 1, post = 2, assert = 3 };

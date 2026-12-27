@@ -40,6 +40,10 @@ Expr* Parser::int_lit(i64 v, Type* ty, SrcLoc loc) {
         if (ty && ty->kind == TypeKind::Ptr) v = u32(v);
     Expr* e = mk(ExprKind::Int, ty, loc);
     e->ival = v;
+    if (!v && ty && ty->native_pmf()) {
+        if (!native_pmf_null_) native_pmf_null_ = new_global("__ftl_null_pmf", array(long_type, 2));
+        e->pmf_image = native_pmf_null_;
+    }
     return e;
 }
 
@@ -57,7 +61,9 @@ Expr* Parser::vph_lit(i64 v, u8 vph, SrcLoc loc) {
 }
 
 Expr* Parser::folded_const(Var* v, SrcLoc loc) {
+    if (unref(v->ty)->native_pmf() && !v->global) return use_var(v, loc);
     Expr* e = int_lit(v->const_value, unref(v->ty), loc);
+    if (e->ty->native_pmf()) e->pmf_image = v;
     e->var = v;
     return e;
 }
@@ -370,14 +376,15 @@ Expr* Parser::immediate_construct(Type* cls, Expr* obj, Expr* c, const Vec<Expr*
         }
         return c;
     }
-    Var* g = constant_object(cls, std::move(img), std::move(relocs), loc);
+    Var* g = constant_object(cls, std::move(img), std::move(relocs), loc, v);
     return cast(bin(ExprKind::Assign, cls, obj, var_ref(g, loc)), void_type);
 }
 
-Var* Parser::constant_object(Type* t, Vec<u8> img, Vec<Var::Reloc> relocs, SrcLoc loc) {
+Var* Parser::constant_object(Type* t, Vec<u8> img, Vec<Var::Reloc> relocs, SrcLoc loc, Var* source) {
     Var* g = new_global("__ftl_cxl" + std::to_string(constexpr_images_++), t);
     g->data = std::move(img);
     g->relocs = std::move(relocs);
+    if (source && union_images_.contains(source)) union_images_[g] = union_images_[source];
     g->has_init = true;
     g->const_agg = g->is_const = true;
     g->ro_image = true;
@@ -429,11 +436,19 @@ Expr* Parser::immediate_call(Expr* e) {
         }
     } else if (Vec<u8> img; t->is_class() && t->sd && t->is_aggregate() && !t->sd->polymorphic
                && t->sd->vbases.empty() && !e->args().empty()) {
-        if (Vec<Var::Reloc> relocs; const_eval_data(e, t, img, &relocs)) {
+        UnionImage active;
+        if (Vec<Var::Reloc> relocs; const_eval_data(e, t, img, &relocs, &active)) {
             Var* g = constant_object(t, std::move(img), std::move(relocs), e->loc);
+            if (!active.empty()) union_images_[g] = std::move(active);
             Expr* res = un(ExprKind::Deref, t, e->args()[0]);
             return cast(bin(ExprKind::Assign, t, res, var_ref(g, e->loc)), void_type);
         }
+    } else if (t->kind == TypeKind::Void && lex_options.cxx26) {
+        // Discarding a result does not suppress immediate invocation. There
+        // must be no runtime call left, even when an exception was caught.
+        i64 v;
+        if (const_eval(comma(e, int_lit(0, int_type, e->loc)), &v))
+            return cast(int_lit(0, int_type, e->loc), void_type);
     } else if (t->kind == TypeKind::Void && !contracts_.empty()) {
         if (i64 v; const_eval(comma(e, int_lit(0, int_type, e->loc)), &v) || !ce_hard_) return e;
     } else if (!strict || !t->is_aggregate() || const_eval_data(e, t, img)) {
@@ -1943,6 +1958,23 @@ Expr* Parser::binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
             fatal(loc, "comparison between distinct pointer types '{}' and '{}' lacks a cast",
                   Types::display(lt), Types::display(rt));
         }
+        if (lt->native_pmf() || rt->native_pmf()) {
+            if (op != ExprKind::Eq && op != ExprKind::Ne) return soft_bad_operands(op, l, r, loc);
+            auto null_literal = [](Expr* x) {
+                return Types::unqual(x->ty) == nullptr_type
+                    || (x->kind == ExprKind::Int && x->ty->is_integer() && !x->ival);
+            };
+            if ((!lt->native_pmf() && !null_literal(l)) || (!rt->native_pmf() && !null_literal(r)))
+                return soft_bad_operands(op, l, r, loc);
+            if (lt->native_pmf() && rt->native_pmf() && lt->mem_of->sd != rt->mem_of->sd) {
+                if (is_base_of(lt->mem_of, rt->mem_of, nullptr)) l = cast(l, rt);
+                else if (is_base_of(rt->mem_of, lt->mem_of, nullptr)) r = cast(r, lt);
+                else return soft_bad_operands(op, l, r, loc);
+            }
+            if (!l->ty->native_pmf()) l = cast(l, r->ty);
+            if (!r->ty->native_pmf()) r = cast(r, l->ty);
+            return bin(op, cmp_type(), l, r);
+        }
         if ((lt->is_ptr() || rt->is_ptr()) && l->kind == ExprKind::Int && r->kind == ExprKind::Int)
             return fold(bin(op, cmp_type(), int_lit(l->ival, ulong_type, l->loc), int_lit(r->ival, ulong_type, r->loc)));
         if (lt->is_ptr() || rt->is_ptr())
@@ -3018,6 +3050,8 @@ Expr* Parser::index(Expr* base, Expr* idx, SrcLoc loc) {
 
 Expr* Parser::member(Expr* base, const Field& f, u32 off) {
     Expr* e = member(base, off, f.ty);
+    if (lex_options.reflection && f.name && (tracks_union(base->ty) || f.is_mutable))
+        tracked_members_[e] = {f.name, f.is_mutable};
     if (cxx()) {
         u8 cv = u8((base->ty->cv & (f.is_mutable ? Type::cv_volatile : Type::cv_const | Type::cv_volatile))
                                 | (f.is_const ? Type::cv_const : 0) | (f.is_volatile ? Type::cv_volatile : 0));

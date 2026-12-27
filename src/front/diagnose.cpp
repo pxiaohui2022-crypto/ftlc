@@ -527,7 +527,7 @@ void Parser::elem_copy_error(Type* cls) {
     fatal(at, "call to deleted {} of '{}'", u.construct ? "copy constructor" : "copy assignment operator", c);
 }
 
-static const char* std_header_of(StringView name, Suggester* all = nullptr) {
+const char* Parser::std_header_of(StringView name, Suggester* all) {
     //@names-reported
     static const char* const table[][2] = {
         {"vector", "vector"}, {"string", "string"}, {"to_string", "string"}, {"stoi", "string"}, {"stol", "string"},

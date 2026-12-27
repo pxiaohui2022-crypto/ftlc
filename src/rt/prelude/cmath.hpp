@@ -34,9 +34,12 @@ __FTL_MATH1(exp) __FTL_MATH1(exp2) __FTL_MATH1(expm1) __FTL_MATH1(log) __FTL_MAT
 __FTL_MATH1(log1p) __FTL_MATH1(cbrt) __FTL_MATH1D(floor) __FTL_MATH1D(ceil) __FTL_MATH1D(round) __FTL_MATH1D(trunc)
 __FTL_MATH1D(rint) __FTL_MATH1D(nearbyint) __FTL_MATH1(erf) __FTL_MATH1(erfc) __FTL_MATH1(tgamma) __FTL_MATH1(lgamma)
 __FTL_MATH1D(logb)
-inline float sqrt(float x) { return sqrtf(x); }
-inline float fabs(float x) { return fabsf(x); }
-inline double fabs(double x) { return fabs(x); }
+__FTL_MATH1(sqrt) __FTL_MATH1(fabs)
+// The integral overload participates in lookup inside this definition too.
+// Clear the sign bit directly, preserving NaN payloads and producing +0.
+inline double fabs(double x) {
+  return __builtin_bit_cast(double, __builtin_bit_cast(unsigned long long, x) & 0x7fffffffffffffffULL);
+}
 inline double abs(double x) { return fabs(x); }
 inline float abs(float x) { return fabsf(x); }
 inline int abs(int x) { return x < 0 ? -x : x; }

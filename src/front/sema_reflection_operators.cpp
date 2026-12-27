@@ -57,7 +57,7 @@ Expr* Parser::meta_operator_value(StringView name, SrcLoc loc, bool reflect) {
 }
 
 Expr* Parser::meta_operator_symbol(i64 value, bool utf8, SrcLoc loc) {
-    if (value < 1 || u64(value) > std::size(meta_ops)) fatal(loc, "invalid std::meta::operators value");
+    if (value < 1 || u64(value) > std::size(meta_ops)) return meta_failure(loc, "invalid std::meta::operators value");
     Expr* text = str_literal(meta_ops[usize(value - 1)].symbol, loc);
     if (utf8) text->ty = Types::array(char8_type, text->ty->count);
     return text;
@@ -77,7 +77,7 @@ Expr* Parser::meta_operator_of(MetaEntity m, SrcLoc loc) {
             ++value;
         }
     }
-    fatal(loc, "operator_of requires an operator function or operator function template");
+    return meta_failure(loc, "operator_of requires an operator function or operator function template");
 }
 
 Expr* Parser::reflect_free_operator(int ns, usize last, SrcLoc loc) {
@@ -92,6 +92,7 @@ Expr* Parser::reflect_free_operator(int ns, usize last, SrcLoc loc) {
     if (entry && entry->kind == EntryKind::Template) {
         TemplateDef* td = static_cast<TemplateDef*>(entry->p);
         if (td->next || td->plain) fatal(loc, "cannot reflect an unresolved overload set");
+        if (is(Tok::Lt)) return reflect_nonclass_specialization(td, parse_template_arg_list(td), loc);
         return reflect_entity({MetaKind::Template, void_type, 0, td}, loc);
     }
     fatal(loc, "no matching operator declaration");

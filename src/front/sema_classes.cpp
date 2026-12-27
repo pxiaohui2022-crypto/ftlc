@@ -209,13 +209,14 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc, Vec<TArg>* given, bo
     u32 obj_align = 0;
     String native;
     bool internal = td->is_static && !td->owner && !native_template_module(td).empty();
-    bool strong = false, imported = false;
+    bool strong = false, imported = false, tls = false;
     usize init_mark = 0;
     if (parse_setup.native_module_at && !td->runtime && !in_pattern_ && !any_dependent(targs))
         if (String raw = native_template_id(td, targs, loc); !raw.empty()) native = native_template_symbol(raw, loc);
     auto new_object = [&](Type* t) {
         Var* g = new_global("__vtmpl" + std::to_string(var_tmpl_objects_.size()), t);
         g->loc = loc;
+        g->tls = tls;
         g->align = u16(max<u32>(g->align, obj_align));
         if (strong) {
             prog_.native_data[g] = native;
@@ -291,7 +292,11 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc, Vec<TArg>* given, bo
     auto done = [&](Var* g) {
         pop_scope();
         restore(st);
-        if (imported) global_init_->body->list().resize(native_init_start(init_mark));
+        if (imported) {
+            global_init_->body->list().resize(native_init_start(init_mark));
+            if (tls) g->tls_undef = !constinit_vars_.contains(g) || destroy_runs_code(g->ty);
+        } else if (strong && tls && global_init_->body->list().size() > native_init_start(init_mark))
+            native_tls_definition(g, native_init_start(init_mark));
         if (vtmpl_any_extern_ && !g->undefined)
             if (auto it = var_tmpl_objects_.find(tkey("extern:")); it != var_tmpl_objects_.end() && it->second->undefined) {
                 Var* ev = it->second;
@@ -299,7 +304,7 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc, Vec<TArg>* given, bo
                 std::erase(prog_.globals, ev);
                 prog_.global_aliases.push_back(ev);
             }
-        return g->tls_dyn ? use_var(g, loc) : var_ref(g, loc);
+        return g->tls_dyn || g->tls_undef ? use_var(g, loc) : var_ref(g, loc);
     };
     push_floor_scope();
     no_gt_ = false;
@@ -312,8 +317,9 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc, Vec<TArg>* given, bo
     bind_template_params(b);
     pos_ = td == primary ? decl_pos : td->pos;
     auto vds = decl_spec();
-    if (lex_options.native_object && vds.is_tls && !in_runtime())
-        fatal(loc, "--native-object: TLS variable templates are unsupported");
+    tls = lex_options.native_object && vds.is_tls && !in_runtime();
+    if (tls && native.empty())
+        fatal(loc, "--native-object: unsupported TLS variable template linkage");
     Type* vt = vds.ty;
     obj_align = vds.align;
     bool deduced = vds.is_auto && !is(Tok::Star);
@@ -340,6 +346,7 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc, Vec<TArg>* given, bo
         vcv = 0;
     }
     bool ref_decl = is(Tok::Amp) || is(Tok::AmpAmp);
+    if (tls && ref_decl) fatal(loc, "--native-object: unsupported reference TLS variable template");
     bool rref_decl = is(Tok::AmpAmp);
     if (declaration_only) {
         // Substitution checks the declaration, without evaluating a variable
@@ -354,6 +361,8 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc, Vec<TArg>* given, bo
         Var*& g = var_tmpl_objects_[tkey("extern:")];
         if (!g) {
             g = new_object(Types::unqual(vt)), g->name = primary->name, g->undefined = vtmpl_any_extern_ = true;
+            g->native_inline_local = false;
+            g->tls_undef = tls && (!vds.is_constinit || destroy_runs_code(g->ty));
             for (usize k = pos_; k-- > td->pos;)
                 if (toks_[k].kind == Tok::Ident && toks_[k].sym == primary->name) {
                     g->loc = toks_[k].loc();
@@ -390,6 +399,7 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc, Vec<TArg>* given, bo
         ~InitRedirect() { slot = saved, vt = sv_vt; }
     } redirect{global_init_, global_init_, in_vtmpl_, exchange(in_vtmpl_, true)};
     if (vds.is_tls && cxx() && !in_runtime()) global_init_ = tls_lazy_func(loc);
+    if (strong && tls) init_mark = global_init_->body->list().size();
     if (is(Tok::Ident) && (peek().sym == sym_load_ || peek().sym == sym_load_lax_) && !any_dep) {
         --pos_;
         Var*& g = var_tmpl_objects_[tkey("load:")];
@@ -519,6 +529,7 @@ parse_init:
             g->ty = Types::qual(g->ty, Type::cv_const);
             g->is_const = true;
         }
+        Override strict(ce_strict_, ce_strict_ || tls);
         if (!g->ty->is_owning() && const_eval_into(g, c, g->data)) {
             g->has_init = true;
             g->const_agg = g->is_const = !mutable_var
@@ -584,7 +595,7 @@ parse_init:
     if (is_const) {
         vtmpl_const_expr_ = r;
         if (!any_dep) vtmpl_const_key_ = memo ? memo_key : tkey("");
-        if (!native.empty()) native_vtmpl_const_.try_emplace(vtmpl_const_key_, std::move(native));
+        if (!native.empty()) native_vtmpl_const_.try_emplace(vtmpl_const_key_, std::move(native), tls);
     }
     return r;
 }
@@ -602,7 +613,8 @@ Expr* Parser::vtmpl_object(Expr* e, SrcLoc loc) {
         v->has_init = v->is_const = v->const_agg = v->ro_image = true;
         if (auto it = native_vtmpl_const_.find(vtmpl_const_key_); it != native_vtmpl_const_.end()) {
             native_inline_storage(v, loc);
-            prog_.native_data[v] = it->second;
+            prog_.native_data[v] = it->second.first;
+            v->tls = it->second.second;
         }
         g = v;
     }
@@ -2326,6 +2338,7 @@ Type* Parser::class_body(Type* st, u32 name) {
             for (usize i = mark_statics; i < sd->statics.size(); ++i) {
                 MetaEntity m{MetaKind::Variable, st};
                 m.variable = sd->statics[i].second;
+                meta_object_scopes_[m.variable] = st;
                 order.push_back(m);
             }
             for (usize i = mark_methods; i < sd->methods.size(); ++i)
@@ -2333,8 +2346,10 @@ Type* Parser::class_body(Type* st, u32 name) {
             for (usize i = mark_tmpls; i < sd->member_templates.size(); ++i)
                 if (!friend_tmpls_.contains(sd->member_templates[i]))
                     order.push_back({MetaKind::Template, void_type, 0, sd->member_templates[i]});
-            for (usize i = mark_ntmpls; i < sd->nested_templates.size(); ++i)
+            for (usize i = mark_ntmpls; i < sd->nested_templates.size(); ++i) {
+                sd->nested_templates[i].second->access = acc;
                 order.push_back({MetaKind::Template, void_type, 0, sd->nested_templates[i].second});
+            }
             meta_mark = order.size();
         }
         if (acc && sd->user_class) {
@@ -2374,7 +2389,7 @@ Type* Parser::class_body(Type* st, u32 name) {
             }
         }
         if (accept(Tok::Semi)) continue;
-        if (lex_options.native_omp && omp_threadprivate(sd)) continue;
+        if (lex_options.native_omp && (omp_threadprivate(sd) || omp_target_declaration(sd))) continue;
         if (pos_ < user_start_ && lib_attr_ahead()) {
             lib_fn_attributes();
             continue;
@@ -2615,12 +2630,15 @@ Type* Parser::class_body(Type* st, u32 name) {
                 }
             }
             if (peek().kind == Tok::Ident && peek(1).kind == Tok::Assign) {
+                SrcLoc alias_site = peek().loc();
                 u32 n = next().sym;
                 next();
                 decl_types_lazy_ = (sd->tmpl || sd->spec_of || in_inst) && !in_runtime();
                 Type* t = alias_type();
                 decl_types_lazy_ = false;
                 sd->add_nested(n, t);
+                if (lex_options.reflection && sd->user_class)
+                    if (auto item = nested_entity(st, n, t); item.index) meta_alias_sites_[item.index] = alias_site;
                 declare(n, EntryKind::Type, t, 0, {});
             }
             while (!accept(Tok::Semi)) next();
@@ -2725,11 +2743,15 @@ Type* Parser::class_body(Type* st, u32 name) {
             enum_owner_ = nullptr;
             for (;;) {
                 u32 n;
+                usize alias_start = pos_;
                 Type* t = declarator(base, &n, nullptr);
                 if (cxx() && tds.align && tds.align != t->align && t->kind != TypeKind::Void && t->kind != TypeKind::Func)
                     t = aligned_type(t, tds.align);
                 t = typedef_type(t);
                 sd->add_nested(n, t);
+                if (lex_options.reflection && sd->user_class)
+                    if (auto item = nested_entity(st, n, t); item.index)
+                        meta_alias_sites_[item.index] = meta_name_site(n, alias_start, pos_);
                 declare(n, EntryKind::Type, t, 0, {});
                 if (!accept(Tok::Comma)) break;
             }
@@ -3090,8 +3112,12 @@ Type* Parser::class_body(Type* st, u32 name) {
                     if (deferred_rp && f) f->req_pos = u32(deferred_rp), deferred_constraints_[f] = {deferred_rp, params, 0, st};
                     declaration_attrs(f, member_from);
                     add_friend(sd, fname);
+                    bool attached = module_scope(cur_ns_) || native_class_modules_.contains(sd);
+                    if (f && attached) module_friends_[f].push_back(sd);
                     if (prog_.funcs.size() > known) f->hidden_in = st;
-                    else if (f && f->hidden_in && f->hidden_in != st) f->hidden_in = nullptr;
+                    // A second friend declaration adds an associated class,
+                    // not an ordinary namespace-scope declaration.
+                    else if (f && f->hidden_in && f->hidden_in != st && !attached) f->hidden_in = nullptr;
                     if (nx_at && prog_.funcs.size() > known) defer_nx(f, st, nx_at, params);
                     cur_ns_ = sv_ns;
                     force_global_ = sv;
@@ -3139,9 +3165,10 @@ Type* Parser::class_body(Type* st, u32 name) {
             if (is_static || ds.is_static) {
                 Override tls(ds.is_tls, ds.is_tls || (lex_options.native_omp && omp_tls_declaration(fname)));
                 bool native_tls = lex_options.native_object && ds.is_tls && !in_runtime();
-                if (native_tls && (is_inline || ds.is_inline || ds.is_constexpr || is_constexpr
-                    || ft->kind == TypeKind::Ref || sd->local_class))
-                    fatal(dloc, "--native-object: unsupported inline, local or reference TLS member");
+                bool inline_tls = native_tls && (is_inline || ds.is_inline || ds.is_constexpr || is_constexpr);
+                if (native_tls && (ft->kind == TypeKind::Ref || sd->local_class
+                    || (inline_tls && sd->tmpl && !native_class_modules_.contains(sd))))
+                    fatal(dloc, "--native-object: unsupported local, reference or template TLS member");
                 Var* g = arena().make<Var>();
                 String full = String(interner().name(sd->name)) + "::" + String(interner().name(fname));
                 g->name = interner().intern(full);
@@ -3168,8 +3195,8 @@ Type* Parser::class_body(Type* st, u32 name) {
                     else prog_.native_data[g] = sd->tmpl ? native_template_symbol(raw, dloc) : "_Z" + raw;
                     if (sd->tmpl) native_template_statics_.insert(g);
                     g->undefined = !(is_inline || ds.is_inline || is_constexpr || ds.is_constexpr);
-                    if (native_tls) g->tls_undef = !constinit_vars_.contains(g) || destroy_runs_code(ft);
-                    init_start = global_init_func()->body->list().size();
+                    if (native_tls) g->tls_undef = g->undefined && (!constinit_vars_.contains(g) || destroy_runs_code(ft));
+                    else init_start = global_init_func()->body->list().size();
                 }
                 struct InitRedirect {
                     Func*& slot;
@@ -3178,7 +3205,8 @@ Type* Parser::class_body(Type* st, u32 name) {
                 } redirect{global_init_, global_init_};
                 if (g->tls && !g->undefined && cxx() && !in_runtime() && !fn_) {
                     Func* ti = tls_lazy_func(dloc);
-                    g->tls_dyn = true;
+                    if (native_tls) init_start = ti->body->list().size();
+                    else g->tls_dyn = true;
                     redirect.saved = global_init_;
                     global_init_ = ti;
                 }
@@ -3198,9 +3226,14 @@ Type* Parser::class_body(Type* st, u32 name) {
                         meta_named_annotations(subject, fname, member_from, decl_end);
                     }
                     note_section(g, member_from, decl_end);
-                    if (module_static && g->undefined && init && !(g->is_const && g->ty->is_integer() && g->const_init))
+                    if ((module_static || native_tls) && g->undefined && init && !(g->is_const && g->ty->is_integer() && g->const_init))
                         fatal(dloc, "invalid in-class initializer for non-inline static member '{}'", interner().name(fname));
-                    if (module_static && !g->undefined) native_inline_storage(g, dloc);
+                    if (inline_tls && module_static && !sd->tmpl && parse_setup.native_module_imported(dloc)) {
+                        g->undefined = true;
+                        g->tls_undef = !constinit_vars_.contains(g) || destroy_runs_code(g->ty);
+                    }
+                    if ((module_static || inline_tls) && !g->undefined && !prog_.native_data.at(g).empty())
+                        native_inline_storage(g, dloc);
                     if (init || is_inline || ds.is_inline)
                         static_dtor_only(g, static_objs_.size(), dloc, lazy_inst, false);
                 };
@@ -3221,11 +3254,12 @@ Type* Parser::class_body(Type* st, u32 name) {
                         if (on) (p->*flush)(mark, loc);
                         if (member) start = p->native_init_start(start);
                         if (!member || p->global_init_->body->list().size() <= start) return;
-                        if (parse_setup.native_module_imported(loc))
+                        if (parse_setup.native_module_imported && parse_setup.native_module_imported(loc))
                             p->global_init_->body->list().resize(start);
+                        else if (member->tls) p->native_tls_definition(member, start);
                         else if (member->native_inline_local) p->native_inline_init(member, start, loc);
                     }
-                } temp_flush{this, temps_.size(), dyn, dloc, module_static && !sd->tmpl ? g : nullptr, init_start};
+                } temp_flush{this, temps_.size(), dyn, dloc, (inline_tls || (module_static && !native_tls)) && !sd->tmpl ? g : nullptr, init_start};
                 Type* sv_cls = cur_class_;
                 Var* sv_this = this_var_;
                 auto restore_scope = [&] {
@@ -4723,6 +4757,7 @@ void Parser::finish_class(Type* st) {
         poly_classes_.push_back(st);
         sd->class_id = i32(poly_classes_.size());
         assign_sub_ids(st);
+        if (parse_setup.native_cxx && !in_runtime()) native_vtable(st);
     }
     for (Func* m : sd->methods) {
         if (!m->is_override) continue;
@@ -4864,8 +4899,146 @@ bool Parser::subobject_downcast(Type* c, Type* from, u32 s, Type* target, u32* a
         && is_base_of(target, c, at);
 }
 
+// Each virtual destructor occupies two slots, complete and deleting.
+usize Parser::native_virtual_slot(Func* f) {
+    auto& table = f->cls->sd->vtable;
+    if (f->vslot < 0 || usize(f->vslot) >= table.size()) fatal(f->loc, "--native-object: missing virtual slot");
+    usize slot = usize(f->vslot);
+    for (usize i = 0; i < usize(f->vslot); ++i)
+        if (table[i]->method == S_dtor) ++slot;
+    return slot;
+}
+
+Expr* Parser::native_virtual_delete(Type* cls, Expr* self, SrcLoc loc) {
+    auto* f = cls->sd->dtor;
+    Expr* point = member(un(ExprKind::Deref, cls, self), 0, long_type);
+    Expr* at = bin(ExprKind::Add, long_type, point, int_lit(8*(native_virtual_slot(f)+1), long_type));
+    Expr* target = un(ExprKind::Deref, long_type, un(ExprKind::Cast, ptr(long_type), at));
+    Func* d = internal_func(interner().intern("__ftl_native_indirect"), void_type, {long_type, ptr(cls)});
+    d->extern_c = d->native_indirect = true;
+    native_virtual_indirect_.insert(d);
+    return call(d, {target, self}, loc);
+}
+
+void Parser::finish_native_vtables() {
+    // A non-module class with a key function owns these definitions only
+    // in the translation unit defining that function. Do not introduce
+    // references to undefined methods just by including a class declaration.
+    for (auto& [sd, record] : native_vtables_)
+        if (record.key && !record.key->body)
+            for (Var* g : {record.table, record.typeinfo, record.name}) {
+                g->undefined = true;
+                g->has_init = g->native_inline_local = false;
+                g->data.clear();
+                g->relocs.clear();
+                prog_.native_weak_data.erase(g);
+            }
+    for (auto [dtor, wrapper] : native_deleting_) {
+        if (!dtor->body) continue;
+        Override in_dtor(fn_, wrapper);
+        SrcLoc loc = dtor->loc;
+        Expr* self = var_ref(wrapper->params[0], loc);
+        Expr* destroy = call(dtor, {self}, loc);
+        Expr* release = default_delete(dtor->cls, un(ExprKind::Cast, ptr(void_type), self), false, loc);
+        wrapper->body = block_of({expr_stmt(destroy, loc), expr_stmt(release, loc), return_of(nullptr, loc)}, loc);
+        if (prog_.native_weak_instances.contains(dtor)) prog_.native_weak_instances.insert(wrapper);
+    }
+}
+
+// The module interface owns the table even if its key function is in
+// another unit. The two words before the address point are offset-to-top
+// and RTTI. For a single public primary base the offset is always zero.
+void Parser::native_vtable(Type* cls) {
+    StructDef* sd = cls->sd;
+    bool inherits = any_of(sd->bases, [&](const BaseSpec& b) { return native_vtables_.contains(b.ty->sd); });
+    Func* dtor = sd->dtor && sd->dtor->is_virtual ? sd->dtor : nullptr;
+    SrcLoc loc = toks_[sd->def_pos].loc();
+    if (!sd->user_class || sd->tmpl || sd->local_class || sd->is_closure || sd->is_union
+        || sd->packed_layout || sd->pragma_pack || sd->cid_offset || !sd->vbases.empty()
+        || (!sd->bases.empty() && (!inherits || sd->bases.size() != 1 || !sd->bases[0].is_public || sd->bases[0].offset))
+        || any_of(sd->methods, [](Func* f) {return interner().name(f->method) == "operator delete";})
+        || any_of(sd->vtable, [](Func* f) {
+            return f->vol_method || f->noexcept_false || f->constexpr_kind >= 2 || !native_callback_type(f->ty);
+        })) {
+        if (inherits) fatal(loc, "--native-object: unsupported derived virtual class layout");
+        return;
+    }
+    if (native_vtables_.contains(sd)) return;
+    bool imported = parse_setup.native_module_imported && parse_setup.native_module_imported(loc);
+    auto object = [&](String name, Type* ty, bool external) {
+        Var*& g = native_rtti_[interner().intern(name)];
+        if (g) return g;
+        g = new_global(name, ty);
+        prog_.native_data[g] = name;
+        g->undefined = external;
+        if (!external) {
+            g->has_init = g->native_inline_local = true;
+            g->data.resize(ty->size);
+            prog_.native_weak_data.insert(g);
+        }
+        return g;
+    };
+    String type = mangle(cls);
+    Var* vt = object("_ZTV" + type, array(long_type, 2 + sd->vtable.size() + !!dtor), imported);
+    Var* ti = object("_ZTI" + type, array(long_type, inherits ? 3 : 2), imported);
+    native_vtables_.emplace(sd, NativeVTable{vt, ti});
+    if (dtor) {
+        String name = native_template_scope(dtor, loc);
+        if (!name.ends_with("D1Ev")) fatal(loc, "--native-object: invalid destructor name");
+        name[name.size()-3] = '0';
+        Func* wrapper = internal_func(interner().intern(name), void_type, {ptr(cls)});
+        wrapper->extern_c = true;
+        native_deleting_.emplace(dtor, wrapper);
+    }
+    if (imported) return;
+    Var* name = object("_ZTS" + type, array(char_type, type.size() + 1), false);
+    if (!native_class_modules_.contains(sd)) {
+        auto& record = native_vtables_.at(sd);
+        record.name = name;
+        for (Func* f : sd->methods)
+            if (f->is_virtual && !f->is_pure && !f->in_class && !f->declared_inline && !f->implicit && !f->defaulted) {
+                record.key = f;
+                break;
+            }
+    }
+    std::memcpy(name->data.data(), type.data(), type.size());
+    Var* abi = object(inherits ? "_ZTVN10__cxxabiv120__si_class_type_infoE" : "_ZTVN10__cxxabiv117__class_type_infoE",
+                      long_type, true);
+    ti->relocs.push_back({0, -1, abi, 16});
+    ti->relocs.push_back({8, -1, name, 0});
+    if (inherits) ti->relocs.push_back({16, -1, native_vtables_.at(sd->bases[0].ty->sd).typeinfo, 0});
+    vt->relocs.push_back({8, -1, ti, 0});
+    u32 offset = 16;
+    auto append = [&](Func* target) {
+        vt->relocs.push_back({offset, -1, native_method_slot(target), 0});
+        offset += 8;
+    };
+    for (Func* f : sd->vtable) {
+        if (f->is_pure) {
+            Func* pure = internal_func(interner().intern("__cxa_pure_virtual"), void_type, {});
+            pure->extern_c = true;
+            append(pure);
+            if (f->method == S_dtor) append(pure);
+            continue;
+        }
+        if (f->implicit || f->defaulted || f->declared_inline || (f->in_class && !native_class_modules_.contains(f->cls->sd))) {
+            prog_.native_cxx_names.emplace(f, native_template_scope(f, loc));
+            prog_.native_weak_instances.insert(f);
+            if (f->method == S_dtor) prog_.native_cxx_base_names.emplace(f, native_template_scope(f, loc, true));
+        }
+        use(f);
+        append(f);
+        if (f->method == S_dtor) append(native_deleting_.at(f));
+    }
+}
+
 Expr* Parser::store_class_id(Type* cls, Expr* obj) {
     if (!cls->sd->polymorphic) return nullptr;
+    if (auto it = native_vtables_.find(cls->sd); it != native_vtables_.end()) {
+        Expr* table = addr_of(var_ref(it->second.table, obj->loc));
+        Expr* point = bin(ExprKind::Add, long_type, un(ExprKind::Cast, long_type, table), int_lit(16, long_type));
+        return assign(member(obj, 0, long_type), point);
+    }
     if (!cls->sd->has_objects) cls->sd->has_objects = true, object_classes_.push_back(cls->sd);
     Expr* r = assign(member(obj, cls->sd->cid_offset, int_type), int_lit(word_class_id(cls, cls->sd->cid_offset), int_type));
     Vec<u32> offs;
@@ -7921,6 +8094,20 @@ void Parser::build_dispatcher(Func* f, Func* d) {
     Var* self = d->params[f->hidden - 1];
     Expr* self_e = var_node(self, self->ty, loc);
     Type* base = f->cls;
+    if (native_vtables_.contains(base->sd)) {
+        // The normal call builder has already checked default arguments,
+        // materialized the receiver and converted it to the static base.
+        Expr* vt = member(un(ExprKind::Deref, base, self_e), 0, long_type);
+        Expr* at = bin(ExprKind::Add, long_type, vt, int_lit(8*native_virtual_slot(f), long_type));
+        Expr* fn = un(ExprKind::Deref, ptr(f->ty), un(ExprKind::Cast, ptr(ptr(f->ty)), at));
+        Vec<Expr*> args;
+        for (Var* p : d->params) args.push_back(var_node(p, p->ty, loc));
+        Expr* c = call_through_pointer(fn, f->ty, args, loc);
+        d->always_inline = true;
+        d->body = f->ty->base == void_type ? block_of({expr_stmt(c, loc), return_of(nullptr, loc)}, loc)
+                                           : block_of({return_of(c, loc)}, loc);
+        return;
+    }
     Stmt* sw = mk_stmt(StmtKind::Switch, loc);
     sw->expr = member(un(ExprKind::Deref, base, self_e), base->sd->cid_offset, int_type);
     Stmt* body = mk_stmt(StmtKind::Block, loc);
@@ -8068,6 +8255,36 @@ Expr* Parser::dynamic_cast_to(Expr* v, Type* to, SrcLoc loc) {
         return is_ref ? un(ExprKind::Deref, target, r) : cast(r, to);
     }
     if (!from->sd->polymorphic) fatal(loc, "dynamic_cast from a non-polymorphic class");
+    if (auto it = native_vtables_.find(from->sd); it != native_vtables_.end()) {
+        Expr* src = var_ref(new_temp(p->ty, loc), loc);
+        Expr* save = assign(src, p);
+        Expr* value = un(ExprKind::Cast, long_type, src);
+        Expr* nonnull = bin(ExprKind::Ne, int_type, value, int_lit(0, long_type));
+        Type* vp = ptr(void_type);
+        Expr* result;
+        if (to_void) {
+            Expr* point = member(un(ExprKind::Deref, from, src), 0, long_type);
+            Expr* at = bin(ExprKind::Sub, long_type, point, int_lit(16, long_type));
+            Expr* delta = un(ExprKind::Deref, long_type, un(ExprKind::Cast, ptr(long_type), at));
+            result = un(ExprKind::Cast, vp, bin(ExprKind::Add, long_type, value, delta));
+        } else {
+            auto dest = native_vtables_.find(target->sd);
+            if (dest == native_vtables_.end()) fatal(loc, "--native-object: unsupported dynamic_cast target");
+            Func* check = internal_func(interner().intern("__dynamic_cast"), vp, {vp, vp, vp, long_type});
+            check->extern_c = check->is_noexcept = true;
+            auto info = [&](Var* ti) { return un(ExprKind::Cast, vp, addr_of(var_ref(ti, loc))); };
+            result = call(check, {un(ExprKind::Cast, vp, src), info(it->second.typeinfo),
+                                  info(dest->second.typeinfo), int_lit(-1, long_type)}, loc);
+        }
+        Expr* resolved = comma(save, cond_of({vp, nonnull, result, int_lit(0, vp)}, loc));
+        if (!is_ref) return un(ExprKind::Cast, to, resolved);
+        ++not_noexcept_;
+        Expr* tmp = var_ref(new_temp(vp, loc), loc);
+        Func* fail = internal_func(interner().intern("__cxa_bad_cast"), void_type, {});
+        fail->extern_c = true;
+        Expr* bad = when(bin(ExprKind::Eq, int_type, tmp, int_lit(0, vp)), call(fail, {}, loc), loc);
+        return un(ExprKind::Deref, target, comma(comma(assign(tmp, resolved), bad), un(ExprKind::Cast, ptr(target), tmp)));
+    }
     if (is_ref) ++not_noexcept_;
     if (to_void) {
         Var* pv = new_temp(p->ty, loc);
@@ -8103,6 +8320,13 @@ Expr* Parser::typeid_object(Type* t, SrcLoc loc) {
         fatal(loc, "'typeid' needs <typeinfo>, which is not included");
     Type* ti = static_cast<Type*>(e->p);
     StructDef* sd = t->is_struct() ? t->sd : nullptr;
+    if (auto it = native_vtables_.find(sd); it != native_vtables_.end()) {
+        // FTLC's internal type_info is a view of the name word, directly
+        // after the vptr in a libsupc++ type_info object.
+        Expr* info = addr_of(var_ref(it->second.typeinfo, loc));
+        Expr* name = bin(ExprKind::Add, long_type, un(ExprKind::Cast, long_type, info), int_lit(8, long_type));
+        return un(ExprKind::Deref, ti, un(ExprKind::Cast, ptr(ti), name));
+    }
     if (sd)
         if (auto it = class_typeids_.find(sd); it != class_typeids_.end()) return var_ref(it->second, loc);
     String key = type_key(t);
@@ -8138,12 +8362,24 @@ Expr* Parser::typeid_dynamic(Expr* v, SrcLoc loc) {
     Type* from = v->ty;
     while (from->kind == TypeKind::Ref) from = from->base;
     Type* ti = typeid_object(from, loc)->ty;
-    if (!dyn_typeid_) dyn_typeid_ = class_id_func("__ftl_dyn_typeid", ptr(ti));
     bool null_check = v->kind == ExprKind::Deref
         && !(v->a->kind == ExprKind::Var && v->a->var->ty->kind == TypeKind::Ref);
     Expr* p = v->kind == ExprKind::Deref ? v->a : addr_of(v->is_lvalue() ? v : materialize(v));
     Var* pv = new_temp(p->ty, loc);
     Expr* set = assign(var_ref(pv, loc), p);
+    if (native_vtables_.contains(from->sd)) {
+        if (null_check) {
+            Func* fail = internal_func(interner().intern("__cxa_bad_typeid"), void_type, {});
+            fail->extern_c = true;
+            set = comma(set, when(bin(ExprKind::Eq, int_type, var_ref(pv, loc), int_lit(0, p->ty)), call(fail, {}, loc), loc));
+        }
+        Expr* point = member(un(ExprKind::Deref, from, var_ref(pv, loc)), 0, long_type);
+        Expr* slot = bin(ExprKind::Sub, long_type, point, int_lit(8, long_type));
+        Expr* info = un(ExprKind::Deref, long_type, un(ExprKind::Cast, ptr(long_type), slot));
+        Expr* name = bin(ExprKind::Add, long_type, info, int_lit(8, long_type));
+        return un(ExprKind::Deref, ti, comma(set, un(ExprKind::Cast, ptr(ti), name)));
+    }
+    if (!dyn_typeid_) dyn_typeid_ = class_id_func("__ftl_dyn_typeid", ptr(ti));
     if (null_check)
         set = comma(set, when(bin(ExprKind::Eq, int_type, cast(var_ref(pv, loc), long_type), int_lit(0, long_type)),
                               lib_call(HookId::lib_throw_bad_typeid, {}, loc), loc));
@@ -8411,6 +8647,26 @@ String Parser::mangle_plain(Type* t) {
 }
 
 namespace {
+// Itanium ABI 5.1.3. For a non-static member the object supplies
+// the first operand. Prefix and postfix ++ and -- share their code.
+StringView native_member_operator(StringView op, bool unary) {
+    if (op == "+") return unary ? "ps" : "pl";
+    if (op == "-") return unary ? "ng" : "mi";
+    if (op == "*") return unary ? "de" : "ml";
+    if (op == "&") return unary ? "ad" : "an";
+    static constexpr Pair<StringView, StringView> codes[] = {
+        {" new", "nw"}, {" new[]", "na"}, {" delete", "dl"}, {" delete[]", "da"}, {" co_await", "aw"},
+        {"~", "co"}, {"/", "dv"}, {"%", "rm"}, {"|", "or"}, {"^", "eo"}, {"=", "aS"},
+        {"+=", "pL"}, {"-=", "mI"}, {"*=", "mL"}, {"/=", "dV"}, {"%=", "rM"}, {"&=", "aN"},
+        {"|=", "oR"}, {"^=", "eO"}, {"<<", "ls"}, {">>", "rs"}, {"<<=", "lS"}, {">>=", "rS"},
+        {"==", "eq"}, {"!=", "ne"}, {"<", "lt"}, {">", "gt"}, {"<=", "le"}, {">=", "ge"},
+        {"<=>", "ss"}, {"!", "nt"}, {"&&", "aa"}, {"||", "oo"}, {"++", "pp"}, {"--", "mm"},
+        {",", "cm"}, {"->*", "pm"}, {"->", "pt"}, {"()", "cl"}, {"[]", "ix"}
+    };
+    for (auto [token, code] : codes) if (token == op) return code;
+    return {};
+}
+
 struct ItaniumSubst {
     StringView p;
     Vec<StringView> table;
@@ -8424,6 +8680,7 @@ struct ItaniumSubst {
     }
     usize name_end(usize i) {
         while (i < p.size() && p[i] == 'W') i = id_end(i + 1);
+        if (i + 1 < p.size() && (p[i] == 'C' || p[i] == 'D') && (p[i+1] == '1' || p[i+1] == '2')) return i + 2;
         return id_end(i);
     }
     usize disc_end(usize i) {
@@ -8595,7 +8852,9 @@ struct ItaniumSubst {
         if (lead_st) j += 2;
         if (p.substr(from, 2) == "Sa") ends.push_back(j);
         while (!bad && j < end) {
-            j = p[j] == 'I' ? skip_args(j) : name_end(j);
+            if (fn && nested && p.substr(j, 2) == "cv") j = skip(j + 2);
+            else if (fn && nested && j + 2 == end && p[j] >= 'a' && p[j] <= 'z') j += 2;
+            else j = p[j] == 'I' ? skip_args(j) : name_end(j);
             ends.push_back(j);
         }
         if (bad || ends.empty()) return {};
@@ -8616,7 +8875,10 @@ struct ItaniumSubst {
         for (usize n = 0; n < ends.size(); ++n) {
             if (ends[n] <= done) continue;
             if (p[done] == 'W') r += module_prefix(done);
-            if (p[done] == 'I') r += args(done);
+            if (fn && nested && p.substr(done, 2) == "cv") {
+                done += 2;
+                r += "cv" + type(done);
+            } else if (p[done] == 'I') r += args(done);
             else r += String(p.substr(done, ends[n] - done)), done = ends[n];
             if (bad) return {};
             if ((p.substr(from, 2) != "Sa" || n) && !(fn && n + 1 == ends.size()))
@@ -8668,7 +8930,7 @@ String Parser::native_template_id(TemplateDef* td, const Vec<TArg>& args, SrcLoc
     return raw;
 }
 
-String Parser::native_template_scope(Func* f, SrcLoc loc) {
+String Parser::native_template_scope(Func* f, SrcLoc loc, bool base) {
     String name, types, quals;
     Type* sig = f->ty;
     usize first = f->hidden;
@@ -8695,7 +8957,14 @@ String Parser::native_template_scope(Func* f, SrcLoc loc) {
         String scope = mangle_plain(f->cls);
         if (scope.starts_with('N')) scope = scope.substr(1, scope.size() - 2);
         StringView id = interner().name(f->method);
-        name = "N" + scope + std::to_string(id.size()) + String(id) + "E";
+        if (f->is_ctor || f->method == S_dtor)
+            name = "N" + scope + (f->is_ctor ? "C" : "D") + (base ? "2E" : "1E");
+        else if (conversion_fn(f)) name = "N" + scope + "cv" + mangle_plain(sig->base) + "E";
+        else if (id.starts_with("operator") && id.size() > 8 && !std::isalnum(u8(id[8])) && id[8] != '_') {
+            StringView op = native_member_operator(id.substr(8), sig->params.size() == first);
+            if (op.empty()) return {};
+            name = "N" + scope + String(op) + "E";
+        } else name = "N" + scope + std::to_string(id.size()) + String(id) + "E";
     }
     if (f->vol_method) quals += 'V';
     if (f->const_method) quals += 'K';
@@ -8711,8 +8980,12 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
     // pointer contributes to the encoded parameter list.
     bool method = f->method != 0;
     bool has_this = method && !f->is_static;
-    bool sret = f->ty->base->is_struct();
+    bool sret = f->ty->base->is_aggregate();
     if (f->hidden != has_this + sret || f->va || f->ty->variadic || f->ty->kind != TypeKind::Func) return {};
+    auto standard_ns = [&](u32 ns) {
+        u32 outer = nss_[ns].parent;
+        return (!outer || module_root(outer)) && nss_[ns].sym == S_std;
+    };
     auto external_enum = [&](Type* t) {
         while (t->kind == TypeKind::Ptr && t->base) t = t->base;
         if (!t->is_enum) return true;
@@ -8723,7 +8996,7 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
                        || interner().name(d->cls->sd->name) == "__anon_struct"))
             return false;
         for (u32 n = d->ns; n && !module_root(n); n = nss_[n].parent)
-            if (!nss_[n].sym || interner().name(nss_[n].sym) == "std") return false;
+            if (!nss_[n].sym || standard_ns(n)) return false;
         return true;
     };
     auto scalar = [&](Type* t) {
@@ -8745,25 +9018,32 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
     auto ident = [](StringView s) {
         return !s.empty() && s.find_first_not_of("_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") == StringView::npos;
     };
-    auto plain_class = [&](Type* t) {
+    auto plain_layout = [&](auto& self, Type* t, bool indirect) -> bool {
         if (!t || !t->is_struct() || !t->sd) return false;
         const StructDef* sd = t->sd;
-        if (!sd->complete || !sd->user_class || sd->is_union || sd->polymorphic || sd->lib_base
-            || sd->outer || sd->tmpl || sd->packed_layout || sd->pragma_pack || !sd->bases.empty()
+        if (!sd->complete || !sd->user_class || sd->is_union || (sd->polymorphic && !native_vtables_.contains(sd)) || sd->lib_base
+            || sd->tmpl || sd->packed_layout || sd->pragma_pack
             || !sd->unnamed_bits.empty() || sd->local_class || sd->is_closure
             || !ident(interner().name(sd->name))) return false;
+        for (Type* owner = sd->outer; owner; owner = owner->sd->outer)
+            if (!owner->is_struct() || !owner->sd || owner->sd->tmpl || owner->sd->local_class || owner->sd->is_closure
+                || !ident(interner().name(owner->sd->name))) return false;
         for (u32 n = sd->ns; n; n = nss_[n].parent) {
             if (module_root(n)) break;
             if (!nss_[n].sym) return false;
             StringView id = interner().name(nss_[n].sym);
-            if (!ident(id) || id == "std") return false;
+            if (!ident(id) || standard_ns(n)) return false;
         }
         // A local name encodes the enclosing function's parameter names.
         // No parameter crosses the ABI boundary when sharing that local.
         if (local_scope) return true;
         // Share natural layouts via pointers and references. An opt-in
         // GNU string has the host layout, but still needs host lifetime calls.
-        u32 align = 1;
+        u32 align = sd->polymorphic ? 8 : 1;
+        for (const BaseSpec& base : sd->bases) {
+            if (base.is_virtual || !self(self, base.ty, false) || base.offset % base.ty->align) return false;
+            align = max(align, base.ty->align);
+        }
         for (const Field& field : sd->fields) {
             Type* elem = field.ty;
             while (elem->kind == TypeKind::Array && elem->count > 0) elem = elem->base;
@@ -8772,8 +9052,13 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
                 || field.in_union || field.anon_of || field.align || field.packed_align) return false;
             align = max(align, field.ty->align);
         }
-        return t->align == align;
+        // Explicitly aligned records (e.g. omp_depend_t) still pass
+        // indirectly as one pointer. Keep all field-layout restrictions
+        // above; do not infer an ABI for by-value calls or member methods.
+        return t->align == align || (indirect && t->align > align && std::has_single_bit(t->align)
+                                     && t->size % t->align == 0);
     };
+    auto plain_class = [&](Type* t, bool indirect = false) { return plain_layout(plain_layout, t, indirect); };
     auto string_arg = [](const Type* t) {
         if ((t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref) && !t->mem_of && !t->nullp)
             t = t->base;
@@ -8786,10 +9071,11 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
         Type* p = t->base;
         if (native_owned_type(p)) return true;
         if (p->is_struct() && p->sd && (p->sd->std_array || p->sd->std_span)) return native_aggregate_type(p);
-        return plain_class(p);
+        return plain_class(p, true);
     };
     bool special = f->is_ctor || f->method == S_dtor;
-    if (special ? !has_this || f->ty->base->kind != TypeKind::Void : !ident(name)) return {};
+    bool op = method && name.starts_with("operator") && name.size() > 8 && !std::isalnum(u8(name[8])) && name[8] != '_';
+    if (special ? !has_this || f->ty->base->kind != TypeKind::Void : !op && !ident(name)) return {};
     auto by_value = [](Type* p) {
         return native_aggregate_type(p) || native_owned_type(p);
     };
@@ -8798,7 +9084,7 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
     String result = "_Z";
     Vec<StringView> scopes;
     if (method) {
-        if (!plain_class(f->cls) || f->is_virtual || f->vol_method || f->xobj
+        if (!plain_class(f->cls) || (f->is_virtual && !native_vtables_.contains(f->cls->sd)) || f->vol_method || f->xobj
             || (has_this && (f->ty->params.size() <= usize(sret) || f->ty->params[sret]->kind != TypeKind::Ptr
                 || f->ty->params[sret]->base != f->cls))) return {};
         scopes.push_back(interner().name(f->cls->sd->name));
@@ -8807,7 +9093,7 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
         if (module_root(n)) break;
         if (!nss_[n].sym) return {};
         StringView id = interner().name(nss_[n].sym);
-        if (!ident(id) || id == "std") return {};
+        if (!ident(id) || standard_ns(n)) return {};
         scopes.push_back(id);
     }
     String module;
@@ -8847,10 +9133,19 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
         if (p->copy_in) {
             if (!by_value(p->base) && !(local_scope && plain_class(p->base))) return {};
             p = p->base;
-            if (!p->sd->std_array && !p->sd->std_span && !native_vector_element(p)
+            if (!p->native_pmf() && !p->sd->std_array && !p->sd->std_span && !native_vector_element(p)
                 && !ident(interner().name(p->sd->name))) return {};
         } else if (!simple(p)) return {};
         plain += mangle_plain(p->cv ? p->unq : p);
+    }
+    // Conversions and nested types can refer back to an enclosing type.
+    // Use the full Itanium name parser to register those substitutions.
+    if (method && (op || f->cls->sd->outer)) {
+        if (string_arg(f->ty->base)) return {};
+        String encoded = native_template_scope(f, f->loc);
+        if (special && f->body && !local_scope)
+            prog_.native_cxx_base_names.emplace(f, native_template_scope(f, f->loc, true));
+        return encoded;
     }
     // Namespace and class prefixes are also substitution candidates in
     // parameter names, in particular the class in its own copy constructor.
@@ -8865,7 +9160,7 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
     usize i = 0;
     while (i < plain.size() && !s.bad) result += s.type(i);
     if (s.bad || i != plain.size()) return {};
-    // No bases, virtuals or VTT parameters: complete and base-object
+    // No virtual bases or VTT parameters: complete and base-object
     // constructors/destructors have identical semantics and entry points.
     if (special && f->body && !local_scope) {
         String base = result;
@@ -9134,6 +9429,21 @@ Expr* Parser::static_ref_init(Var* g, Expr* init, SrcLoc loc) {
             : bt;
         Var* t = new_global(String(interner().name(g->name)) + ".ref" + std::to_string(static_counter_++), tt);
         t->tls = g->tls;
+        if (lex_options.reflection) {
+            meta_extended_temporaries_.insert(t);
+            // Preserve the identity of the temporary whose lifetime is
+            // extended by this reference, including in constant evaluation.
+            if (!t->tls && ref_const(g->ty) && tt->is_arith() && tt->size <= 8
+                && (init->kind == ExprKind::Int || init->kind == ExprKind::Float)) {
+                t->data.resize(tt->size);
+                if (write_scalar(t, tt, cast(init, tt), 0)) {
+                    t->has_init = t->is_const = t->ro_image = true;
+                    g->relocs.push_back({0, -1, t});
+                    g->has_init = true;
+                    return nullptr;
+                }
+            }
+        }
         Expr* c = tt->is_class()                                                  ? init_object(t, init, loc)
             : tt->kind == TypeKind::Array && init->kind == ExprKind::InitList ? class_array_init(var_ref(t, loc), init, loc)
             : tt->kind == TypeKind::Array                                     ? copy_into(var_ref(t, loc), init, loc, true)
@@ -9148,6 +9458,7 @@ Expr* Parser::static_ref_init(Var* g, Expr* init, SrcLoc loc) {
         Var::Reloc r{0, -1};
         r.target = c.var;
         r.addend = c.i;
+        r.member_path = c.member_path;
         g->relocs.push_back(r);
         g->has_init = true;
         return nullptr;
@@ -9169,27 +9480,41 @@ void Parser::flex_storage(Var* g, Type* ty, Expr* init) {
     if (g->data.size() < need) g->data.resize(need, 0);
 }
 
+Func* Parser::static_local_scope() const {
+    // Outlining an OpenMP region must not change the lexical owner of its
+    // statics or reset the discriminator for repeated names in that function.
+    Func* f = fn_;
+    if (lex_options.native_omp)
+        for (usize i = lambdas_.size(); i; --i) {
+            const LambdaCtx* l = lambdas_[i - 1];
+            if (l->fn != f || l->omp == LambdaCtx::Omp::None) break;
+            f = l->cls->sd->closure_of;
+        }
+    return f;
+}
+
 void Parser::native_inline_local(Var* g, u32 name, SrcLoc loc) {
-    if (!lex_options.native_object || in_runtime() || !fn_ || (fn_->attrs & FnAttr::Internal)) return;
-    if (!fn_->declared_inline && fn_->constexpr_kind < 2 && native_explicit_funcs_.contains(fn_)) return;
-    bool module_template = fn_->inst_of
-        ? !native_template_module(fn_->inst_of).empty()
-        : fn_->cls && fn_->cls->sd && fn_->cls->sd->tmpl && native_class_modules_.contains(fn_->cls->sd);
-    if (!(fn_->declared_inline || fn_->in_class || fn_->tmpl_inst || fn_->constexpr_kind >= 2 || module_template)) return;
-    if (fn_->ns && ns_prefix(fn_->ns).find("(anonymous") != String::npos) return;
-    bool unsupported = !cxx() || (fn_->tmpl_inst && !module_template) || fn_->extern_c;
+    Func* owner = static_local_scope();
+    if (!lex_options.native_object || in_runtime() || !owner || (owner->attrs & FnAttr::Internal)) return;
+    if (!owner->declared_inline && owner->constexpr_kind < 2 && native_explicit_funcs_.contains(owner)) return;
+    bool module_template = owner->inst_of
+        ? !native_template_module(owner->inst_of).empty()
+        : owner->cls && owner->cls->sd && owner->cls->sd->tmpl && native_class_modules_.contains(owner->cls->sd);
+    if (!(owner->declared_inline || owner->in_class || owner->tmpl_inst || owner->constexpr_kind >= 2 || module_template)) return;
+    if (owner->ns && ns_prefix(owner->ns).find("(anonymous") != String::npos) return;
+    bool unsupported = !cxx() || (owner->tmpl_inst && !module_template) || owner->extern_c;
     if (!g->tls && unsupported) return;
     // Itanium local name: Z <function encoding> E <entity name> [discriminator].
-    if (unsupported || fn_->is_ctor || fn_->method == S_dtor || g->ty->kind == TypeKind::Ref)
+    if (unsupported || owner->is_ctor || owner->method == S_dtor || g->ty->kind == TypeKind::Ref)
         fatal(loc, "--native-object: unsupported inline {} scope", g->tls ? "TLS" : "static");
-    String scope = module_template ? native_template_scope(fn_, loc) : native_cxx_name(fn_, true);
+    String scope = module_template ? native_template_scope(owner, loc) : native_cxx_name(owner, true);
     if (scope.empty()) fatal(loc, "--native-object: cannot encode inline {} scope", g->tls ? "TLS" : "static");
     scope.erase(0, 2);
     String id(interner().name(name));
     String sym = "_ZZ" + scope + "E" + std::to_string(id.size()) + id;
     usize ordinal = 0;
     for (const auto& s : fn_statics_)
-        if (s.fn == fn_ && s.name == name && s.var != g) ++ordinal;
+        if (s.fn == owner && s.name == name && s.var != g) ++ordinal;
     if (ordinal) sym += ordinal <= 10 ? "_" + std::to_string(ordinal - 1) : "__" + std::to_string(ordinal - 1) + "_";
     native_inline_storage(g, loc);
     prog_.native_data[g] = std::move(sym);
@@ -9249,7 +9574,7 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
     guard->lazy_guard = tls && !lex_options.native_object;
     if (!static_seq_) static_seq_ = new_global("__ftl_static_seq", long_type);
     declare(name, EntryKind::Var, g, 0, loc);
-    fn_statics_.push_back({fn_, name, g});
+    fn_statics_.push_back({static_local_scope(), name, g});
     usize tm = temps_.size();
     usize rb = ref_bound_.size();
     last_il_array_ = nullptr;
@@ -9356,6 +9681,8 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
             Vec<Expr*> none;
             c = construct(ty, var_ref(g, loc), none, loc);
         }
+    } else if (sb_storage_ && sb_storage_ == name && ty->kind == TypeKind::Array && init) {
+        c = sb_array_copy(g, init, init_last, loc);
     } else if (!init && !paren && (init = default_class_array_init(ty, loc))) {
         c = class_array_init(var_ref(g, loc), init, loc, true);
     } else if (is_ctor_class_array(ty, init)) {
@@ -9621,13 +9948,21 @@ Stmt* Parser::defaulted_cmp_return(u8 cmp, Expr* l, Expr* r, Type* ret, SrcLoc l
 
 bool Parser::defaulted_cmp_deleted(Func* f, SrcLoc loc) {
     if (!f->default_cmp_ok) {
+        // Comparing the referent is not an implicit comparison of a reference
+        // member. A variant member also deletes the defaulted comparison.
+        if (any_of(f->cls->sd->fields, [](const Field& field) {
+                return field.ty->kind == TypeKind::Ref || field.variant;
+            })) {
+            f->default_cmp_ok = 2;
+            return true;
+        }
         Expr* x = deref(cast(int_lit(0, long_type, loc), ptr(Types::qual(f->cls, Type::cv_const))), loc);
         Type* rt = nullptr;
         f->default_cmp_ok = softly([&] {
             u32 nn = not_noexcept_;
             fn_ = f;
             Expr* e = f->default_cmp_fn == 2 ? three_way(x, x, loc) : defaulted_compare(ExprKind::Eq, x, x, loc);
-            f->is_noexcept |= e && no_throw(e) && nn == not_noexcept_;
+            f->is_noexcept |= !f->noexcept_false && e && no_throw(e) && nn == not_noexcept_;
             return (rt = e ? e->ty : nullptr) != nullptr;
         }) ? 1 : 2;
         if (rt && f->ty->base == auto_ret_) f->ty->base = rt;
@@ -9999,6 +10334,7 @@ bool native_owned_type(Type* t) {
 // the host. In particular, a non-trivial C++ copy or destructor would need
 // an invisible reference, not the ordinary SysV aggregate classification.
 bool native_aggregate_type(Type* t) {
+    if (t->native_pmf()) return native_callback_type(t->base);
     if (!t->is_struct() || !t->sd || !t->size || t->align > 8) return false;
     const StructDef& sd = *t->sd;
     if (!sd.complete || sd.is_union || sd.fields.empty() || !sd.bases.empty() || sd.polymorphic

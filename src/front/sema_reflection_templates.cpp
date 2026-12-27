@@ -1,17 +1,33 @@
 // MIT License, see LICENSE
 // Included by sema_reflection.cpp within the parser namespace.
 
+// Anonymous unions are flattened by layout and do not carry their own
+// member expressions. Keep them out of template object interning.
+static bool reflection_has_anonymous_union(Type* t) {
+    t = t->elem();
+    if (!t->is_class() || !t->sd) return false;
+    if (t->sd->is_union && !t->sd->user_class) return true;
+    for (const BaseSpec& b : t->sd->bases)
+        if (reflection_has_anonymous_union(b.ty)) return true;
+    for (const Field& f : t->sd->fields)
+        if (f.in_union || reflection_has_anonymous_union(f.ty)) return true;
+    return false;
+}
+
 Expr* Parser::defer_reflection(StringView op, Expr* arg, SrcLoc loc) {
     Expr* expr = mk(ExprKind::Reflection, meta_info_, loc);
     expr->ival = interner().intern(op);
     expr->a = arg;
+    if (exc_active_ && !no_exc_check_ && live_.size() > exc_boundary_
+        && (op == "#object" || op == "#pointer" || op == "#aggregate" || op == "#checked_copy"))
+        meta_unwind_[expr] = exc_cleanup();
     return expr;
 }
 
 Expr* Parser::reflect_constant_object(Var* v, SrcLoc loc) {
     for (const auto& r : v->relocs)
         if (r.string_index >= 0 || !r.target || !r.target->global || r.target->tls || r.target->is_temp
-            || meta_literal_objects_.contains(r.target))
+            || meta_literal_objects_.contains(r.target) || meta_extended_temporaries_.contains(r.target))
             fatal(loc, "invalid pointer in reflected constant");
     return reflect_object_var(v, loc);
 }
@@ -23,11 +39,21 @@ Expr* Parser::reflect_constant_expr(Expr* e, SrcLoc loc) {
         if (!evaluate_reflection_type("is_structural_type", type->ival, 0, loc)->ival
             || !trait_value("is_copy_constructible", {t}))
             fatal(loc, "'reflect_constant' requires a copyable structural type");
-        if (fn_ && fn_->constexpr_kind == 3) {
+        if (reflection_has_anonymous_union(t)) fatal(loc, "cannot determine the active union member for reflection");
+        bool checked = !trait_value("is_trivially_copy_constructible", {t});
+        if ((fn_ && fn_->constexpr_kind == 3) || checked) {
+            usize mark = temps_.size();
             Var* value = new_temp(t, loc);
             Expr* init = init_object(value, e, loc);
             if (!init) fatal(loc, "cannot initialize reflected constant");
-            return defer_reflection("#aggregate", comma(init, var_ref(value, loc)), loc);
+            temp_dtor(value);
+            Expr* obj = checked ? checked_template_copy(value, init, loc) : comma(init, var_ref(value, loc));
+            Expr* r = defer_reflection("#aggregate", obj, loc);
+            if (fn_ && fn_->constexpr_kind == 3) return r;
+            i64 id;
+            if (!constant_int(r, &id)) fatal(loc, "invalid copy of a template parameter object");
+            temps_.resize(mark);
+            return int_lit(id, meta_info_, loc);
         }
         return reflect_constant_object(nttp_object(t, e, loc), loc);
     }
@@ -41,12 +67,15 @@ Expr* Parser::reflect_constant_expr(Expr* e, SrcLoc loc) {
         ConstVal c = const_value(e);
         if (c.kind == ConstVal::None && fn_ && fn_->constexpr_kind == 3)
             return defer_reflection("#pointer", e, loc);
-        MetaEntity m{MetaKind::Value, t, 0, nullptr, c.i};
-        if (c.kind == ConstVal::Sym && c.var && c.var->global && !c.var->tls && !c.var->is_temp && !c.i
-            && !meta_literal_objects_.contains(c.var))
+        MetaEntity m{MetaKind::Value, t, c.member_path, nullptr, c.i};
+        if (c.kind == ConstVal::Sym && c.var && c.var->global && !c.var->tls && !c.var->is_temp
+            && c.i >= 0 && u64(c.i) <= c.var->ty->size
+            && !meta_literal_objects_.contains(c.var) && !meta_extended_temporaries_.contains(c.var))
             m.variable = c.var;
-        else if (c.kind != ConstVal::Int || (c.i && t->base->kind != TypeKind::Func))
+        else if (c.kind != ConstVal::Int || (c.i && t->base->kind != TypeKind::Func)) {
+            if (fn_ && fn_->constexpr_kind == 3) return defer_reflection("#pointer", e, loc);
             fatal(loc, "invalid pointer in reflected constant");
+        }
         return reflect_entity(m, loc);
     }
     if (t->is_float()) {
@@ -67,11 +96,27 @@ Expr* Parser::reflect_constant_expr(Expr* e, SrcLoc loc) {
 
 Expr* Parser::reflection_value(MetaEntity m, SrcLoc loc) {
     if (m.kind == MetaKind::Object) {
-        Expr* e = var_ref(m.variable, loc);
+        Expr* e = reflected_subobject(m.variable, m.owner, m.value, loc, m.index);
+        if (!e) return meta_failure(loc, "invalid reflected subobject");
         e->ty = m.owner;
         return e;
     }
-    if (m.variable) return cast(addr_of(var_ref(m.variable, loc)), m.owner);
+    if (m.variable) {
+        if (m.index) {
+            const auto& step = member_paths_[m.index - 1];
+            Expr* owner = reflected_subobject(m.variable, step.owner, step.offset, loc, step.parent);
+            if (!owner || u32(m.value) - step.start > step.size) return meta_failure(loc, "invalid reflected member pointer");
+            Expr* e = nullptr;
+            for (const auto& f : step.owner->sd->fields)
+                if (f.name == step.name) e = member(owner, f, f.offset);
+            if (!e) return meta_failure(loc, "invalid projected subobject");
+            if (u32(m.value) != step.start) e = member(e, u32(m.value) - step.start, m.owner->base);
+            return cast(addr_of(e), m.owner);
+        }
+        Expr* root = var_ref(m.variable, loc);
+        if (m.value) root = member(root, u32(m.value), m.owner->base);
+        return cast(addr_of(root), m.owner);
+    }
     if (m.owner->is_float()) {
         Expr* e = mk(ExprKind::Float, m.owner, loc);
         std::memcpy(&e->fval, &m.value, sizeof m.value);
@@ -80,10 +125,52 @@ Expr* Parser::reflection_value(MetaEntity m, SrcLoc loc) {
     return int_lit(m.value, m.owner, loc);
 }
 
+Expr* Parser::splice_template(TemplateDef* td, Expr* object, SrcLoc loc) {
+    if (td && !object && td->ns == meta_namespace_.value && meta_query_templates_.contains(td->name))
+        return reflection_builtin_call(interner().name(td->name), false, loc);
+    if (!td || td->is_class || td->is_ctor || (object && !td->owner))
+        fatal(loc, "expected a function or variable template in expression splice");
+    bool explicit_args = is(Tok::Lt);
+    Vec<TArg> given;
+    if (explicit_args) given = parse_template_arg_list(td);
+    if (td->is_var) {
+        if (!explicit_args) fatal(loc, "a variable template splice requires a template argument list");
+        MetaEntity m = reflected(reflect_nonclass_specialization(td, std::move(given), loc));
+        return entity_splice(m, object, loc);
+    }
+    if (object) object = splice_object(object, td->owner, loc);
+    if (td->owner && !td->is_static && !td->xobj && !object)
+        fatal(loc, "member template splice requires an object");
+    if (is(Tok::LParen)) {
+        if (object && (!td->is_static || td->xobj))
+            return finish_member_template_call(object, {td}, given, parse_args(), loc);
+        Vec<Expr*> args = parse_args();
+        // A reflection designates one declaration. Ordinary lookup would
+        // also consider later overloads and names from other namespaces.
+        Vec<Func*> candidates;
+        if (!ruled_out(td, args) && deduce(td, args, given))
+            if (Func* f = instantiate_func(td, given)) candidates.push_back(f);
+        Func* f = pick_overload(candidates, args, loc, "spliced function template", td->name);
+        Expr* call = call_func(f, std::move(args), loc);
+        return object ? comma(object, call) : call;
+    }
+    if (object && !td->is_static) fatal(loc, "member template splice requires a call");
+    Expr* fn = fn_template_value(td, given, explicit_args, loc, true);
+    return object ? comma(object, fn) : fn;
+}
+
 Expr* Parser::reflection_template_call(StringView name, SrcLoc loc) {
     bool subst = name == "substitute" || name == "can_substitute";
     if (!subst && name != "reflect_constant" && name != "reflect_object" && name != "reflect_function")
         return nullptr;
+    Type* explicit_type = nullptr;
+    if (name == "reflect_constant" && accept(Tok::Lt)) {
+        explicit_type = type_name();
+        close_angle();
+        if (explicit_type->cv || explicit_type->kind == TypeKind::Ref || explicit_type->kind == TypeKind::Array
+            || explicit_type->kind == TypeKind::Func || explicit_type->kind == TypeKind::Void)
+            fatal(loc, "'reflect_constant' requires a cv-unqualified object type");
+    }
     expect(Tok::LParen);
     Expr* e = assignment();
     if (!subst) {
@@ -94,10 +181,18 @@ Expr* Parser::reflection_template_call(StringView name, SrcLoc loc) {
                 && e->ty->kind == TypeKind::Func ? nttp_default_func(e->a) : nullptr;
             if (!f && e->kind == ExprKind::Deref && e->ty->kind == TypeKind::Func && fn_ && fn_->constexpr_kind == 3)
                 return defer_reflection("#function", e->a, loc);
-            if (!f || f->next_overload || template_refs_.contains(f) || overload_refs_.contains(e)
+            if (!f || f->is_ctor || f->method == S_dtor || entity_deleted(f)
+                || f->next_overload || template_refs_.contains(f) || overload_refs_.contains(e)
                 || mixed_refs_.contains(e) || (f->cls && !f->is_static && !f->xobj))
                 fatal(loc, "'reflect_function' requires an unambiguous function");
             return reflect_entity(reflected_function(f), loc);
+        }
+        if (explicit_type && !same_type(explicit_type, e->ty)) {
+            if (!converts(e, explicit_type)) fatal(loc, "cannot initialize the parameter of 'reflect_constant'");
+            if (explicit_type->is_class()) {
+                Vec<Expr*> args{e};
+                e = finish_class_cast(explicit_type, args, nullptr, false, loc);
+            } else e = convert_arg(e, explicit_type);
         }
         return reflect_constant_expr(e, loc);
     }
@@ -246,8 +341,9 @@ bool Parser::reflection_template_arg(TemplateDef* td, Vec<TArg>& args, MetaEntit
         } else if (dest->kind == TypeKind::Ref) {
             if (m.kind != MetaKind::Object || dest->rref || !same_type(dest->base, m.owner)
                 || (m.owner->cv & ~Types::obj_cv(dest))) return false;
-            a.obj = m.variable;
-            a.ref = true;
+            a.obj = m.value || !same_type(m.owner, m.variable->ty)
+                ? nttp_global(ref(m.owner), m.variable, m.value, m.index) : m.variable;
+            a.ref = a.obj->ty->kind != TypeKind::Ref;
             a.ref_param = Types::obj_cv(dest) & Type::cv_const ? ref_nttp_const : ref_nttp_mark;
         } else if (m.kind == MetaKind::Object) {
             if (dest->is_class() && same_type(dest, m.owner)) {
@@ -255,12 +351,12 @@ bool Parser::reflection_template_arg(TemplateDef* td, Vec<TArg>& args, MetaEntit
                 a.obj = nttp_object(dest, reflection_value(m, loc), loc);
             } else {
                 if (m.owner->is_class() || (!m.variable->is_const && !m.variable->const_init)) return false;
-                Expr* c = reflect_constant_expr(var_value(m.variable, loc), loc);
+                Expr* c = reflect_constant_expr(reflection_value(m, loc), loc);
                 return reflection_template_arg(td, args, reflected(c), loc);
             }
         } else if (m.variable) {
             if (!dest->is_ptr() || !qual_converts(m.owner, dest)) return false;
-            a.obj = nttp_global(dest, m.variable, 0);
+            a.obj = nttp_global(dest, m.variable, m.value, m.index);
             a.obj->nttp = true;
         } else if (m.owner->is_float()) {
             if (!same_type(dest, m.owner)) return false;
@@ -290,16 +386,27 @@ Expr* Parser::evaluate_reflection_template(StringView name, i64 arg, i64 aux, Sr
     }
     if (name != "substitute" && name != "can_substitute") return nullptr;
     if (arg <= 0 || u64(arg) > meta_entities_.size() || meta_entities_[arg - 1].kind != MetaKind::Template)
-        fatal(loc, "'{}' requires a reflection of a template", name);
+        return meta_failure(loc, "'{}' requires a reflection of a template", name);
     if (aux <= 0 || u64(aux) > meta_ranges_.size()) fatal(loc, "expected reflection range");
     TemplateDef* td = meta_entities_[arg - 1].tmpl;
+    if (td->ns == meta_namespace_.value && meta_query_templates_.contains(td->name))
+        fatal(loc, "cannot instantiate a built-in reflection query as a user template");
+    ConceptDef* concept_def = nullptr;
+    if (meta_concepts_.contains(td)) {
+        auto it = concept_defs_.find(td->name);
+        if (it != concept_defs_.end()) concept_def = it->second;
+        while (concept_def && concept_def->td != td) concept_def = concept_def->other;
+        if (!concept_def) return meta_failure(loc, "definition of reflected concept is unavailable");
+    }
     Vec<MetaEntity> supplied;
     for (Expr* e : meta_ranges_[aux - 1]) {
+        if (e->kind == ExprKind::Int && !e->ival)
+            return meta_failure(loc, "invalid reflection argument to '{}'", name);
         MetaEntity m = reflected(e);
         if (m.kind != MetaKind::Type && m.kind != MetaKind::Value && m.kind != MetaKind::Enumerator
             && m.kind != MetaKind::Template && m.kind != MetaKind::Object && m.kind != MetaKind::Variable
             && m.kind != MetaKind::Function)
-            fatal(loc, "invalid reflection argument to '{}'", name);
+            return meta_failure(loc, "invalid reflection argument to '{}'", name);
         supplied.push_back(m);
     }
     Vec<TArg> args;
@@ -308,6 +415,9 @@ Expr* Parser::evaluate_reflection_template(StringView name, i64 arg, i64 aux, Sr
         for (auto m : supplied) if (!reflection_template_arg(td, args, m, loc)) return false;
         args = template_args(td, std::move(args));
         if (td->constraints() && !check_constraints(td, args)) return false;
+        // A well-formed concept-id may evaluate to false. can_substitute
+        // tests whether the template-id can be formed, not its truth value.
+        if (concept_def) return true;
         if (td->is_var) {
             Vec<TArg> given = args;
             return var_template_ref(td, loc, &given, true) != nullptr;
@@ -323,7 +433,9 @@ Expr* Parser::evaluate_reflection_template(StringView name, i64 arg, i64 aux, Sr
     };
     bool valid = softly(substitute);
     if (name == "can_substitute") return int_lit(valid, bool_type, loc);
-    if (!valid) fatal(loc, "invalid substitution into '{}'", interner().name(td->name));
+    if (!valid) return meta_failure(loc, "invalid substitution into '{}'", interner().name(td->name));
+    if (concept_def)
+        return reflect_entity({MetaKind::Value, bool_type, 0, nullptr, eval_concept(concept_def, std::move(args))}, loc);
     if (!td->is_class) return reflect_nonclass_specialization(td, std::move(args), loc);
     return reflect_specialization(td, args, type, loc);
 }
@@ -346,7 +458,6 @@ Expr* Parser::reflect_nonclass_specialization(TemplateDef* td, Vec<TArg> args, S
         m.variable = v->var;
         return reflect_entity(m, loc);
     }
-    if (td->next || td->plain) fatal(loc, "cannot reflect an unresolved overload set");
     Func* f = instantiate_func(td, args);
     if (!f || any_of(f->ty->params, [](Type* p) { return p->kind == TypeKind::Void; }))
         fatal(loc, "invalid function template specialization");
@@ -390,7 +501,7 @@ Expr* Parser::reflection_specialization_query(StringView name, MetaEntity m, Src
     if (it == meta_specialization_args_.end()) return nullptr;
     auto& [td, args] = it->second;
     if (name == "has_identifier") return pred(false);
-    if (name == "identifier_of") fatal(loc, "a template specialization has no identifier");
+    if (name == "identifier_of") return meta_failure(loc, "a template specialization has no identifier");
     if (name == "has_template_arguments") return pred(true);
     if (name == "template_of") return reflect_entity({MetaKind::Template, void_type, 0, td}, loc);
     return reflect_template_arguments(td, args, loc);

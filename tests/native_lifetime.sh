@@ -118,8 +118,8 @@ for o in -O0 -O3; do
         done
     done
 done
-for code in 'struct A { virtual ~A(); }; A::~A() {}' \
-            'struct B { int n; }; struct A : B { A(); }; A::A() {}' \
+for code in 'struct A { virtual ~A() noexcept(false); }; A::~A() noexcept(false) {}' \
+            'struct B { int n; }; struct A : virtual B { A(); }; A::A() {}' \
             'struct A { int n; ~A(); }; int take(A a) { return a.n; }' \
             'struct A { unsigned n:3; }; int get(const A& a) { return a.n; }' \
             'struct __attribute__((packed)) A { char c; int n; }; int get(A* p) { return p->n; }'; do

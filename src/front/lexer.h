@@ -360,6 +360,8 @@ struct LexOptions {
     bool omp_simd_only = false;
     bool ignore_omp = false;
     bool omp_preprocess = false;
+    u64 omp_target = 0;
+    bool (*omp_isa)(StringView, u64) = nullptr;
     bool reflection = false;
 };
 extern LexOptions lex_options;

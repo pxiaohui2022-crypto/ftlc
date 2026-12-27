@@ -101,6 +101,7 @@ struct ConstEval {
     }
     void env_push(Var* v, u32 b, i64 val = 0) {
         v->ce_slot = u32(env.size());
+        if (!union_aliases.empty()) union_aliases.erase(v->ce_slot);
         env.push_back({v, b, val});
     }
     u32* env_find(Var* v) {
@@ -154,7 +155,7 @@ struct ConstEval {
 
     Expr* cur = nullptr;
     [[gnu::noinline]] bool fail() {
-        steps = max_steps;
+        if (!pending_exception.type) steps = max_steps;
         return ok = false;
     }
     [[gnu::noinline]] bool hard_fail() {
@@ -398,12 +399,15 @@ struct ConstEval {
         return hard_fail();
     }
     usize freed = 0;
+    #include "front/consteval_unions.cpp"
+
     u32 new_block(usize n) {
         if (mem.size() > eval_max_blocks + freed) return limit("1,000,000 live objects"), 0;
         if (n > eval_max_block_bytes) return limit("an object of 64 MiB"), 0;
         if (!n) n = 1;
         if (top + n > (u64{1} << 32) - 1) return limit("4 GiB of objects"), 0;
         if (top + n > heap.size()) heap.resize(std::max({top + n, 2 * heap.size(), usize{64}}));
+        if (!union_members.empty()) union_members.erase(u32(mem.size()));
         Blk& B = mem.emplace_back();
         B.off = u32(top);
         B.size = u32(n);
@@ -718,9 +722,9 @@ struct ConstEval {
             default: std::memcpy(q, &v, 8); break;
         }
     }
-    void copy(i64 dst, i64 src, usize n) {
+    void copy(i64 dst, i64 src, usize n, Type* t = nullptr) {
         if (!n) return;
-        raw_read = true;
+        raw_read = union_members.empty() || !union_members.contains(u32(blk_of(src)));
         u8* s = at(src, n, false);
         raw_read = false;
         if (!s) return;
@@ -732,6 +736,7 @@ struct ConstEval {
                 note_escape(dst, w);
             }
         std::memmove(d, s, n);
+        if (!union_members.empty()) copy_union_members(dst, src, n, t);
     }
     void zero(i64 dst, usize n) {
         if (!n) return;
@@ -756,9 +761,11 @@ struct ConstEval {
         return ptr_of(b, 0);
     }
     bool relocate(Var* v, u32 b) {
+        restore_union_members(v, b);
         for (const Var::Reloc& r : v->relocs) {
             if (r.string_index < 0 && (!r.target || (r.target == v && !v->global))) return fail(), false;
             i64 s = (r.string_index >= 0 ? str_addr(r.string_index) : var_addr(r.target)) + r.addend;
+            if (r.member_path) s = projected_pointer(s, u32(r.member_path));
             if (!ok) return false;
             put_ptr(data(b) + r.offset, s);
         }
@@ -847,11 +854,19 @@ struct ConstEval {
         return load(var_addr(cur_fn->params[0]), cur_fn->params[0]->ty);
     }
 
-    i64 addr(Expr* e) {
+    i64 addr(Expr* e, bool writing = false, bool address_only = false) {
         if (!ok) return 0;
         switch (e->kind) {
             case ExprKind::Var: return var_addr(e->var);
             case ExprKind::Deref:
+                if (writing && !p->tracked_members_.empty()) {
+                    Expr* base = e->a->kind == ExprKind::Add ? e->a->a : e->a;
+                    while (base->kind == ExprKind::Cast) base = base->a;
+                    if (base->kind == ExprKind::AddrOf && base->a->ty->kind == TypeKind::Array) {
+                        Override subscript(writing_array, base);
+                        return eval(e->a);
+                    }
+                }
                 if (e->in_union && e->a->kind == ExprKind::Cast && e->a->a->ty->is_ptr()
                     && (bit_cast_opaque(e->ty) || bit_cast_opaque(e->a->a->ty->base))) {
                     if (trace)
@@ -859,11 +874,14 @@ struct ConstEval {
                                      "constant expression ([bit.cast])");
                     return hard_fail(), 0;
                 }
-                return eval(e->a);
+                if (!union_aliases.empty()) check_union_alias(e->a);
+                if (!ok) return 0;
+                if (address_only) return eval(e->a);
+                return projection_deref(eval(e->a), e->ty->size);
             case ExprKind::Member:
                 if (e->bit_width) return fail(), 0;
-                return addr(e->a) + e->ival;
-            case ExprKind::Comma: eval(e->a); return addr(e->b);
+                return union_member_address(e, addr(e->a, writing, address_only), writing, address_only);
+            case ExprKind::Comma: eval(e->a); return addr(e->b, writing, address_only);
             case ExprKind::Str: return str_addr(e->ival);
             default:
                 if (e->ty->is_aggregate()) return eval(e);
@@ -911,7 +929,14 @@ struct ConstEval {
     }
     void init_list(i64 base, Type* ty, Expr* list) {
         const Vec<Expr*>& items = list->cargs();
+        bool track = Parser::tracks_union(ty);
+        if (track && !items.empty()) union_access(ty, base, Parser::initialized_union_field(ty, list), true);
+        Parser::omitted_union_members(ty, 0, items.size(), [&](Type* t, u32 offset, u32 name) {
+            union_access(t, base + offset, name, true);
+        });
         for (usize i = 0; i < items.size() && ok; ++i) {
+            if (track && items[i]->kind == ExprKind::InitList && items[i]->ty == Types::void_type
+                && items[i]->cargs().empty()) continue;
             Type* et;
             i64 off;
             if (ty->kind == TypeKind::Array) {
@@ -937,7 +962,7 @@ struct ConstEval {
                     store(base + off + i64(k), Types::char_type, s[k]);
             } else if (et->is_aggregate() && overlapped_empty(ty, off, et)) {
                 eval(a);
-            } else if (et->is_aggregate()) copy(base + off, eval(a), et->size);
+            } else if (et->is_aggregate()) copy(base + off, eval(a), et->size, et);
             else store(base + off, et, eval(a));
         }
     }
@@ -955,17 +980,24 @@ struct ConstEval {
         v->loc = e->loc;
         if (!p->pointer_offsets(t, 0, offsets)
             || !p->image_relocs(*this, u32(b), t, v, offsets, v->data, v->relocs))
-            return hard_fail(), 0;
+            return throw_meta_exception(e, "reflect_constant", "object cannot be used as a template argument");
+        for (const auto& r : v->relocs)
+            if (!r.target || r.target->is_temp || p->meta_literal_objects_.contains(r.target)
+                || p->meta_extended_temporaries_.contains(r.target))
+                return throw_meta_exception(e, "reflect_constant", "invalid pointer in reflected constant");
         return p->reflect_constant_object(p->intern_nttp_object(v), e->loc)->ival;
     }
     i64 reflect_address(Expr* e, StringView op, i64 value) {
         Type* t = Types::unqual(e->a->ty);
+        u32 path = 0;
+        value = projection_storage(value, &path);
         u64 b = blk_of(value);
-        Var* v = b < mem.size() && value == ptr_of(u32(b)) && !mem[b].dead ? block_var(b) : nullptr;
-        if (v && (!v->global || v->tls || v->is_temp || p->meta_literal_objects_.contains(v))) return hard_fail(), 0;
+        Var* v = b < mem.size() && u32(value) <= mem[b].size && !mem[b].dead ? block_var(b) : nullptr;
+        if (v && (!v->global || v->tls || v->is_temp || p->meta_literal_objects_.contains(v)
+                  || p->meta_extended_temporaries_.contains(v))) v = nullptr;
         if (op == "#object") {
-            if (!v || !p->same_type(v->ty, t->base)) return hard_fail(), 0;
-            return p->reflect_object_var(v, e->loc)->ival;
+            if (Expr* result = p->reflect_object_at(v, t->base, u32(value), e->loc, path)) return result->ival;
+            return throw_meta_exception(e, "reflect_object", "object cannot be used as a template argument");
         }
         if (op == "#function" || (t->base->kind == TypeKind::Func && value)) {
             Func* f = nullptr;
@@ -979,10 +1011,12 @@ struct ConstEval {
             }
             if (!f || f->dispatcher || f->constexpr_kind == 3) return hard_fail(), 0;
             if (op == "#function") return p->reflect_entity(p->reflected_function(f), e->loc)->ival;
-        } else if (value && !v) return hard_fail(), 0;
+        } else if (value && !v)
+            return throw_meta_exception(e, "reflect_constant", "invalid pointer in reflected constant");
         Parser::MetaEntity m{Parser::MetaKind::Value, t};
         m.variable = v;
-        m.value = v ? 0 : value;
+        m.index = path;
+        m.value = v ? u32(value) : value;
         return p->reflect_entity(m, e->loc)->ival;
     }
     bool overlapped_empty(Type* outer, i64 off, Type* et) const {
@@ -995,8 +1029,10 @@ struct ConstEval {
         return false;
     }
     #include "front/reflection_options.cpp"
+    #include "front/consteval_exceptions.cpp"
 
     i64 eval(Expr* e) {
+        if (!ok) [[unlikely]] return 0;
         cur = e;
         if (++steps > max_steps) return step_limit(), 0;
         if (e->kind >= ExprKind::Add && e->kind <= ExprKind::Ge) return binary(e);
@@ -1034,6 +1070,7 @@ struct ConstEval {
                     i64 v = eval(e->b);
                     if (!ok) return 0;
                     r = &env[k];
+                    if (e->a->ty->is_ptr()) bind_union_alias(r->v, e->b, v);
                     if (r->b == reg) return r->val = norm(r->v->ty, v), v;
                     store(ptr_of(r->b, 0), e->a->ty, v);
                     return ok ? norm(e->a->ty, v) : 0;
@@ -1066,7 +1103,7 @@ struct ConstEval {
             case ExprKind::Deref:
             case ExprKind::Member: {
                 if (e->kind == ExprKind::Member && e->bit_width) {
-                    i64 unit = addr(e->a) + e->ival;
+                    i64 unit = union_member_address(e, addr(e->a), false);
                     return ok ? bf_load(unit, e->ty, e->bit_width, e->bit_offset) : 0;
                 }
                 i64 a = addr(e);
@@ -1074,7 +1111,7 @@ struct ConstEval {
                 if (no_reads) return fail(), 0;
                 return load_of(e, a);
             }
-            case ExprKind::AddrOf: return addr(e->a);
+            case ExprKind::AddrOf: return addr(e->a, e == writing_array, e != writing_array);
             case ExprKind::Cast: {
                 if (e->ty->kind == TypeKind::Void) {
                     eval(e->a);
@@ -1101,7 +1138,13 @@ struct ConstEval {
                     return weak_test();
                 return e->a->ty->is_float() ? dbl(v) == 0 : v == 0;
             }
-            case ExprKind::Comma: eval(e->a); return eval(e->b);
+            case ExprKind::Comma:
+                if (lex_options.native_object && !p->constant_throws_.empty() && p->constant_throws_.contains(e))
+                    return throw_value(e);
+                if (e->b->kind == ExprKind::Call && e->b->fn == p->throw_point_ && lex_options.cxx26)
+                    return throw_value(e->b);
+                eval(e->a);
+                return eval(e->b);
             case ExprKind::StmtExpr: {
                 Flow f = e->stmt->kind == StmtKind::Block ? exec_items(e->stmt) : exec(e->stmt);
                 if (f != Next) return fail(), 0;
@@ -1110,7 +1153,7 @@ struct ConstEval {
             case ExprKind::Assign: {
                 if (!cxx) return fail(), 0;
                 if (e->b->kind == ExprKind::InitList) {
-                    i64 dst = addr(e->a);
+                    i64 dst = addr(e->a, true);
                     if (e->a->kind == ExprKind::Member && overlapped_empty(e->a->a->ty, e->a->ival, e->a->ty)) return dst;
                     zero(dst, e->a->ty->size);
                     init_list(dst, e->a->ty, e->b);
@@ -1118,17 +1161,18 @@ struct ConstEval {
                 }
                 if (e->ty->is_aggregate()) {
                     i64 src = eval(e->b);
-                    i64 dst = addr(e->a);
+                    i64 dst = addr(e->a, true);
                     if (!(e->a->kind == ExprKind::Member && overlapped_empty(e->a->a->ty, e->a->ival, e->ty)))
-                        copy(dst, src, e->ty->size);
+                        copy(dst, src, e->ty->size, e->ty);
                     return dst;
                 }
                 if (e->a->kind == ExprKind::Member && e->a->bit_width) {
                     i64 v = eval(e->b);
-                    i64 unit = addr(e->a->a) + e->a->ival;
+                    i64 unit = union_member_address(e->a, addr(e->a->a, true), true);
                     return ok ? bf_store(unit, e->a->ty, e->a->bit_width, e->a->bit_offset, v) : 0;
                 }
                 i64 v = eval(e->b);
+                if (ok && e->a->kind == ExprKind::Var) bind_union_alias(e->a->var, e->b, v);
                 Slot* r = nullptr;
                 if (Blk* B = ok ? local_block(e->a, width(e->a->ty), &r) : nullptr) {
                     B->written = true;
@@ -1136,7 +1180,7 @@ struct ConstEval {
                     return v;
                 }
                 if (r) return r->val = norm(r->v->ty, v), v;
-                i64 a = addr(e->a);
+                i64 a = addr(e->a, true);
                 acc = e->a;
                 store(a, e->a->ty, v);
                 acc = nullptr;
@@ -1146,7 +1190,7 @@ struct ConstEval {
             case ExprKind::PostInc: {
                 if (!cxx) return fail(), 0;
                 if (e->a->kind == ExprKind::Member && e->a->bit_width) {
-                    i64 unit = addr(e->a->a) + e->a->ival;
+                    i64 unit = union_member_address(e->a, addr(e->a->a), false);
                     if (!ok) return 0;
                     i64 old = bf_load(unit, e->ty, e->a->bit_width, e->a->bit_offset);
                     i64 nv = bf_store(unit, e->ty, e->a->bit_width, e->a->bit_offset, old + e->ival);
@@ -1166,6 +1210,31 @@ struct ConstEval {
                 return e->kind == ExprKind::PreInc ? nv : old;
             }
             case ExprKind::Reflection: {
+                if (interner().name(u32(e->ival)) == "#input_array" || interner().name(u32(e->ival)) == "#input_string")
+                    return promote_input_range(e, interner().name(u32(e->ival)) == "#input_string");
+                if (interner().name(u32(e->ival)) == "#append_element") return append_input_element(e->a);
+                if (interner().name(u32(e->ival)) == "#sequence") {
+                    Vec<i64> items = meta_sequence(e->a);
+                    if (!ok) return 0;
+                    auto& range = p->meta_ranges_.emplace_back();
+                    for (i64 id : items) range.push_back(p->int_lit(id, p->meta_info_, e->loc));
+                    return i64(p->meta_ranges_.size());
+                }
+                if (interner().name(u32(e->ival)) == "#vector") {
+                    i64 id = eval(e->a);
+                    if (!ok || id <= 0 || u64(id) > p->meta_ranges_.size()) return hard_fail(), 0;
+                    const auto& items = p->meta_ranges_[usize(id-1)];
+                    i64 obj = ptr_of(new_block(e->ty->size));
+                    if (!ok || items.empty()) return obj;
+                    i64 data = ptr_of(new_heap_block(items.size() * p->meta_info_->size));
+                    if (!ok) return 0;
+                    store(obj + p->vec_off(HookId::vec_data), Types::char_ptr_type, data);
+                    store(obj + p->vec_off(HookId::vec_size), Types::long_type, i64(items.size()));
+                    store(obj + p->vec_off(HookId::vec_cap), Types::long_type, i64(items.size()));
+                    for (usize i = 0; ok && i < items.size(); ++i)
+                        store(data + i*p->meta_info_->size, p->meta_info_, items[i]->ival);
+                    return obj;
+                }
                 if (interner().name(u32(e->ival)) == "#is_string_literal") {
                     i64 ptr = eval(e->a);
                     u64 b = blk_of(ptr);
@@ -1173,6 +1242,7 @@ struct ConstEval {
                     // is not. Do not infer literal provenance from contents.
                     return ok && b < mem.size() && mem[b].literal && u32(ptr) < mem[b].size;
                 }
+                if (interner().name(u32(e->ival)) == "#exception") return make_exception(e);
                 if (interner().name(u32(e->ival)) == "#member_options")
                     return meta_options(e->a, e->b ? eval(e->b) : 0);
                 i64 id = eval(e->a);
@@ -1190,10 +1260,43 @@ struct ConstEval {
                 if (!ok) return 0;
                 StringView op = interner().name(u32(e->ival));
                 if (op == "#aggregate") return reflect_aggregate(e, id);
+                if (op == "#checked_copy") return checked_template_copy(e, id, aux);
                 if (op == "#array" || op == "#string" || op == "#scalar") return promote_array(e, op, id, aux);
                 if (op == "#object" || op == "#function" || op == "#pointer") return reflect_address(e, op, id);
+                Var* active = nullptr;
+                if ((op == "constant_of" || op == "extract") && id > 0 && u64(id) <= p->meta_entities_.size()) {
+                    auto m = p->meta_entities_[usize(id - 1)];
+                    Var* v = m.variable;
+                    if (m.kind == Parser::MetaKind::Variable && v && !v->global) {
+                        u32* block = env_find_any(v);
+                        if (block && *block < mem.size() && !mem[*block].dead) {
+                            active = v;
+                            Type* t = Types::unqual(v->ty);
+                            if ((m.function == cur_fn || p->meta_local_args_.contains({cur_fn, v}))
+                                && (t->is_integer() || t->is_float())) {
+                                if (op == "extract" && e->ty->kind == TypeKind::Ref) {
+                                    Type* target = Types::pointee(e->ty);
+                                    if (!p->same_type(target, t) || (v->ty->cv & ~target->cv)
+                                        || ((v->is_const || (v->cv & Var::obj_const)) && !(target->cv & Type::cv_const)))
+                                        return hard_fail(), 0;
+                                    return ptr_of(*block);
+                                }
+                                i64 value = load(ptr_of(*block), t);
+                                if (!ok) return 0;
+                                Parser::MetaEntity item{Parser::MetaKind::Value, t, 0, nullptr, value};
+                                if (op == "constant_of") return p->reflect_entity(item, e->loc)->ival;
+                                return eval(p->reflection_extract(item, e->ty, e->loc));
+                            }
+                        }
+                    }
+                }
+                Override live(p->meta_active_local_, active);
+                String message;
+                Override reporting(p->meta_failure_, &message);
                 Expr* result = p->evaluate_reflection(op, id, aux, e->ty, e->loc);
-                if (op == "extract") return e->ty->kind == TypeKind::Ref ? addr(result) : eval(result);
+                if (!message.empty()) return throw_meta_exception(e, op, message);
+                if (op == "extract" || op == "#span_data")
+                    return e->ty->kind == TypeKind::Ref ? addr(result) : eval(result);
                 if (!e->ty->is_aggregate()) return result->ival;
                 // Materialize string_view and member_offset in the same object
                 // store as other constant-evaluated aggregates.
@@ -1444,6 +1547,10 @@ struct ConstEval {
         };
         i64 a = side(e->a), b = side(count_or_b(e));
         if (!ok) return 0;
+        if (cmp && !projected_pointers.empty()) {
+            if (e->a->ty->is_ptr() || from_ptr(e->a)) a = projection_storage(a);
+            if (e->b->ty->is_ptr() || from_ptr(e->b)) b = projection_storage(b);
+        }
         if (!ot->is_float() && !ot->is_ptr() && !e->a->ty->is_ptr() && !e->b->ty->is_ptr()
             && !(((cmp && e->kind >= ExprKind::Lt) || e->kind == ExprKind::Sub) && from_ptr(e->a)))
             return binop_int(e, a, b);
@@ -1515,10 +1622,16 @@ struct ConstEval {
         return binop_int(e, a, b);
     }
     i64 in_object(Expr* e, i64 base, i64 r) {
-        u64 blk = blk_of(base);
+        u32 path = 0;
+        i64 object = projection_storage(base, &path);
+        u64 blk = blk_of(object);
         if (blk >= mem.size() || !mem[blk].size || !user_ub()) return r;
-        i64 off = i64(u64(r) - u64(ptr_of(u32(blk), 0)));
-        if (blk_of(r) == blk && off >= 0 && off <= i64(mem[blk].size)) return r;
+        i64 off = i64(u64(r) - u64(ptr_of(u32(blk_of(base)), 0)));
+        if (blk_of(r) == blk_of(base) && off >= 0 && off <= i64(mem[blk].size)) {
+            if (!path) return r;
+            auto& step = p->member_paths_[path - 1];
+            if (u32(r) - step.start <= step.size) return r;
+        }
         usize elem = e->ty->is_ptr() && e->ty->base->size ? e->ty->base->size : 1;
         return undefined(e, "pointer arithmetic to " + access_text(blk, off, elem));
     }
@@ -1815,6 +1928,7 @@ struct ConstEval {
         if (u32* slot = env_find(v); slot && mem[*slot].size == std::max<usize>(width(v->ty), 1)) {
             u32 b = *slot;
             mem[b] = Blk{mem[b].off, mem[b].size};
+            if (!union_members.empty()) union_members.erase(b);
             std::memset(data(b), 0, mem[b].size);
             return b;
         }
@@ -1827,7 +1941,7 @@ struct ConstEval {
         if (!ok) return 0;
         if (kind == 1) {
             if (e->kind == ExprKind::InitList) init_list(ptr_of(b, 0), t, e);
-            else copy(ptr_of(b, 0), eval(e), t->size);
+            else copy(ptr_of(b, 0), eval(e), t->size, t);
             return b;
         }
         if (kind == 2) {
@@ -1989,6 +2103,9 @@ struct ConstEval {
     i64 call(Expr* e) {
         Func* f = e->fn;
         if (!f || !cxx) return fail(), 0;
+        if (handled_exception && (f == p->exc_end_ || f == p->native_end_catch_)) return 0;
+        if (lex_options.native_object && handled_exception && p->constant_throws_.contains(e))
+            return throw_value(e);
         if (depth >= eval_max_call_depth)
             return limit("calls nested 512 deep (the limit is fixed: -fconstexpr-depth= has no effect)"), 0;
         if (stack_low()) return limit("the compiler's stack"), 0;
@@ -2003,7 +2120,7 @@ struct ConstEval {
             bool va_tail = f->va && i + 1 == na && ok, sv_hard = hard;
             long sv_steps = steps;
             i64 v = eval(args[i]);
-            if (va_tail && !ok) ok = true, hard = sv_hard, steps = sv_steps, v = 0;
+            if (va_tail && !ok && !pending_exception.type) ok = true, hard = sv_hard, steps = sv_steps, v = 0;
             argstack.push_back(v);
         }
         i64 r = 0;
@@ -2012,6 +2129,9 @@ struct ConstEval {
         if (f64 d; ok && na >= 2 && f->runtime && user_ub() && interner().name(f->name) == "__ftl_u128_from_f64"
             && !fp_fits_int(d = dbl(argstack[base + na - 2]), 128, !argstack.back())) [[unlikely]]
             return argstack.resize(base), undefined(e, cfmt("%g is out of the range of a 128-bit integer", d));
+        // If an argument threw, its own call boundary already unwound the
+        // caller's live objects. The enclosing call was never entered.
+        bool entered = ok;
         if (e->ival) [[unlikely]]
             r = alloc_call(e, f, base, replaced);
         else if (replaced) {
@@ -2019,6 +2139,10 @@ struct ConstEval {
         } else if (ok)
             r = call_with(e, f, base);
         argstack.resize(base);
+        if (entered && pending_exception.type && e->b) unwind_exception(e->b);
+        // A failed immediate invocation cannot be deferred to runtime. In
+        // particular a failed static_assert must not become just a warning.
+        if (!ok && f->constexpr_kind == 3 && !p->in_pattern_) hard = true;
         return r;
     }
     [[gnu::noinline]] i64 alloc_call(Expr* e, Func* f, usize base, bool replaced) {
@@ -2108,6 +2232,9 @@ struct ConstEval {
                 put(data(b), n, pv->ty, argstack[base + i]);
             }
         }
+        if (!p->tracked_members_.empty() && e && e->cargs().size() == nargs)
+            for (usize i = 0; i < nargs; ++i)
+                bind_union_alias(f->params[i], e->cargs()[i], argstack[base + i], saved_base, frame);
         ++depth;
         Func* saved_fn = cur_fn;
         cur_fn = f;
@@ -2121,6 +2248,12 @@ struct ConstEval {
         i64 r = ret;
         env.resize(frame);
         env_base = saved_base;
+        if (pending_exception.type && f->strict_noexcept) {
+            pending_exception = {};
+            if (trace) stop(e->loc, "exception escaped a noexcept function");
+            return hard_fail(), 0;
+        }
+        if (pending_exception.type) reclaim(start, Types::void_type, 0);
         if (!ok) return 0;
         Type* rt = f->ty->base;
         i64 slot = nargs ? argstack[base] : 0;
@@ -2197,9 +2330,13 @@ struct ConstEval {
                     Var* v = s->var;
                     Expr* x = s->expr;
                     if (x && x->kind == ExprKind::Assign && x->a->kind == ExprKind::Var && x->a->var == v
-                        && reg_type(v->ty) && x->a->ty->kind == v->ty->kind && s->clist().empty()) {
+                        && reg_type(v->ty) && x->a->ty->kind == v->ty->kind && s->clist().empty()
+                        && (!lex_options.reflection || !p->meta_locals_.contains(v))) {
                         i64 val = eval(x->b);
-                        if (ok) reg_set(v, val);
+                        if (ok) {
+                            reg_set(v, val);
+                            if (v->ty->is_ptr()) bind_union_alias(v, x->b, val);
+                        }
                         return end();
                     }
                     u32 b = decl_block(v);
@@ -2267,6 +2404,7 @@ struct ConstEval {
             case StmtKind::Break: return Brk;
             case StmtKind::Continue: return Cont;
             case StmtKind::Try:
+                if (lex_options.cxx26) return try_constant(s);
                 // Only standalone handlers have four saved-state statements.
                 // A native try starts directly with the user's first statement.
                 if (s->expr) return exec(s->body);
@@ -2301,6 +2439,9 @@ bool Parser::const_eval(Expr* e, i64* out, bool fp, bool allow_injection) {
     ev.allow_injection = allow_injection;
     i64 v = ev.eval(e);
     ev.no_leak(e->loc);
+    // Lazy declaration of the exception class can itself run constant
+    // evaluation. Diagnose the outer call that actually went uncaught.
+    if (ev.pending_exception.type) ce_last_ = {0, e, nullptr, nullptr};
     // The expression must not be replayed for diagnostics after a definition:
     // it would attempt to define the same class a second time.
     if (!ev.ok && ev.injected) ce_last_ = {};
@@ -2327,13 +2468,14 @@ Parser::ConstVal Parser::const_value(Expr* e, ConstVal::Mode mode) {
     ev.no_reads = no_reads;
     bool lvalue = mode == ConstVal::Address;
     bool sv = exchange(ce_no_ptr_int_, false);
-    i64 v = lvalue ? ev.addr(e) : ev.eval(e);
+    i64 v = lvalue ? ev.addr(e, false, true) : ev.eval(e);
     ce_no_ptr_int_ = sv;
     ev.no_leak(e->loc);
     ConstVal r;
     Type* t = lvalue ? nullptr : e->ty;
     if (!ev.ok || (t && (t->is_aggregate() || is_sf(t)))) return r;
     if (t && t->is_float()) return r.kind = ConstVal::Float, r.f = ConstEval::dbl(v), r;
+    if (!t || t->is_ptr() || t->kind == TypeKind::Ref) v = ev.projection_storage(v, &r.member_path);
     u64 b = ConstEval::blk_of(v);
     if (b >= ev.mem.size() || (t && !t->is_ptr() && t->kind != TypeKind::Ref && !ev.addr_ints)) {
         if constexpr (target_ptr_size == 4)
@@ -2352,7 +2494,7 @@ Parser::ConstVal Parser::const_value(Expr* e, ConstVal::Mode mode) {
     return r;
 }
 
-bool Parser::const_eval_data(Expr* e, Type* t, Vec<u8>& out, Vec<Var::Reloc>* relocs_out) {
+bool Parser::const_eval_data(Expr* e, Type* t, Vec<u8>& out, Vec<Var::Reloc>* relocs_out, UnionImage* active) {
     ce_hard_ = ce_off_end_ = false;
     ce_last_ = {1, e, t, nullptr};
     if ((!cxx() && !c_constexpr_) || !t->is_aggregate() || t->is_string() || t->is_vector()) return false;
@@ -2361,6 +2503,8 @@ bool Parser::const_eval_data(Expr* e, Type* t, Vec<u8>& out, Vec<Var::Reloc>* re
     ev.no_leak(e->loc);
     ce_hard_ = ev.hard, ce_off_end_ = ev.off_end;
     if (!ev.ok || !ev.mem[b].written) return false;
+    if (active)
+        if (auto it = ev.union_members.find(b); it != ev.union_members.end()) *active = it->second;
     Vec<u32> ptrs;
     if (relocs_out && pointer_offsets(t, 0, ptrs)) return image_relocs(ev, b, t, nullptr, ptrs, out, *relocs_out);
     if (!plain_data(t)) return false;
@@ -2401,7 +2545,12 @@ bool Parser::image_relocs(ConstEval& ev, u32 b, Type* t, Var* self, const Vec<u3
     UnorderedMap<u64, i64> str_of;
     UnorderedMap<u64, Var*> global_of;
     bool indexed = false;
-    for (u32 off : ptrs) {
+    // A scalar occupying the storage of an inactive pointer can have the
+    // same bits as an interpreter address. Only relocate active pointers.
+    Vec<u32> selected;
+    bool filter = !ptrs.empty() && ev.union_members.contains(b);
+    if (filter && !pointer_offsets(t, 0, selected, &ev.union_members[b])) return false;
+    for (u32 off : filter ? selected : ptrs) {
         i64 ptr;
         bool null_only = off & null_only_offset, in_union = off & union_offset;
         if constexpr (target_ptr_size == 4)
@@ -2420,6 +2569,8 @@ bool Parser::image_relocs(ConstEval& ev, u32 b, Type* t, Var* self, const Vec<u3
         if (!ptr) continue;
         if (null_only) return false;
         if (in_union && ConstEval::blk_of(ptr) >= ev.mem.size()) continue;
+        u32 path = 0;
+        ptr = ev.projection_storage(ptr, &path);
         u64 blk = ConstEval::blk_of(ptr);
         if (!indexed) {
             indexed = true;
@@ -2436,20 +2587,22 @@ bool Parser::image_relocs(ConstEval& ev, u32 b, Type* t, Var* self, const Vec<u3
         Var::Reloc r{off, i32(idx)};
         r.target = target;
         r.addend = u32(ptr);
+        r.member_path = path;
         relocs.push_back(r);
         std::memset(img.data() + off, 0, target_ptr_size);
     }
     out = std::move(img);
+    if (self) ev.save_union_members(self, b);
     return true;
 }
 
-bool Parser::pointer_offsets(Type* t, u32 base, Vec<u32>& out) {
+bool Parser::pointer_offsets(Type* t, u32 base, Vec<u32>& out, const UnionImage* active) {
     switch (t->vkind()) {
         case TypeKind::Array:
             for (i64 i = 0; i < t->count; ++i) {
                 usize n = out.size();
-                if (!pointer_offsets(t->base, base + u32(i) * t->base->size, out)) return false;
-                if (out.size() == n) break;
+                if (!pointer_offsets(t->base, base + u32(i) * t->base->size, out, active)) return false;
+                if (!active && out.size() == n) break;
             }
             return t->count >= 0;
         case TypeKind::Struct:
@@ -2458,17 +2611,30 @@ bool Parser::pointer_offsets(Type* t, u32 base, Vec<u32>& out) {
                 return t->size % 8 == 0;
             }
             if (!t->sd || (t->sd->polymorphic && !t->sd->vbases.empty())) return false;
+            if (active && tracks_union(t)) {
+                for (auto it = ConstEval::union_position(*active, base); it != active->end() && it->offset == base; ++it)
+                    if (it->owner == t->sd)
+                        for (const auto& f : t->sd->fields)
+                            if (f.name == it->name) return pointer_offsets(f.ty, base + f.offset, out, active);
+                return true;
+            }
             for (const Field& f : t->sd->fields) {
                 usize n = out.size();
-                if (!pointer_offsets(f.ty, base + f.offset, out)) return false;
+                if (!pointer_offsets(f.ty, base + f.offset, out, active)) return false;
                 if (t->sd->is_union || f.in_union)
                     for (; n < out.size(); ++n) out[n] |= union_offset;
             }
             for (const BaseSpec& b : t->sd->bases)
-                if (!pointer_offsets(b.ty, base + b.offset, out)) return false;
+                if (!pointer_offsets(b.ty, base + b.offset, out, active)) return false;
             return true;
         case TypeKind::Ptr:
         case TypeKind::Ref:
+            // Immediate query addresses are valid while evaluating a call,
+            // but cannot escape in a constexpr image, including a saved view.
+            if (meta_info_ && t->base->kind == TypeKind::Func && consteval_only_type(t->base)) {
+                out.push_back(base | null_only_offset);
+                return true;
+            }
             // Native callbacks carry symbolic addresses, not dispatch IDs.
             if (t->base->kind != TypeKind::Func || lex_options.native_object) out.push_back(base);
             else if constexpr (target_ptr_size == 4) out.push_back(base | fn_offset);
@@ -2501,6 +2667,11 @@ void Parser::explain_const_failure() {
     ev.trace = true;
     ev.frames.push_back({nullptr, nullptr, {}});
     ev.start(last.kind, last.e, last.t, last.v);
+    if (ev.pending_exception.type && !ev.recorded) {
+        ev.ok = true;
+        ev.stop(ev.pending_exception.site, ev.exception_reason);
+        ev.ok = false;
+    }
     ev.no_leak(last.e->loc);
     ce_hard_ = ev.hard, ce_off_end_ = ev.off_end;
     if (!ev.recorded) return;

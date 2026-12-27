@@ -418,6 +418,24 @@ void Parser::add_sret_param(Type*& fty, Vec<Var*>& params, const Type* shared) {
 
 Func* Parser::declare_func(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& params) {
     Func* f = declare_func_impl(name, ty, loc, params);
+    if (lex_options.native_object && cxx() && user_linkage_spec_ && !in_runtime() && !f->runtime
+        && !decl_internal_ && !cur_class_ && !f->cls && !block_fn_decl_ && f->extern_c != user_extern_c_)
+        fatal(loc, "conflicting language linkage for '{}'", interner().name(name));
+    if (lex_options.native_object && f->extern_c && depth() == 0 && !decl_internal_ && !in_runtime()) {
+        // Source-level C names and explicit assembler labels have different
+        // identities. Two differently named declarations can intentionally
+        // use the same ABI entry through an assembler label.
+        auto [it, fresh] = native_c_functions_.try_emplace(name, f);
+        Func* other = it->second;
+        if (!fresh && (!same_signature(f->ty, other->ty) || !same_type(f->ty->base, other->ty->base)
+                       || f->strict_noexcept != other->strict_noexcept))
+            fatal(loc, "conflicting C linkage declarations of '{}'", interner().name(name));
+        const Entry* global = lookup_in(0, name, false);
+        if (extern_c_vars_.contains(name) || (global && global->kind == EntryKind::Var && !global->rt))
+            fatal(loc, "C linkage function '{}' conflicts with a variable", interner().name(name));
+        if (u32 label = asm_label(name, loc)) f->name = label;
+        else if (other != f) f->name = other->name;
+    }
     // An overload can extend an existing lookup entry without a new declare().
     if (lex_options.reflection && !in_runtime() && depth() == 0 && !class_body_depth_ && !bringing_)
         note_reflected_declaration(name, EntryKind::Func, f, 0, loc);
@@ -524,6 +542,34 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
         t.params.erase(t.params.begin(), t.params.begin() + (f->hidden - hidden));
         return same_signature(&t, ty);
     };
+    // A linkage specification attaches its declarations to the global
+    // module. A hidden declaration can still conflict without making the
+    // other overloads visible to ordinary lookup.
+    if (parse_setup.native_module_dependency && !depth() && !force_global_ && !in_runtime()
+        && !user_extern_c_ && !module_scope(cur_ns_) && native_module_at(loc).empty() && name < table_.size())
+        for (const Entry& o : table_[name]) {
+            if (o.depth || o.rt || o.kind != EntryKind::Func || !module_scope(o.ns)
+                || !same_module_scope(o.ns, cur_ns_)) continue;
+            for (Func* f = static_cast<Func*>(o.p); f; f = f->next_overload)
+                if (!f->runtime && !f->extern_c && !(f->attrs & FnAttr::Internal) && !native_func_modules_.contains(f)
+                    && same_module_scope(f->ns, cur_ns_) && !cv_differs(f)
+                    && same_signature_from(f->ty, f->hidden, ty, hidden)) {
+                    auto deduced = [&](Type* r) { return r == auto_ret_ || r == auto_ref_ret_ || r == decltype_auto_ret_; };
+                    if (!deduced(f->ty->base) && !deduced(ty->base) && !same_type(f->ty->base, ty->base))
+                        fatal(loc, "conflicting return type for reachable function '{}'", interner().name(name));
+                    if (decl_internal_) fatal(loc, "static declaration of '{}' follows external declaration", interner().name(name));
+                }
+        }
+    if (module_scope(cur_ns_) && !depth() && !force_global_ && !decl_internal_ && name < table_.size())
+        for (const Entry& o : table_[name]) {
+            if (o.depth || o.rt || o.ns == cur_ns_ || o.kind != EntryKind::Func) continue;
+            for (Func* f = static_cast<Func*>(o.p); f; f = f->next_overload)
+                if (auto it = native_func_modules_.find(f); it != native_func_modules_.end()
+                    && module_redeclaration_scope(f->ns, it->second, loc) && same_redecl_signature(f) && !cv_differs(f)) {
+                    e = &o;
+                    break;
+                }
+        }
     auto make = [&]() {
         Func* f = arena().make<Func>();
         f->name = ns_mangle(name);
@@ -539,9 +585,10 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
         f->c_runtime = runtime_c_pos(pos_);
         f->param_cv = pcv;
         f->extern_c = cxx() && user_extern_c_ && !in_runtime() && !cur_class_;
-        // The private lookup scope of an imported declaration is not
-        // part of its C language linkage name.
-        if (f->extern_c && module_scope(cur_ns_)) f->name = name;
+        // A namespace (including the private lookup scope of an import)
+        // affects lookup but never qualifies an external C symbol.
+        if (f->extern_c && (module_scope(cur_ns_) || (lex_options.native_object && !decl_internal_)))
+            f->name = name;
         // A later redeclaration or definition inherits the first declaration's attachment.
         if (StringView module = native_module_at(loc); !module.empty())
             native_func_modules_.emplace(f, module);
@@ -2940,6 +2987,9 @@ Expr* Parser::floatn_call(StringView name, SrcLoc loc) {
 }
 
 Expr* Parser::call_func(Func* f, Vec<Expr*> args, SrcLoc loc, bool obj_first) {
+    if (!parse_setup.native_module_init.empty() && !f->runtime
+        && ((f->attrs & FnAttr::Internal) || internal_namespace(f->ns)) && module_exposure_body())
+        fatal(loc, "inline definition exposes TU-local function '{}'", interner().name(f->name));
     if (fold_wide() && !cxx() && f->c_runtime && !rt_folding_ && !in_runtime() && !unevaluated())
         if (Expr* e = rt_fold(f, args, loc)) return e;
     if (f->attrs & FnAttr::Deprecated) warn_deprecated_call(f, loc);
@@ -3110,7 +3160,8 @@ Expr* Parser::call_func(Func* f, Vec<Expr*> args, SrcLoc loc, bool obj_first) {
         fatal(
             loc, "wrong number of arguments to '{}'", interner().name(f->name));
     }
-    Expr* r = call_func_args(f, args, sret, loc);
+    Expr* r = !omp_variants_.empty() && omp_variants_.contains(f) && !unevaluated()
+        ? omp_variant_call(f, args, sret, loc) : call_func_args(f, args, sret, loc);
     if (obj_side) {
         bool lv = r->is_lvalue();
         r = comma(cast(obj_side, void_type), r);
@@ -3499,14 +3550,14 @@ void Parser::adl_cands(u32 sym, Vec<Expr*>& args, const Entry* seen, Vec<TArg>* 
     auto own = [&](u32 n) { return (!as.unnamed && (!n || !nss_[n].inl)) || contains(as.own, adl_ns(n)); };
     Vec<Pair<usize, bool>> found;
     for (u32 ns : nss) {
-        if (!lookup_in(ns, sym, false)) continue;
+        if (!lookup_in(ns, sym, false) && (!parse_setup.native_module_adl || sym >= table_.size())) continue;
         const auto& st = table_[sym];
         bool latest = true;
         for (usize i = st.size(); i-- > 0;) {
             if (st[i].depth != 0) continue;
             u32 n = st[i].ns;
             while (n != ns && n && nss_[n].inl) n = nss_[n].parent;
-            if (n != ns) continue;
+            if (n != ns && (!parse_setup.native_module_adl || !same_module_scope(n, ns))) continue;
             if (none_of(found, [&](const Pair<usize, bool>& x) { return x.first == i; }))
                 found.push_back({i, latest});
             latest = false;
@@ -3516,6 +3567,18 @@ void Parser::adl_cands(u32 sym, Vec<Expr*>& args, const Entry* seen, Vec<TArg>* 
         const Entry* e = &table_[sym][i];
         u32 ns = e->ns;
         if (seen && e->p == seen_p) continue;
+        // [basic.lookup.argdep]: ordinary namespace lookup is supplemented
+        // by exported declarations attached to the associated module, and
+        // by friends of reachable class definitions. A module's private
+        // namespace-scope overloads are not such friends.
+        bool friends_only = module_scope(ns) && !reachable_module(ns)
+            && none_of(nss, [&](u32 arg) {
+                return same_module_scope(ns_effective(ns), arg)
+                    && parse_setup.native_module_adl(module_scope(arg), module_scope(ns));
+            });
+        auto admitted = [&](Func* f) {
+            return !friends_only || associated_module_friend(f, work);
+        };
         if (ns == 0 && !(lib_class && e->kind == EntryKind::Template)
             && (e->kind == EntryKind::Func ? static_cast<Func*>(e->p)->runtime
                 : e->kind == EntryKind::Template ? static_cast<TemplateDef*>(e->p)->runtime
@@ -3540,13 +3603,24 @@ void Parser::adl_cands(u32 sym, Vec<Expr*>& args, const Entry* seen, Vec<TArg>* 
                 return false;
             };
             for (Func* f = static_cast<Func*>(e->p); f; f = f->next_overload)
-                if (!hidden(f) && (f->runtime || own(f->ns))) cands.push_back(f);
+                if (admitted(f) && !hidden(f) && (f->runtime || own(f->ns))) cands.push_back(f);
         } else if (e->kind == EntryKind::Template && !static_cast<TemplateDef*>(e->p)->is_class) {
             TemplateDef* first = static_cast<TemplateDef*>(e->p);
             if (!explicit_args)
                 for (Func* f = first->plain; f; f = f->next_overload)
-                    if (f->runtime || own(f->ns)) cands.push_back(f);
+                    if (admitted(f) && (f->runtime || own(f->ns))) cands.push_back(f);
             for (TemplateDef* td = first; td; td = td->next) {
+                // The namespace definition can be a separate declaration
+                // of a template befriended by a reachable class. Match the
+                // whole template head, not every overload of its name.
+                if (friends_only && !friend_tmpls_.contains(td)
+                    && none_of(friend_tmpls_, [&](const TemplateDef* decl) {
+                        return decl->fwd_decl && decl->name == sym && decl->owner && !native_template_module(td).empty()
+                            && contains(work, decl->owner->sd, &Type::sd)
+                            && same_module_scope(decl->owner->sd->ns, td->ns)
+                            && primary_module(native_template_module(decl)) == primary_module(native_template_module(td))
+                            && same_head(decl, td, sym) == 2;
+                    })) continue;
                 if ((!latest && td->fwd_decl && !td->def) || (!td->runtime && !own(td->ns))) continue;
                 Vec<TArg> bound = explicit_args ? *explicit_args : Vec<TArg>{};
                 if (adl_lib_soft_ && td->runtime) {
@@ -3623,7 +3697,7 @@ void Parser::drop_unassociated_friends(Vec<Func*>& cands, const Vec<Expr*>& args
     const AdlSet& as = adl_set(args);
     auto unassociated = [&](Func* f) {
         if (!f->hidden_in || !f->hidden_in->is_class()) return false;
-        return !contains(as.classes, f->hidden_in->sd, &Type::sd);
+        return !contains(as.classes, f->hidden_in->sd, &Type::sd) && !associated_module_friend(f, as.classes);
     };
     erase_if(cands, unassociated);
 }
@@ -4440,7 +4514,8 @@ Expr* Parser::user_operator_found(u32 sym, Vec<Expr*> operands, SrcLoc loc, bool
         if (std::none_of(cands.begin() + from, cands.end(), class_friend)) return;
         const AdlSet& as = adl_set(operands);
         erase_from(from, [&](Func* f) {
-            return class_friend(f) && !contains(as.classes, f->hidden_in->sd, &Type::sd);
+            return class_friend(f) && !contains(as.classes, f->hidden_in->sd, &Type::sd)
+                && !associated_module_friend(f, as.classes);
         });
     };
     bool no_class = none_of(operands, [](Expr* o) { return o->ty->is_struct(); });

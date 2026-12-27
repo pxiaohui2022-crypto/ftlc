@@ -13,6 +13,14 @@ __attribute__((noinline)) static char* __ftl_vec_alloc_aligned(long bytes, long 
 static char* __ftl_vec_alloc(long bytes, long esz) {
   return bytes <= 1024 || (esz & -esz) <= 16 ? (char*)malloc((unsigned long)bytes) : __ftl_vec_alloc_aligned(bytes, esz & -esz);
 }
+// The standalone small-block allocator aligns each size class. Host
+// malloc only guarantees max_align_t, even for a single element.
+char* __ftl_um_vec_alloc(long bytes, long esz) {
+  long al = esz & -esz;
+  char* p = al <= 16 ? (char*)malloc((unsigned long)bytes) : __ftl_vec_alloc_aligned(bytes, al);
+  if (!p) __ftl_out_of_memory();
+  return p;
+}
 __attribute__((noinline)) char* __ftl_vec_reservation(long bytes) {
   unsigned long lim[2];
   if (__builtin_syscall(__FTL_NR_getrlimit, 9, (long)lim) == 0 && lim[0] != ~0UL) return 0;
@@ -83,9 +91,13 @@ int __ftl_um_vec_set_capacity(struct __ftl_vec* v, long c, long esz) {
   v->cap = c;
   return 0;
 }
+void __ftl_um_vec_free(struct __ftl_vec* v);
+void __ftl_um_vec_assign_fill(struct __ftl_vec* v, long n, const char* x, long esz);
 void __ftl_um_all(void) {
   (void)__ftl_um_alloc, (void)__ftl_um_node_free, (void)__ftl_um_calloc, (void)__ftl_um_alloc_exc, (void)__ftl_um_aligned;
   (void)__ftl_um_alloc_aligned, (void)__ftl_um_vec_set_capacity, (void)__ftl_um_str_usable_for;
+  (void)__ftl_um_str_capacity, (void)__ftl_um_str_free, (void)__ftl_um_vec_free;
+  (void)__ftl_um_vec_alloc, (void)__ftl_um_vec_assign_fill, (void)__ftl_um_str_eq_heap, (void)__ftl_um_cmp_bytes_long;
 }
 int __ftl_vec_set_capacity(struct __ftl_vec* v, long c, long esz) {
   if (!__FTL_VEC_POISON && !v->p && !((unsigned long)(c | esz) >> 23) && c * esz <= 1024) {
@@ -109,11 +121,18 @@ __attribute__((noinline)) void __ftl_vec_reserve(struct __ftl_vec* v, long need,
   if ((unsigned long)c * (unsigned long)esz < (unsigned long)__ftl_vec_floor && esz <= 64) c = __ftl_vec_floor / esz;
   __ftl_vec_set_capacity(v, c, esz);
 }
-__attribute__((noinline)) void __ftl_vec_free(struct __ftl_vec* v) {
+static void __ftl_vec_destroy(struct __ftl_vec* v) {
   free(v->p);
   v->p = 0;
   v->n = 0;
   v->cap = 0;
+}
+__attribute__((noinline)) void __ftl_vec_free(struct __ftl_vec* v) { __ftl_vec_destroy(v); }
+// A growth operation may still read an argument in the old allocation
+// (e.g. emplace_back(v[0])). Drain the per-thread slot on destruction.
+void __ftl_um_vec_free(struct __ftl_vec* v) {
+  __ftl_free_later(0);
+  __ftl_vec_destroy(v);
 }
 void* __ftl_vecx_slot(struct __ftl_vec* v, long esz, char** np) {
   if (v->n < v->cap) {
@@ -273,6 +292,11 @@ void __ftl_vec_fill_copy(struct __ftl_vec* v, char* val, long esz, int kind) {
   for (long i = 0; i < n; i++) __ftl_elem_copy(v->p + i * esz, val, esz, kind);
 }
 long __ftl_reverse16(char* lo, char* hi, long esz);
+void __ftl_um_vec_assign_fill(struct __ftl_vec* v, long n, const char* x, long esz) {
+  // The scalar value is copied by the caller before a possible resize.
+  __ftl_vec_resize_uninit(v, n, esz);
+  __ftl_vec_fill_copy(v, (char*)x, esz, 0);
+}
 void __ftl_reverse(char* p, long n, long esz) {
   if (esz == 4 || esz == 8) {
     long k = __ftl_reverse16(p, p + n * esz, esz);

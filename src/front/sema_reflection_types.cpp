@@ -52,7 +52,16 @@ ReflectionTrait reflection_trait(StringView name) {
 Expr* Parser::reflection_info_range(SrcLoc loc) {
     Expr* input = is(Tok::LBrace) ? initializer() : assignment();
     if (Types::unqual(input->ty) == meta_range_) return input;
-    if (input->kind != ExprKind::InitList) fatal(input->loc, "expected a range of std::meta::info");
+    if (input->kind != ExprKind::InitList) {
+        meta_check_sequence(input);
+        Expr* seq = mk(ExprKind::Reflection, meta_range_, loc);
+        seq->a = input;
+        seq->ival = interner().intern("#sequence");
+        i64 id;
+        if (constant_int(seq, &id)) return int_lit(id, meta_range_, loc);
+        if (!fn_ || fn_->constexpr_kind != 3) fatal(loc, "expected a constant reflection sequence");
+        return seq;
+    }
     meta_ranges_.emplace_back();
     Expr* range = int_lit(i64(meta_ranges_.size()), meta_range_, loc);
     for (Expr* item : input->args()) {
@@ -132,18 +141,17 @@ Expr* Parser::evaluate_reflection_type(StringView name, i64 arg, i64 aux, SrcLoc
     if (kind == K::None) return nullptr;
     Vec<Type*> ts;
     auto add = [&](i64 id) {
-        if (id <= 0 || u64(id) > meta_entities_.size() || meta_entities_[id-1].kind != MetaKind::Type)
-            fatal(loc, "'{}' requires a reflection of a type", name);
+        if (id <= 0 || u64(id) > meta_entities_.size() || meta_entities_[id-1].kind != MetaKind::Type) return false;
         ts.push_back(meta_entities_[id-1].owner);
+        return true;
     };
     if (kind == K::Range || kind == K::TransformRange) {
-        if (aux) add(arg);
-        for (Expr* e : elements(aux ? aux : arg)) add(e->ival);
-    } else {
-        add(arg);
-        if (kind == K::Binary) add(aux);
-    }
-    if (ts.empty()) fatal(loc, "'{}' requires at least one type", name);
+        if (aux && !add(arg)) return meta_failure(loc, "'{}' requires a reflection of a type", name);
+        for (Expr* e : elements(aux ? aux : arg))
+            if (!add(e->ival)) return meta_failure(loc, "'{}' requires a reflection of a type", name);
+    } else if (!add(arg) || (kind == K::Binary && !add(aux)))
+        return meta_failure(loc, "'{}' requires a reflection of a type", name);
+    if (ts.empty()) return meta_failure(loc, "'{}' requires at least one type", name);
     Type* t = ts[0];
     if (name == "type_order") return type_order(t, ts[1], loc);
     if (name == "rank" || name == "extent") {
@@ -157,10 +165,10 @@ Expr* Parser::evaluate_reflection_type(StringView name, i64 arg, i64 aux, SrcLoc
         TemplateDef* td = named_template("tuple_size");
         Type* inst = td && (lib_tuple_like(t) || tuple_like(t)) ? instantiate_class(td, {TArg{t}}) : nullptr;
         Expr* size = inst ? static_member(inst, S_value, loc) : nullptr;
-        if (!size) fatal(loc, "incomplete type 'std::tuple_size<{}>'", Types::display(t));
+        if (!size) return meta_failure(loc, "incomplete type 'std::tuple_size<{}>'", Types::display(t));
         i64 count = const_int(size);
         if (name == "tuple_size") return int_lit(count, ulong_type, loc);
-        if (aux < 0 || aux >= count) fatal(loc, "tuple index out of bounds");
+        if (aux < 0 || aux >= count) return meta_failure(loc, "tuple index out of bounds");
     }
     bool transform = kind == K::Transform || kind == K::TransformRange || kind == K::Element;
     StringView base = name;
@@ -170,6 +178,13 @@ Expr* Parser::evaluate_reflection_type(StringView name, i64 arg, i64 aux, SrcLoc
     if (Types::unqual(t) == meta_info_) {
         if (base == "is_enum" || base == "is_scoped_enum" || base == "is_compound") return pred(false);
         if (base == "is_fundamental") return pred(true);
+    }
+    // The two consteval-only library classes use compact compiler handles.
+    // Their representation is not a user-visible enumeration.
+    if (Types::unqual(t) == meta_access_ || Types::unqual(t) == meta_options_type_) {
+        if (base == "is_enum" || base == "is_scoped_enum" || base == "is_scalar") return pred(false);
+        if (base == "is_class" || base == "is_compound") return pred(true);
+        if (base == "underlying_type") return meta_failure(loc, "'underlying_type' requires an enum type");
     }
     if (base == "is_structural") {
         // [temp.param] admits scalars, lvalue references and literal classes.
@@ -199,16 +214,16 @@ Expr* Parser::evaluate_reflection_type(StringView name, i64 arg, i64 aux, SrcLoc
     }
     if ((base == "make_signed" || base == "make_unsigned")
         && (!t->is_integer() || t->mem_of || t->kind == TypeKind::Bool || Types::unqual(t) == meta_info_))
-        fatal(loc, "'{}' requires an integral type other than bool or an enum", name);
+        return meta_failure(loc, "'{}' requires an integral type other than bool or an enum", name);
     if (base == "underlying_type" && (!t->is_enum || Types::unqual(t) == meta_info_))
-        fatal(loc, "'underlying_type' requires an enum type");
+        return meta_failure(loc, "'underlying_type' requires an enum type");
     if (!transform && (type_trait_name(base) || base == "is_nothrow_convertible")) {
         if (base != "is_same")
             for (Type* u : ts) complete_lazy(unref(u)->elem());
         return pred(trait_value(base, ts));
     }
     if (name == "invoke_result" && !evaluate_reflection_type("is_invocable_type", arg, aux, loc)->ival)
-        fatal(loc, "invalid invocation in 'invoke_result'");
+        return meta_failure(loc, "invalid invocation in 'invoke_result'");
     // Use the same library specializations and alias templates as <type_traits>.
     // In particular, user-provided tuple and common_type specializations apply.
     String symbol = String(base) + (transform ? "_t" : "_v");

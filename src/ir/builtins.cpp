@@ -377,11 +377,16 @@ static int lower_bit_builtin(const Module& m, Function& f, Block* b, usize& k, I
     }
     bool pop = (isa_of(m.isa, f) & Popcnt) && !f.no_popcnt && n.starts_with("__builtin_popcount");
     if (i->ops.size() == 1 && i->ty == Ty::I32
-        && (pop || (n.size() > 13 && (n.starts_with("__builtin_ctz") || n.starts_with("__builtin_clz"))))) {
+        && (pop || n.starts_with("__builtin_ctz") || n.starts_with("__builtin_clz"))) {
         StringView suf = StringView(n).substr(pop ? 18 : 13);
         Op op = pop ? Op::Popcnt : n[11] == 't' ? Op::Ctz : Op::Clz;
         Inst* x = i->ops[0];
         if ((suf == "ll" || suf == "l") && x->ty == Ty::I64) {
+            // Generic popcount widens its operand. Zero extension adds no set bits.
+            if (pop && x->op == Op::ZExt && x->ops[0]->ty == Ty::I32) {
+                call_becomes(i, op, {x->ops[0]});
+                return 1;
+            }
             Inst* c = IRBuilder(f).at(b, k).make(op, Ty::I64, {x});
             call_becomes(i, Op::Trunc, {c});
             return 1;

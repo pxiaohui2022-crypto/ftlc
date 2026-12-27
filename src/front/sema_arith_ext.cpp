@@ -953,8 +953,8 @@ Expr* Parser::cplx_binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
 }
 
 Expr* Parser::explicit_cast(Expr* e, Type* to) {
-    if (meta_info_ && to->kind != TypeKind::Void && !same_type(e->ty, to)
-        && (reflection_type(Types::unqual(e->ty)) || reflection_type(Types::unqual(to))))
+    if (meta_info_ && to->kind != TypeKind::Void && !same_type(unref(e->ty), unref(to))
+        && (reflection_type(Types::unqual(unref(e->ty))) || reflection_type(Types::unqual(unref(to)))))
         fatal(e->loc, "invalid cast involving a reflection value");
     if (sf_excess(e)) e->vec_elem = false;
     if (is_sf(to) && e->ty->is_enum) e = cast(e, promote(e->ty));
@@ -976,6 +976,10 @@ Expr* Parser::explicit_cast(Expr* e, Type* to) {
 }
 
 Expr* Parser::cast(Expr* e, Type* to, bool expl) {
+    if (to->native_pmf() && e->kind == ExprKind::Int && !e->ival && !mfp_overloads_.contains(e))
+        return int_lit(0, to, e->loc);
+    if (e->ty->native_pmf() && to->kind == TypeKind::Bool)
+        return cast(member(e, 0, long_type), to);
     if (e->ty == to && to->is_scalar() && e->kind != ExprKind::FuncRef) {
         return operand_type(e) == to ? e : un(ExprKind::Cast, to, e);
     }
@@ -1004,6 +1008,14 @@ Expr* Parser::cast_full(Expr* e, Type* to, bool expl) {
         return same_type(e->ty, to) ? e : scalar_cast(e, to);
     if (comma_func_ref(e)) [[unlikely]]
         return comma(e->a, cast_full(e->b, to, expl));
+    if (cxx() && to->mem_of && !in_runtime() && !expl && !cstyle_cast_
+        && (e->ty->kind == TypeKind::Func
+            || (e->ty->is_ptr() && !e->ty->mem_of && e->ty->base && e->ty->base->kind == TypeKind::Func))) {
+        // Free, static and explicit-object functions use ordinary pointers.
+        // The dispatch representation cannot make one a member pointer.
+        if (sfinae_fails()) return int_lit(0, to, e->loc);
+        fatal(e->loc, "cannot convert '{}' to '{}'", Types::display(e->ty), Types::display(to));
+    }
     if (expl && cxx() && to->is_string() && e->ty->is_class() && is_str_view((e = view_template_arg(e))->ty)) {
         Var* t = owned_temp(string_type, e->loc);
         return assign(var_ref(t, e->loc), e);
@@ -1394,6 +1406,12 @@ Expr* Parser::convert_arg(Expr* e, Type* to) {
         if (Expr* c = ref_conversion(e, to->base, to)) return addr_of(c);
     if (to->kind == TypeKind::Ref) {
         Type* base = to->base;
+        if (base->native_pmf() && to->copy_in) {
+            Var* tmp = new_temp(base, e->loc);
+            tmp->is_temp = Var::call_copy;
+            Expr* init = assign(var_ref(tmp, e->loc), cast(e, base));
+            return comma(init, addr_of(var_ref(tmp, e->loc)));
+        }
         if (base->is_class()) {
             bool same = e->ty->is_class() && (e->ty->sd == base->sd || is_base_of(base, e->ty, nullptr));
             if (same && e->ty->sd != base->sd) check_base_access(base, e->ty, e->loc);
@@ -1520,6 +1538,7 @@ Expr* Parser::materialize(Expr* e) {
 }
 
 Expr* Parser::condition(Expr* e) {
+    if (e->ty->native_pmf()) return member(e, 0, long_type);
     if (is_cplx(e->ty))
         return cplx_binary(ExprKind::Ne, e, int_lit(0, int_type, e->loc), e->loc);
     if (is_sf(e->ty)) return sf_binary(ExprKind::Ne, e, sf_const(e->ty, {}, e->loc), e->loc);

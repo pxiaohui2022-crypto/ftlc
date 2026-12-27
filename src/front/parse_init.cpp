@@ -755,7 +755,14 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
             fatal(e->loc, "initializer of a variable whose type is incomplete");
         if (ty->kind == TypeKind::Array && ty->size == 0 && !e->args().empty())
             fatal(e->loc, "initialization of a flexible array member in a nested object");
+        if (tracks_union(ty) && !e->args().empty())
+            union_images_[g].push_back({ty->sd, off, initialized_union_field(ty, e), ty->size});
+        omitted_union_members(ty, off, e->args().size(), [&](Type* t, u32 offset, u32 name) {
+            union_images_[g].push_back({t->sd, offset, name, t->size});
+        });
         for (usize i = 0; i < e->args().size(); ++i) {
+            if (tracks_union(ty) && e->args()[i]->kind == ExprKind::InitList && e->args()[i]->ty == void_type
+                && e->args()[i]->cargs().empty()) continue;
             if (ty->is_class() && ty->sd->fields[i].bit_width) {
                 const Field& f = ty->sd->fields[i];
                 Expr* a = e->args()[i];
@@ -798,6 +805,12 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
         if (s->kind == ExprKind::Var && s->var != g && s->var->global && s->var->const_agg
             && s->var->data.size() >= from + ty->size && same_type(e->ty, ty)) {
             copy_image(g, off, s->var, ty->size, from);
+            if (auto i = union_images_.find(s->var); i != union_images_.end())
+                for (auto item : i->second)
+                    if (item.offset >= from && item.offset - from < ty->size) {
+                        item.offset += off - from;
+                        union_images_[g].push_back(item);
+                    }
             return;
         }
     }
@@ -824,6 +837,14 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
 
 bool Parser::write_scalar(Var* g, Type* ty, Expr* e, u32 off) {
     u8* at = g->data.data() + off;
+    if (ty->native_pmf()) {
+        if (e->kind != ExprKind::Int) return false;
+        if (!e->ival) return true;
+        if (!e->pmf_image || e->pmf_image->data.size() != 16)
+            fatal(e->loc, "--native-object: invalid member pointer initializer");
+        copy_image(g, off, e->pmf_image, 16);
+        return true;
+    }
     if (e->kind == ExprKind::Int && !ty->is_float()) return std::memcpy(at, &e->ival, ty->size), true;
     if (e->kind == ExprKind::Float) return write_float_const(at, ty->is_float() ? ty : e->ty, e->fval), true;
     ConstVal c = const_value(e);
@@ -835,6 +856,7 @@ bool Parser::write_scalar(Var* g, Type* ty, Expr* e, u32 off) {
             Var::Reloc r{off, c.var ? -1 : i32(c.str)};
             r.target = c.var;
             r.addend = c.i;
+            r.member_path = c.member_path;
             g->relocs.push_back(r);
             return true;
         }

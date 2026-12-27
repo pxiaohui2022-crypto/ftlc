@@ -1866,7 +1866,9 @@ PreludeSelection prelude_selection(StringView src, TextScan* scanned, bool cxx) 
     }
     if (!cxx) return sel;
     if (Ftl::lex_options.contracts && names_contracts(src) && seen.insert("contracts").second) sel.headers.push_back("contracts");
-    if (Ftl::lex_options.reflection && seen.insert("string_view").second) sel.headers.push_back("string_view");
+    if (Ftl::lex_options.reflection)
+        for (StringView h : {"string_view", "array", "span"})
+            if (seen.insert(h).second) sel.headers.push_back(h);
     if (!sel.all) add_implied_algorithm_header(src, sel.headers);
     if (!sel.all && !seen.contains("unordered_map") && !seen.contains("unordered_set") && seen.contains("functional")
         && (src.find("unordered_") != StringView::npos || src.find("boyer_moore") != StringView::npos))
@@ -3187,6 +3189,12 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         Ftl::lex_options.native_object = opt.native_object;
         Ftl::lex_options.gnu_string_abi = opt.gnu_string_abi;
         Ftl::lex_options.native_omp = opt.native_omp;
+        Ftl::lex_options.omp_target = opt.isa;
+        Ftl::lex_options.omp_isa = [](StringView feature, u64 isa) {
+            for (const auto& f : isa_flags)
+                if (feature == f.name) return (isa & f.set) == f.set;
+            return false;
+        };
         Ftl::lex_options.ignore_omp = opt.omp_specified && !opt.native_omp;
         Ftl::lex_options.omp_preprocess = opt.preprocess;
         if (warn_requested(Warn::Include)) main_text = src, hygiene = true;
@@ -3523,14 +3531,14 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         };
         bool cpp = prog.native_cxx_names.contains(f);
         auto argument = [&](Type* t) {
-            if (t->is_struct() || (t->kind == TypeKind::Ref && t->copy_in)) {
-                Type* p = t->is_struct() ? t : t->base;
+            if (t->is_aggregate() || (t->kind == TypeKind::Ref && t->copy_in)) {
+                Type* p = t->is_aggregate() ? t : t->base;
                 return native_aggregate_type(p) || (cpp && native_owned_type(p));
             }
             return scalar(t) || (cpp && t->kind == TypeKind::Ref) || (t->is_integer() && t->size < 4);
         };
         if ((cxx && !f->extern_c && f != prog.main && !cpp) || f->ty->variadic || f->va
-            || f->hidden != int(cpp && f->method && !f->is_static) + int(f->ty->base->is_struct())
+            || f->hidden != int(cpp && f->method && !f->is_static) + int(f->ty->base->is_aggregate())
             || (f->ty->base->kind != TypeKind::Void && !argument(f->ty->base))
             || !std::all_of(f->ty->params.begin(), f->ty->params.end(), argument))
             fatal("--native-object: unsupported C ABI signature for '{}'", interner().name(f->name));
@@ -3543,7 +3551,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             if (f->user_def || f->ns || f->method || f->hidden || f->va
                 || t->variadic || t->noproto) return false;
             const Type* ret = t->base;
-            if (name == "abs" && t->params.size() == 1 && t->params.front() == ret) {
+            if ((name == "abs" || (name == "fabs" && ret->is_float()))
+                && t->params.size() == 1 && t->params.front() == ret) {
                 // The C++ overload name alone does not identify a C ABI.
                 const char* symbol = ret == Types::int_type ? "abs" : ret == Types::long_type ? "labs"
                                    : ret == Types::llong_type ? "llabs" : ret == Types::double_type ? "fabs"
@@ -3551,6 +3560,17 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 if (!symbol) return false;
                 prog.native_cxx_names.emplace(f, symbol);
                 return true;
+            }
+            if (f->c_runtime && ret == Types::double_type && t->params.size() >= 2 && t->params[0] == ret) {
+                const Type* last = t->params.back();
+                bool exponent = last->kind == TypeKind::Ptr && last->base == Types::int_type;
+                if (t->params.size() == 2) {
+                    if (name == "frexp" && exponent) return true;
+                    if (name == "modf" && last->kind == TypeKind::Ptr && last->base == ret) return true;
+                    if ((name == "ldexp" || name == "scalbn") && last == Types::int_type) return true;
+                    if (name == "scalbln" && last == Types::long_type) return true;
+                }
+                if (name == "remquo" && t->params.size() == 3 && t->params[1] == ret && exponent) return true;
             }
             if (ret->is_integer() && ret->size == 8 && t->params.size() == 1) {
                 const Type* arg = t->params[0];
@@ -3581,7 +3601,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             static constexpr StringView unary[] = {
                 "acos", "asin", "atan", "cos", "sin", "tan", "acosh", "asinh", "atanh", "cosh", "sinh",
                 "tanh", "exp", "exp2", "expm1", "log", "log10", "log1p", "log2", "logb", "cbrt", "erf",
-                "erfc", "tgamma", "lgamma", "ceil", "floor", "nearbyint", "rint", "round", "trunc"
+                "erfc", "tgamma", "lgamma", "ceil", "floor", "nearbyint", "rint", "round", "trunc", "sqrt", "fabs"
             };
             static constexpr StringView binary[] = {
                 "atan2", "pow", "hypot", "copysign", "fmod", "remainder", "fdim", "fmin", "fmax", "nextafter"
@@ -3621,6 +3641,16 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             }
             if (!f->runtime || f->in_class || f->tmpl_inst) continue;
             StringView name = interner().name(f->name);
+            if (opt.native_cxx && !f->user_def && !f->cls && !f->ns && name == "__ftl_out_of_memory") {
+                f->body = nullptr;
+                prog.native_cxx_names.emplace(f, "_ZSt17__throw_bad_allocv");
+                continue;
+            }
+            if (opt.native_cxx && !f->user_def && !f->cls && !f->method && name == "__ftl_str_length_fail") {
+                f->body = nullptr;
+                prog.native_cxx_names.emplace(f, "_ZSt20__throw_length_errorPKc");
+                continue;
+            }
             if (name == "__ftl_pure_virtual" && !f->user_def && !f->ns && !f->method) {
                 f->body = nullptr;
                 prog.native_cxx_names.emplace(f, "__cxa_pure_virtual");
@@ -3631,16 +3661,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     && (name == "mallinfo2" || name == "malloc_trim")) f->extern_c = true;
                 continue;
             }
-            // Objects and DSOs must use the host allocation family in both
-            // directions. Never pair the standalone heap with glibc free.
-            bool host_libc = f->c_runtime && !f->user_def && !f->ns && !f->method
-                && (name == "malloc" || name == "calloc" || name == "realloc" || name == "free"
-                    || name == "aligned_alloc" || name == "posix_memalign" || name == "malloc_usable_size"
-                    || name == "puts" || name == "putchar" || name == "strlen" || name == "strcmp" || name == "strncmp" || name == "strcpy"
-                    || name == "strncpy" || name == "strcat" || name == "strncat" || name == "strchr"
-                    || name == "strrchr" || name == "strstr" || name == "strspn" || name == "strcspn"
-                    || name == "strpbrk" || name == "labs" || name == "llabs");
-            if (host_libc || name == "memset" || name == "memcpy" || name == "memmove" || name == "memcmp"
+            if (native_host_libc(f) || name == "memset" || name == "memcpy" || name == "memmove" || name == "memcmp"
                 || name == "qsort" || name == "bsearch" || name == "atexit" || native_math(f, name)) {
                 f->body = nullptr;
                 f->extern_c = true;
@@ -3656,7 +3677,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         }
         prog.roots.clear();
         for (Func* f : prog.funcs)
-            if (f->body && !f->runtime && !f->lazy && !f->dispatcher && !f->implicit
+            if (f->body && !f->runtime && !f->lazy && !f->dispatcher && (!f->implicit || prog.native_weak_instances.contains(f))
                 && !(f->attrs & FnAttr::Internal) && (!cxx || f->extern_c || f == prog.main || prog.native_cxx_names.contains(f))) {
                 native_signature(f);
                 prog.roots.push_back(f);
@@ -3712,6 +3733,33 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 u.irf->native_return_bytes = ret->bit_unsigned() ? i8(ret->size) : -i8(ret->size);
             if (auto it = prog.native_cxx_names.find(u.fn); it != prog.native_cxx_names.end()) u.irf->name = it->second;
         }
+        // The integer bit builtins have self-contained software definitions
+        // for targets on which IR lowering cannot select a single instruction.
+        auto bit_helper = [](StringView name) {
+            if (name == "__ftl_bitg" || name == "__ftl_bi_bitg" || name == "__ftl_stdc") return true;
+            if (name == "__ftl_ovf" || name == "__ftl_ovf128" || name == "__ftl_divlu"
+                || name == "__builtin_ftl_mulhi_u64" || name == "__builtin_ftl_mulhi_s64") return true;
+            // Internal integer operations use the compiler's two-limb representation.
+            // Do not relax the external ABI checks for by-value __int128 parameters.
+            if (name.starts_with("__ftl_u128_")) {
+                static constexpr StringView integer_ops[] = {
+                    "mk", "from", "wrap", "and", "or", "xor", "not", "neg", "shl", "lshr", "ashr",
+                    "ucmp", "scmp", "add", "sub", "mul", "divmod_to", "udiv", "urem", "sdiv", "srem"
+                };
+                return contains(integer_ops, name.substr(11));
+            }
+            if (!name.starts_with("__builtin_")) return false;
+            name.remove_prefix(10);
+            static constexpr StringView fixed[] = {
+                "bswap16", "bswap32", "bswap64", "rotateleft8", "rotateleft16", "rotateleft32", "rotateleft64",
+                "rotateright8", "rotateright16", "rotateright32", "rotateright64"
+            };
+            if (contains(fixed, name)) return true;
+            if (name.ends_with("ll")) name.remove_suffix(2);
+            else if (name.ends_with('l')) name.remove_suffix(1);
+            return name == "clz" || name == "ctz" || name == "popcount" || name == "parity"
+                || name == "ffs" || name == "clrsb";
+        };
         for (const auto* f : mod.funcs) {
             // These helpers use only arithmetic and local data. Keep their
             // definitions private to each object.
@@ -3719,9 +3767,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                                                || f->name.starts_with("_mm512_"));
             bool local_helper = simd || f->name == "isfinite" || f->name == "isinf" || f->name == "isnan"
                              || f->name == "isnormal" || f->name == "signbit"
-                             || f->name == "__builtin_clzl" || f->name == "__builtin_clzll"
+                             || bit_helper(f->name)
                              || f->name == "__builtin_is_constant_evaluated" || f->name == "is_constant_evaluated";
-            if ((f->is_runtime && !f->tmpl_inst && !f->in_class && !local_helper)
+            if ((f->is_runtime && !f->tmpl_inst && !f->in_class && !local_helper && !f->native_local_runtime)
                 || f->fnptr_thunk || f->dispatch_arg >= 0 || f->naked_asm)
                 fatal("--native-object: unsupported runtime or indirect call '{}'", f->name);
         }
@@ -4233,9 +4281,11 @@ int native_link(int argc, char** argv, bool automatic_omp = false) {
     if (!status) {
         // cc does not add the C++ ABI runtime. Keep libraries after objects
         // for --as-needed and resolve libm even with pre-C++26 contracts off.
-        if (cxx_link) {
+        // An OpenMP C worker that makes indirect calls also uses the GNU
+        // personality to prevent unwinding into a foreign scheduler.
+        if (cxx_link || omp) {
             if (!contains(link_args, "-lstdc++")) link_args.push_back("-lstdc++");
-            if (!contains(link_args, "-lm")) link_args.push_back("-lm");
+            if (cxx_link && !contains(link_args, "-lm")) link_args.push_back("-lm");
         }
         if (omp && runtime.empty()) link_args.push_back("-lgomp");
         if (omp && !contains(link_args, "-pthread")) link_args.push_back("-pthread");
@@ -4327,6 +4377,8 @@ int main_on_large_stack(int argc, char** argv) {
     Options opt = parse_args(wp.argc, wp.argv);
     String resolved_header;
     if (opt.system_header_unit || opt.user_header_unit) {
+        // Header lookup precedes compile(), including feature-gated units.
+        Ftl::lex_options.reflection = opt.reflection;
         IncludeFiles search{opt.include_dirs, opt.quote_count};
         resolved_header = search.resolve_include(opt.input, opt.system_header_unit, "");
         if (!resolved_header.empty()) opt.inputs[0] = opt.input = resolved_header.c_str();

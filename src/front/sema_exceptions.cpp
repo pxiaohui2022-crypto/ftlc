@@ -145,7 +145,8 @@ Expr* Parser::arm_cleanup(Expr* cleanup, usize mark, Expr* slot) {
 }
 
 Expr* Parser::throw_expr(SrcLoc loc) {
-    if (lex_options.native_object && !in_runtime()) {
+    bool immediate = fn_ && fn_->constexpr_kind == 3;
+    if (lex_options.native_object && !in_runtime() && !immediate) {
         if (is(Tok::Semi) || is(Tok::RParen) || is(Tok::Comma) || is(Tok::Colon)) {
             if (!fn_ || native_try_fn_ != fn_ || try_fn_ == fn_)
                 fatal(loc, "--native-object: rethrow requires a native exception handler");
@@ -154,7 +155,10 @@ Expr* Parser::throw_expr(SrcLoc loc) {
             Func* rethrow = internal_func(interner().intern("__cxa_rethrow"), void_type, {});
             rethrow->extern_c = true;
             rethrow->compiler_helper = false;
-            return call(rethrow, {}, loc);
+            Expr* point = call(rethrow, {}, loc);
+            if (lex_options.cxx26 && fn_->constexpr_kind >= 2)
+                constant_throws_[point] = {nullptr, nullptr, nullptr, point->b};
+            return point;
         }
         if (fn_ && fn_->strict_noexcept && try_fn_ != fn_)
             fatal(loc, "--native-object: throwing inside noexcept requires a termination handler");
@@ -263,11 +267,19 @@ Expr* Parser::throw_expr(SrcLoc loc) {
         seq = comma(seq, assign(un(ExprKind::Deref, t, var_ref(p, loc)), var_ref(value, loc)));
         Expr* transfer = call(raise, {cast(var_ref(p, loc), vp), cast(addr_of(var_ref(info, loc)), vp),
                                       cast(int_lit(0, long_type), vp)}, loc);
-        return unwind(seq, transfer);
+        Expr* point = unwind(seq, transfer);
+        if (lex_options.cxx26 && fn_ && fn_->constexpr_kind >= 2) {
+            // Native lowering uses the platform EH ABI only at run time.
+            // Its scalar operand and lifetime still obey constexpr rules.
+            Expr* init = assign(un(ExprKind::Deref, t, var_ref(p, loc)), e);
+            constant_throws_[point] = {p, init, nullptr, handled ? exc_cleanup() : cleanup};
+        }
+        return point;
     }
     init_exceptions();
     Expr* seq = nullptr;
     int thrown = 0;
+    ConstantThrow ce;
     if (!(is(Tok::Semi) || is(Tok::RParen) || is(Tok::Comma) || is(Tok::Colon))) {
         Expr* e = assignment();
         Type* t = Types::unqual(e->ty);
@@ -299,7 +311,10 @@ Expr* Parser::throw_expr(SrcLoc loc) {
             else e->xvalue = true;
         }
         Expr* el = t->is_class() ? elide_into(obj, e) : nullptr;
-        seq = comma(seq, el ? el : t->is_class() ? copy_into(obj, e, loc, true) : copy_owning(obj, e, loc, true));
+        Expr* construct = el ? el : t->is_class() ? copy_into(obj, e, loc, true) : copy_owning(obj, e, loc, true);
+        seq = comma(seq, construct);
+        if (lex_options.cxx26 && fn_ && fn_->constexpr_kind >= 2)
+            ce = {p, construct, t->is_class() ? destroy(obj, false) : nullptr};
         seq = comma(seq, assign(var_ref(exc_obj_, loc), cast(var_ref(p, loc), ptr(void_type))));
         thrown = exc_type_id(t);
         seq = comma(seq, assign(var_ref(exc_type_, loc), int_lit(thrown, int_type, loc)));
@@ -315,6 +330,10 @@ Expr* Parser::throw_expr(SrcLoc loc) {
     seq = comma(seq, assign(var_ref(exc_active_, loc), int_lit(1, int_type, loc)));
     Expr* point = call(throw_point_, {}, loc);
     point->ival = thrown;
+    if (lex_options.cxx26 && fn_ && fn_->constexpr_kind >= 2) {
+        ce.cleanup = point->b;
+        constant_throws_[point] = ce;
+    }
     return comma(seq, point);
 }
 
@@ -411,14 +430,17 @@ Stmt* Parser::native_try_stmt(SrcLoc loc) {
     Var* record = new_temp(int_type, hl);
     record->cleanup = native_end_catch_;
     live_.push_back({record, depth(), false, true});
-    h->body = close_scope_after(body_block(), hl);
+    Stmt* body = body_block();
+    if (lex_options.cxx26 && fn_->constexpr_kind >= 2)
+        constant_catches_[h] = {base, body, false};
+    h->body = close_scope_after(body, hl);
     t->list().push_back(h);
     if (is_ident(S_catch)) fatal(peek().loc(), "--native-object: multiple native catch handlers are unsupported");
     return t;
 }
 
 Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryParts* made) {
-    if (lex_options.native_object && !made && !in_runtime()) {
+    if (lex_options.native_object && !made && !in_runtime() && !(fn_ && fn_->constexpr_kind == 3)) {
         if (prefix || rethrow) fatal(loc, "--native-object: function try blocks are unsupported");
         return native_try_stmt(loc);
     }
@@ -471,6 +493,7 @@ Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryPa
         if (after_all) error(peek().loc(), "'...' handler must be the last handler for its try block");
         SrcLoc hl = made ? loc : next().loc();
         Stmt* h = mk_stmt(StmtKind::Block, hl);
+        ConstantCatch handler{nullptr, nullptr, rethrow};
         if (!made) expect(Tok::LParen);
         push_scope();
         Stmt* rec_init = nullptr;
@@ -517,6 +540,7 @@ Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryPa
             bool saved2 = no_exc_check_;
             no_exc_check_ = true;
             int caught = exc_type_id(base);
+            handler.type = Types::unqual(base);
             caught_types_.push_back(caught);
             h->expr = bin(ExprKind::Ne, int_type,
                 call(exc_isa_, {var_ref(exc_type_, hl), int_lit(caught, int_type, hl)}, hl), int_lit(0, int_type));
@@ -553,6 +577,13 @@ Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryPa
                     Var* v = add_local(name, base, hl);
                     d->var = v;
                     d->expr = copy_into(var_ref(v, hl), deref(objp, hl), hl, true);
+                    if (lex_options.cxx26 && fn_ && fn_->constexpr_kind >= 2) {
+                        // The runtime copy below reads thread-local exception
+                        // state. Use a local source in constant evaluation.
+                        handler.source = new_temp(ptr(base), hl);
+                        handler.copy = copy_into(var_ref(v, hl), deref(var_ref(handler.source, hl), hl), hl, true);
+                        handler.destroy = destroy(var_ref(v, hl), false);
+                    }
                     if (!trivial_copy_type(base)) {
                         auto parked = [&](int by) {
                             return assign(var_ref(exc_parked_, hl),
@@ -585,6 +616,10 @@ Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryPa
         }
         if (!made) expect(Tok::RParen);
         h->body = made ? made->handler() : body_block();
+        if (lex_options.cxx26 && fn_ && fn_->constexpr_kind >= 2) {
+            handler.body = h->body;
+            constant_catches_[h] = handler;
+        }
         {
             Stmt* b = mk_stmt(StmtKind::Block, hl);
             if (rec_init) b->list().push_back(rec_init);
@@ -752,6 +787,37 @@ Func* Parser::native_unwind_target(Func* root, bool worker, UnorderedSet<Func*>&
         pending.pop_back();
         while (f->link) f = f->link;
         if (!visited.insert(f).second) continue;
+        if (worker && native_host_libc(f)) continue;
+        if (worker && !cxx() && f->native_indirect) {
+            // A C function pointer may refer to a C-linkage function in
+            // a C++ object. Terminate at the outlined entry if it throws.
+            root->strict_noexcept = true;
+            root->attrs |= FnAttr::NoInline;
+            continue;
+        }
+        auto host_storage_call = [&] {
+            if (native_allocators_.contains(f)) return true;
+            if (!parse_setup.native_cxx || !f->runtime || f->user_def || f->cls) return false;
+            StringView name = interner().name(f->name);
+            if (!f->ns && name == "__ftl_out_of_memory") return true;
+            if (!f->method && name == "__ftl_str_length_fail") return true;
+            if (f->body) return false;
+            // Mirror the driver imports, including the prelude identity.
+            if (lex_options.gnu_string_abi && name.starts_with("__ftl_gs_")) return true;
+            return parse_setup.gnu_vector_abi && (name == "__ftl_gnu_vec_new" || name == "__ftl_gnu_vec_delete"
+                || name == "__ftl_gnu_vec_length" || name == "__ftl_gnu_vec_range");
+        };
+        // A virtual call can select a host override or an override whose
+        // definition is outside this translation unit. Contain an exception
+        // at every worker entry just as for a host allocator. Never use this
+        // rule for a contract, initializer, or unresolved ordinary call.
+        bool dynamic = f->cls && !f->body_errors
+            && (f->dispatch_of || (f->is_virtual && (!f->is_pure || f->body)));
+        if (worker && (host_storage_call() || dynamic || native_virtual_indirect_.contains(f))) {
+            root->strict_noexcept = true;
+            root->attrs |= FnAttr::NoInline;
+            continue;
+        }
         if (f->may_throw || f->exc_checks || f->noexcept_false || f->nx_defer || f->native_indirect
             || f->fp_thunk || f->dispatcher || f->is_pure || f->body_errors
             || (f->is_virtual && !f->is_final && !(f->cls && f->cls->sd && f->cls->sd->is_final)))

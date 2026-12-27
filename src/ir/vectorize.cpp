@@ -534,7 +534,74 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
     bool unsigned_ = false;
     bool walk_ = false;
     bool rev_ = false;
+    bool simd_loop_ = false;
+    // A read-only reduction can permute all of its streams in the same
+    // order. Keep their common index separate from ordinary vector accesses.
+    struct SimdIndex {
+        Inst* offset = nullptr;
+        Inst* bias = nullptr;
+        bool reverse = false, two = false;
+        Vec<Inst*> pieces;
+
+        Inst* base(Inst* addr, Block* b) const {
+            if (addr->op != Op::Add || addr->ty != Ty::I64) return nullptr;
+            for (int s = 0; s < 2; ++s)
+                if (addr->ops[s] == offset && addr->ops[1-s]->block != b) return addr->ops[1-s];
+            return nullptr;
+        }
+        bool match(Block* b, const CountedLoop& c, int shift) {
+            for (Inst* i : b->insts) {
+                if (i->op == Op::Store) return false;
+                if (i->op != Op::Load) continue;
+                if (i->ty != Ty::F64 || i->mem != (shift == 2 ? Ty::F32 : Ty::F64)) return false;
+                Inst* addr = i->ops[0];
+                if (!offset && addr->op == Op::Add)
+                    offset = addr->ops[addr->ops[0]->block == b ? 0 : 1];
+                if (!offset || !base(addr, b)) return false;
+            }
+            if (!offset || offset->op != Op::Shl || !offset->ops[1]->is_const()) return false;
+            auto use = [&](Inst* i) { pieces.push_back(i); return i->ops[0]; };
+            Inst* x = use(offset);
+            if (offset->ops[1]->imm == shift+1 && x == c.iv) {
+                two = true;
+                return true;
+            }
+            if (!offset->ops[1]->is_const(shift)) return false;
+            auto take_bias = [&]() {
+                if (x->op != Op::Sub && x->op != Op::Add) return true;
+                reverse = x->op == Op::Sub;
+                int s = x->ops[0]->block != b || x->ops[0]->is_const() ? 0 : 1;
+                if (bias || (reverse && s) || (x->ops[s]->block == b && !x->ops[s]->is_const())) return false;
+                bias = x->ops[s];
+                if (bias->is_const()) pieces.push_back(bias);
+                pieces.push_back(x);
+                x = x->ops[1-s];
+                return true;
+            };
+            if (x->op == Op::SExt || x->op == Op::ZExt) {
+                x = use(x);
+                if (x->ty != Ty::I32 || !take_bias()) return false;
+                if (x->op == Op::Shl && x->ops[1]->is_const(1)) {
+                    x = use(x);
+                    two = true;
+                }
+                if (x->op != Op::Trunc) return false;
+                x = use(x);
+                // A shift after narrowing scales the whole expression. Do
+                // not accidentally turn 2*(i+bias) into 2*i+bias.
+                if (two) return x == c.iv;
+            }
+            if (x->ty != Ty::I64 || !take_bias()) return false;
+            if (x->op == Op::Shl && x->ty == Ty::I64 && x->ops[1]->is_const(1)) {
+                two = true;
+                x = use(x);
+            }
+            return x == c.iv && pieces.size() > 1;
+        }
+    } simd_index_;
     Vec<Inst*> stores_;
+    using SimdVariant = Function::SimdVariant;
+    Vec<Pair<Inst*, SimdVariant*>> simd_calls_;
     static constexpr usize max_uni_bases = 4;
     Vec<Inst*> uni_loads_, uni_bases_;
     bool is_uni(const Inst* i) const { return contains(uni_loads_, i); }
@@ -661,9 +728,11 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         // The horizontal fold operates on 128- and 256-bit vectors.
         wide_ = avx2_;
         zmm_ = prefer_zmm_;
+        simd_loop_ = false;
+        simd_index_ = {};
         for (Inst* i : b->insts) {
             if (i->op != Op::Phi) break;
-            if (i->simd_sum) zmm_ = false, wide_ &= !i->simd_narrow;
+            if (i->simd_sum) simd_loop_ = true, zmm_ = false, wide_ &= !i->simd_narrow;
         }
         bool ok = match_offsets(b, c);
         if (!ok) undo_offsets(b);
@@ -675,7 +744,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         Inst* t = b->terminator();
         Inst* cmp = c.cmp;
         unsigned_ = cmp->op == Op::Ult;
-        walk_ = cmp->op == Op::Ne;
+        walk_ = cmp->op == Op::Ne || (simd_loop_ && unsigned_ && (c.step == 4 || c.step == 8));
         if (c.next->ty != Ty::I64 || (walk_ ? c.step != 4 && c.step != 8 : c.step != 1)) return false;
         if (c.bound->ty != Ty::I64 || tiny_trip(c.start, c.bound)) return false;
         // In mixed loops use double lanes, with half-width memory accesses
@@ -692,8 +761,17 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         InstMap<u8> vec(f_), local(f_);
         for (Inst* i : b->insts) local[i] = 1;
         unroll_ = unroll;
+        simd_calls_.clear();
         bool carried = false, rmw = false;
         for (Inst* i : b->insts) {
+            if (i->op == Op::Call) {
+                if (!i->simd_call_lanes || !i->callee || !i->callee->simd_variants) return false;
+                // No live vector unroll accumulators across a function call.
+                unroll_ = 1;
+                u32 limit = i->simd_call_lanes*ty_size(i->ty);
+                if (limit < 64) zmm_ = false;
+                if (limit < 32) wide_ = false;
+            }
             carried |= i->op == Op::Phi && i != c.iv;
             if (i->op == Op::Store)
                 for (Inst* l : b->insts) rmw |= l->op == Op::Load && l->ops[0] == i->ops[0];
@@ -712,7 +790,14 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     break;
                 }
         refused_ = "a value carried across iterations (float lanes take match counts and in-order sums: not reordered)";
-        if (!match_counts(b, c) || (rev_ && (!sums_.empty() || arms_.arm))) return false;
+        if (!match_counts(b, c)) return false;
+        bool permutable = simd_loop_ && !arms_.arm && !sums_.empty() && counts_.empty()
+            && none_of(sums_, [](const Sum& sum) { return !sum.simd; });
+        if (rev_ && (!sums_.empty() || arms_.arm)) return false;
+        if (permutable && !walk_ && !rev_ && vt_ == Ty::V256) {
+            SimdIndex index;
+            if (index.match(b, c, shift_)) simd_index_ = std::move(index);
+        }
         refused_ = "an operation or access without a float lane form (accesses: a[i] of the lane type)";
         Ty mem = f32 ? Ty::F32 : Ty::F64;
         auto indexed = [&](Inst* a, Inst** base) { return address(a, c.iv, b, base); };
@@ -755,7 +840,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     return false;
                 continue;
             }
-            if (sum_part(i)) continue;
+            if (sum_part(i) || (simd_index_.offset && contains(simd_index_.pieces, i))) continue;
             Inst* base;
             if (any_abs) {
                 if (abs_piece[i]) continue;
@@ -777,6 +862,38 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 continue;
             }
             switch (i->op) {
+                case Op::Call: {
+                    // Choose only an exact ABI match. A conditional call must
+                    // receive the arm mask, even for a memory-free expression.
+                    bool masked = arm_of(i) != 0;
+                    if (arms_.arm && (!masked || vt_ != Ty::V256)) return false;
+                    if (i->ty != mem || i->ops.size()+masked > 8 || i->simd_call_lanes < lanes_) return false;
+                    char isa = vt_ == Ty::V512 ? 'e' : vt_ == Ty::V256 ? 'd' : 'b';
+                    for (auto* v = i->callee->simd_variants; v; v = v->next) {
+                        if (v->masked != masked || v->isa != isa || v->lanes != lanes_ || v->fn->ret_ty != vt_
+                            || v->args.size() != i->ops.size() || v->fn->params.size() != i->ops.size()+masked) continue;
+                        bool ok = true;
+                        for (usize k = 0; k < i->ops.size(); ++k) {
+                            Inst* x = i->ops[k];
+                            auto a = v->args[k];
+                            if (a.kind == 'u') ok &= !local[x] && v->fn->params[k] == x->ty;
+                            else if (a.kind == 'l') {
+                                bool idx = x == c.iv || (x->op == Op::Trunc && x->ops[0] == c.iv);
+                                ok &= !walk_ && !rev_ && v->fn->params[k] == x->ty
+                                    && (idx ? a.step == 1 : a.step == (1 << shift_) && indexed(x,&base));
+                            } else ok &= v->fn->params[k] == vt_ && x->ty == mem && vec[x];
+                        }
+                        if (!ok) continue;
+                        simd_calls_.push_back({i,v});
+                        vec[i] = 1;
+                        break;
+                    }
+                    if (!vec[i]) return false;
+                    continue;
+                }
+                case Op::Trunc:
+                    if (i->ops[0] != c.iv || i->ty != Ty::I32 || walk_) return false;
+                    continue;
                 case Op::Phi:
                     refused_ = "a value carried across iterations (float lanes take no other reduction: not reordered)";
                     return false;
@@ -819,7 +936,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     int32_lane[i] = 1;
                     continue;
                 case Op::FExt:
-                    if (!f32 || !(i->ops[0]->op == Op::FFma ? vec[i->ops[0]]
+                    if (!f32 || !(i->ops[0]->op == Op::FFma || i->ops[0]->op == Op::Call ? vec[i->ops[0]]
                                   : i->ops[0]->op == Op::SIToF && (rounded_to_float[i->ops[0]] || vec[i->ops[0]])))
                         return false;
                     vec[i] = 1;
@@ -954,10 +1071,11 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         Inst* base;
         for (Inst* i : b->insts)
             for (Inst* o : i->ops)
-                if (o == c.iv && i != c.next
+                if (o == c.iv && i != c.next && !(simd_index_.offset && contains(simd_index_.pieces, i))
                     && !(walk_ ? ((i->op == Op::Load || (i->op == Op::Store && i->ops[1] != o)) && i->ops[0] == o)
                                    || (i->op == Op::Add && indexed(i, &base))
-                               : i->op == Op::Shl))
+                               : i->op == Op::Shl || (!simd_calls_.empty()
+                                   && (i->op == Op::Trunc || i->op == Op::Call))))
                     return false;
         return true;
     }
@@ -968,6 +1086,10 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         return half_ok() && d.take(d.fwd(2), base);
     }
     bool address(Inst* a, Inst* iv, Block* body, Inst** base) {
+        if (simd_index_.offset) {
+            *base = simd_index_.base(a, body);
+            return *base != nullptr;
+        }
         IndexAddr d = decompose(a, iv, body);
         if (!walk_) return d.take(rev_ ? d.rev && d.shift == shift_ : d.fwd(shift_), base);
         *base = a == iv ? ib_.entry_const(Ty::I64, 0) : walk_offset(a, iv, body);
@@ -994,6 +1116,21 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
             );
         }
         if (unsigned_) ok = and_nonnegative(f_, g, ok, c);
+        if (simd_index_.offset) {
+            // The logical counter may be narrowed to int before indexing.
+            // Prove both endpoints remain in [0,INT_MAX] before bypassing
+            // those casts. Leave negative or wrapping ranges to the scalar loop.
+            auto k = [&](i64 x) { return ib_.entry_const(Ty::I64, x); };
+            auto require = [&](Inst* test) { ok = gb.make(Op::And, Ty::I32, {ok, test}); };
+            if (!unsigned_) require(gb.make(Op::Sge, Ty::I32, {c.start, k(0)}));
+            Inst*& bias = simd_index_.bias;
+            if (bias && bias->is_const()) bias = k(bias->imm);
+            else if (bias && bias->ty == Ty::I32) bias = gb.make(Op::SExt, Ty::I64, {bias});
+            if (bias) require(gb.make(Op::Ule, Ty::I32, {bias, k(INT32_MAX)}));
+            Inst* room = simd_index_.reverse ? bias : bias ? gb.make(Op::Sub, Ty::I64, {k(INT32_MAX), bias}) : k(INT32_MAX);
+            if (simd_index_.two) room = gb.make(Op::Shr, Ty::I64, {room, k(1)});
+            require(gb.make(Op::Ule, Ty::I32, {c.bound, gb.make(Op::Add, Ty::I64, {room, k(1)})}));
+        }
         Vec<Inst*> bases, store_bases, half_bases, half_store_bases;
         auto half_mem = [&](const Inst* i) { return !f32_ && (i->mem == Ty::I32 || i->mem == Ty::F32); };
         auto is_half = [&](const Inst* i) { return i->op == Op::Load && half_mem(i); };
@@ -1107,7 +1244,11 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
             splats.set(x, sp);
             return sp;
         };
-        Inst* off = walk_ ? nullptr : vb.make(Op::Shl, Ty::I64, {jv, ib_.entry_const(Ty::I64, shift_)});
+        Inst* index = jv;
+        if (simd_index_.two) index = vb.make(Op::Shl, Ty::I64, {index, ib_.entry_const(Ty::I64, 1)});
+        if (simd_index_.bias)
+            index = vb.make(simd_index_.reverse ? Op::Sub : Op::Add, Ty::I64, {simd_index_.bias, index});
+        Inst* off = walk_ ? nullptr : vb.make(Op::Shl, Ty::I64, {index, ib_.entry_const(Ty::I64, shift_)});
         Inst* neg_zero = nullptr;
         auto negative_zero = [&] {
             if (!neg_zero) {
@@ -1127,7 +1268,9 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     return vb.make(Op::Add, Ty::I64, {p, ib_.entry_const(Ty::I64, -(((lanes_ * (u + 1)) - 1) << shift_))});
                 }
                 Inst* p = walk_ && base->is_const(0) ? jv : vb.make(Op::Add, Ty::I64, {base, walk_ ? jv : off});
-                return u ? vb.make(Op::Add, Ty::I64, {p, ib_.entry_const(Ty::I64, (lanes_ * u) << shift_)}) : p;
+                i64 delta = simd_index_.reverse ? 1 - lanes_ * (u+1) : lanes_ * u;
+                delta *= i64{1} << (shift_ + simd_index_.two);
+                return delta ? vb.make(Op::Add, Ty::I64, {p, ib_.entry_const(Ty::I64, delta)}) : p;
             };
             ValueMap copy;
             auto get = [&](Inst* x) -> Inst* { Inst* l = copy.find(x); return l ? l : vec_of(x); };
@@ -1230,7 +1373,17 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     cv->imm = 0xE6 | 2 << vop_prefix_shift | vop_unary | vop_l256 | vop_d256;
                     put(i, cv);
                 } else if (i->op == Op::Load && !is_uni(i) && (i->ty == Ty::F64 || i->ty == Ty::I32)) {
-                    Inst* l = vb.load(vt_, vt_, addr_of(i->ops[0]));
+                    Inst* a = addr_of(i->ops[0]);
+                    Inst* l = vb.load(vt_, vt_, a);
+                    if (simd_index_.two) {
+                        // Overlap the two reads by one element. Even the last
+                        // vector ends at its last requested address, not one
+                        // element into the next page. SHUF selects only evens.
+                        Inst* p = vb.make(Op::Add, Ty::I64, {a, ib_.entry_const(Ty::I64, (lanes_-1) << shift_)});
+                        l = vec(v, Op::VOp, {l, vb.load(vt_, vt_, p)});
+                        l->imm = 0xC6 | (f32_ ? 3 << vop_prefix_shift : 0) | vop_has_imm
+                               | (f32_ ? 0xD8 : 0x0A) << vop_imm_shift | ymm3;
+                    }
                     put(i, l);
                 } else if ((i->op == Op::FRound32 || i->op == Op::FExt) && i->ops[0]->op == Op::SIToF
                            && !predicate_cast(i->ops[0])) {
@@ -1262,8 +1415,26 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     Inst* x = vec(v, Op::VOp, {get(i->ops[0]), get(i->ops[1]), get(i->ops[2])});
                     x->imm = 0xA8 | 1 << vop_map_shift | vop_dst_src | vop_vex | ymm3 | (f32_ ? 0 : vop_w);
                     put(i, x);
+                } else if (i->op == Op::Call) {
+                    for (auto [src, variant] : simd_calls_) if (src == i) {
+                        Inst* packed = f_.new_inst(Op::Call, vt_);
+                        packed->callee = variant->fn;
+                        for (usize k = 0; k < i->ops.size(); ++k) {
+                            Inst* x = i->ops[k];
+                            char kind = variant->args[k].kind;
+                            if (kind == 'v') x = get(x);
+                            else if (kind == 'l' && x != c.iv)
+                                x = x->op == Op::Trunc ? vb.make(Op::Trunc,Ty::I32,{jv}) : addr_of(x);
+                            else if (kind == 'l') x = jv;
+                            packed->ops.push_back(x);
+                        }
+                        if (variant->masked) packed->ops.push_back(arm_mask(arm_of(i)));
+                        vb.put(packed);
+                        put(i, packed);
+                        break;
+                    }
                 } else if (i->op == Op::FTrunc || (i->op == Op::FExt
-                           && (i->ops[0]->op == Op::FFma || i->ops[0]->op == Op::SIToF))) {
+                           && (i->ops[0]->op == Op::FFma || i->ops[0]->op == Op::Call || i->ops[0]->op == Op::SIToF))) {
                     put(i, get(i->ops[0]));
                 } else if (i->op == Op::FSqrt && !f32_) {
                     put(i, vec(v, Op::FSqrt, {get(i->ops[0])}));
@@ -3542,11 +3713,16 @@ static bool flatten_loop(Block* h, FlatLoop& fl, Vec<u8>& arm, usize n_ids) {
     Block* s1 = h->succs[1];
     if (s0 == s1 || s0 == h || s1 == h) return false;
     usize mem = 0;
+    auto maskable = [&](Inst* i) {
+        return is_fcompare(c->op) && i->op == Op::Call && i->simd_call_lanes
+            && i->callee && i->callee->simd_variants;
+    };
     auto is_arm = [&](Block* x) {
         if (x->preds.size() != 1 || x->succs.size() != 1 || x->succs[0] == h || x->insts.size() > 16) return false;
         for (Inst* i : x->insts) {
             if (i == x->insts.back()) return i->op == Op::Br;
-            if (i->op == Op::Phi || (has_side_effects(i->op) && i->op != Op::Store) || (rounding_math && raises_fp_flag(i)))
+            if (i->op == Op::Phi || (has_side_effects(i->op) && i->op != Op::Store && !maskable(i))
+                || (rounding_math && raises_fp_flag(i)))
                 return false;
             mem += i->op == Op::Load || i->op == Op::Store;
         }
@@ -3577,7 +3753,7 @@ static bool flatten_loop(Block* h, FlatLoop& fl, Vec<u8>& arm, usize n_ids) {
         for (Inst* i : x->insts) {
             if (c2 && i != br && contains(i->ops, br->ops[0])) return false;
             if (i->op != Op::Load && i->op != Op::Store) {
-                if (has_side_effects(i->op) && !is_terminator(i->op)) return false;
+                if (has_side_effects(i->op) && !is_terminator(i->op) && !maskable(i)) return false;
                 continue;
             }
             if (lane == Ty::None) lane = i->mem;
@@ -5234,13 +5410,30 @@ bool vectorize_loops(Function& f, bool avx2, bool zmm, bool fma, bool size) {
         for (usize bi = 0, nb = f.blocks.size(); bi < nb; ++bi) {
             Block* x = f.blocks[bi];
             SelfCounter sc;
-            if (!self_counted_loop(x, sc)
-                || any_of(x->insts, [](const Inst* i) { return i->op == Op::Call; }))
-                continue;
+            if (!self_counted_loop(x, sc)) continue;
             LoopRewriteUndo dl;
+            if (any_of(x->insts, [](const Inst* i) { return i->op == Op::Call; })) {
+                // A linear argument keeps the original 32-bit index alive.
+                // Reuse the checked counter widening, and roll it back if
+                // no declared clone exactly matches this iteration space.
+                if (!sc.i->ops[sc.pre_idx]->is_const() || any_of(x->insts, [](const Inst* i) {
+                        return i->op == Op::Call && (!i->simd_call_lanes || !i->callee || !i->callee->simd_variants);
+                    })) continue;
+                CallsInLoops permitted{0};
+                if (!index_counted_loop(f, x, sc, dl, permitted, ut)) continue;
+                if (FloatVectorizer(f, avx2, zmm, fma).run_block(x)) float_changed = true, ut.invalidate();
+                else undo_loop_rewrite(dl);
+                continue;
+            }
             if (!down_counted_loop(f, x, sc, dl) && !widen_constant_counter(f, x, sc, dl, calls_in_loops)
                 && !index_counted_loop(f, x, sc, dl, calls_in_loops, ut))
                 continue;
+            if (any_of(x->insts, [](Inst* i) { return i->op == Op::Phi && i->simd_sum; })
+                && FloatVectorizer(f, avx2, zmm, fma).run_block(x)) {
+                float_changed = true;
+                ut.invalidate();
+                continue;
+            }
             if (!iv) iv.emplace(f, avx2, size);
             if (iv->run_block(x)) int_changed = true, ut.invalidate();
             else undo_loop_rewrite(dl);

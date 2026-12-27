@@ -16,17 +16,32 @@ template<class Emit> static void omp_c_runtime(Emit& emit) {
     auto function = [&](String declaration) {
         emit("extern " + declaration + " __attribute__((__nothrow__));");
     };
+    function("void GOMP_warning(const char*,unsigned long)");
+    function("void GOMP_error(const char*,unsigned long)");
     for (StringView name : {"atomic", "critical", "critical_name", "ordered"})
         for (StringView side : {"start", "end"})
             function("void GOMP_" + String(name) + "_" + String(side) + (name == "critical_name" ? "(void**)" : "(void)"));
     for (StringView decl : {"void GOMP_barrier(void)", "_Bool GOMP_single_start(void)",
             "void* GOMP_single_copy_start(void)", "void GOMP_single_copy_end(void*)",
             "unsigned GOMP_sections_start(unsigned)", "unsigned GOMP_sections_next(void)",
+            "unsigned GOMP_sections2_start(unsigned,unsigned long*,void**)",
+            "void GOMP_scope_start(unsigned long*)", "void GOMP_workshare_task_reduction_unregister(_Bool)",
+            "_Bool GOMP_loop_start(long,long,long,long,long,long*,long*,unsigned long*,void**)",
+            "_Bool GOMP_loop_ull_start(_Bool,__ftl_omp_u64,__ftl_omp_u64,__ftl_omp_u64,long,__ftl_omp_u64,"
+                "__ftl_omp_u64*,__ftl_omp_u64*,unsigned long*,void**)",
+            "_Bool GOMP_loop_ull_ordered_start(_Bool,__ftl_omp_u64,__ftl_omp_u64,__ftl_omp_u64,long,__ftl_omp_u64,"
+                "__ftl_omp_u64*,__ftl_omp_u64*,unsigned long*,void**)",
             "void GOMP_sections_end_nowait(void)", "void GOMP_loop_end_nowait(void)",
             "_Bool GOMP_barrier_cancel(void)", "_Bool GOMP_cancel(int, _Bool)",
             "_Bool GOMP_cancellation_point(int)", "_Bool GOMP_loop_end_cancel(void)",
             "_Bool GOMP_sections_end_cancel(void)",
             "int omp_get_num_threads(void)", "int omp_get_thread_num(void)",
+            "int omp_get_num_teams(void)", "int omp_get_team_num(void)",
+            "_Bool GOMP_teams4(unsigned,unsigned,unsigned,_Bool)",
+            "void GOMP_target_data_ext(int,unsigned long,void**,unsigned long*,unsigned short*)",
+            "void GOMP_target_end_data(void)",
+            "void GOMP_target_update_ext(int,unsigned long,void**,unsigned long*,unsigned short*,unsigned,void**)",
+            "void GOMP_target_enter_exit_data(int,unsigned long,void**,unsigned long*,unsigned short*,unsigned,void**)",
             "void GOMP_taskgroup_start(void)", "void GOMP_taskgroup_end(void)", "void GOMP_taskyield(void)",
             "void GOMP_taskwait(void)", "void GOMP_taskwait_depend(void**)", "void GOMP_taskwait_depend_nowait(void**)",
             "void GOMP_taskgroup_reduction_register(unsigned long*)",

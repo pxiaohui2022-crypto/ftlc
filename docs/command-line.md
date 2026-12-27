@@ -81,6 +81,10 @@ This mode also accepts prebuilt libraries via `-L`, `-l`, .a or .so paths and li
 options via `-Wl,` or `-Xlinker`. Supply an ABI-compatible toolchain on PATH.
 The kernels can make direct calls to C functions in prebuilt libraries. Supply any required headers with `-I`.
 Run `sh tests/native_object.sh ./build/stage1` for shared library and archive examples.
+For C linkage in a C++ namespace, use matching `extern "C"` declarations in
+each translation unit. The ELF symbol has no namespace prefix. In a named
+module, repeat the linkage specification on definitions so they remain
+attached to the global module. See `CXX=g++-16 sh tests/native_c_linkage.sh ./ftlc`.
 
 Fixed-arity functions can pass and return integers up to 64 bits, float,
 double, data pointers and naturally aligned trivial structs. Void returns
@@ -93,6 +97,16 @@ fields, empty structs and alignment above 8 bytes are unsupported.
 Run `sh tests/native_aggregates.sh ./ftlc` for C and C++ examples.
 Function pointers with supported scalar signatures use native addresses, including
 in static callback tables. Run `sh tests/native_callback.sh ./build/stage1` for examples.
+On x86-64 Linux, member function pointers for non-polymorphic classes with
+supported scalar signatures use the Itanium pair of function address and
+signed `this` adjustment. They can cross ordinary object and module boundaries
+by value, including conversions through non-virtual bases. Supported classes
+under `-fnative-cxx` also use this pair for virtual calls, with a tagged byte
+offset into the vtable. Other polymorphic classes and unsupported signatures
+use a local dispatch table.
+Keep those values and their storage within one translation unit.
+Run `CXX=g++-16 sh tests/native_pmf_abi.sh ./ftlc` for mixed-object examples
+and `CXX=g++-16 sh tests/native_member_pointer.sh ./ftlc` for local dispatch.
 Native allocation calls use the host C heap. Match allocation and release
 families in both directions. Only the C++ library layouts described below
 are supported. FTLC function IDs must stay private. Ordinary static storage with constant initializers,
@@ -121,9 +135,14 @@ inlined `_ZTW` wrapper, checking for an optional initializer before TLS access.
 `extern constinit thread_local int counter;` (C++20 or later) omits this check.
 Objects with nontrivial destructors still need per-thread registration.
 Function-local TLS initialization retries after an exception. Namespace-scope
-inline TLS variables, TLS references, static data members and variable templates
-are unsupported. Run `sh tests/native_tls.sh ./build/stage1` and
-`CXX=g++-16 sh tests/native_dynamic_tls.sh ./build/stage1` for examples.
+inline TLS shares a GNU unique guard and exports a weak initialization alias.
+Non-template classes can also declare ordinary and inline static TLS members.
+Named modules support TLS variable templates and static TLS members of
+class templates. TLS references and global-module TLS variable templates
+are unsupported.
+Run `sh tests/native_tls.sh ./build/stage1`,
+`CXX=g++-16 sh tests/native_dynamic_tls.sh ./build/stage1` and
+`CXX=g++-16 sh tests/native_tls_odr.sh ./build/stage1` for examples.
 
 On glibc, function-local `thread_local` objects in supported non-template C++
 inline functions share one instance per thread across translation units and
@@ -149,15 +168,19 @@ namespace, class and named module as applicable. Local and anonymous enums are
 unsupported. Keep the same declarations in both
 translation units and use the host C++ driver when linking its runtime.
 
-Non-inline out-of-class definitions of ordinary methods also work for
-non-nested classes with naturally aligned scalar or supported aggregate fields and no base classes
-or virtual functions. This includes static, const and ref-qualified methods.
+Non-inline out-of-class definitions of methods also work for named classes
+with naturally aligned scalar or supported aggregate fields. This includes
+nested classes, non-virtual base classes, static, const and ref-qualified
+methods, member operators and scalar conversion functions. See the module
+subset below for virtual functions. Virtual bases remain unsupported.
 The caller owns the object and passes its address as the implicit `this`
 argument to non-static methods. Pointers and references to such classes
 can be parameters or return values. Non-inline constructors (including copy
 and move) and destructors, including out-of-class `= default` definitions,
 use the Itanium complete-object symbols C1/D1.
-Definitions also export the equivalent base-object symbols C2/D2. Classes
+Definitions also export the equivalent base-object symbols C2/D2.
+Run `CXX=g++-16 sh tests/native_module_inheritance.sh ./ftlc` to compare
+the symbols and base-subobject lifetimes in mixed module builds. Classes
 with user-defined destructors must not cross this boundary by value. Bit-fields,
 custom packing, over-aligned layouts and `abi_tag` attributes are outside
 this subset.
@@ -236,7 +259,7 @@ Dynamic-extent `std::span<T>` of supported arithmetic types (including
 `const T`) uses the x86-64 libstdc++ pointer-then-count layout. Keep the
 backing storage alive while a caller or callee uses the span. Fixed extents
 and other span layouts are outside this subset.
-Keep other templates, member pointers, variadic definitions and host
+Keep other templates, data member pointers, variadic definitions and host
 polymorphic objects off this boundary. This is a subset of the Itanium ABI.
 
 Native x86-64 Linux callers support direct calls to external C variadic
@@ -273,6 +296,10 @@ exception types in typed handlers and aggregate results at calls needing
 an unwind edge. A `noexcept` function with a handler requires `catch (...)`.
 Do not allow exceptions to escape an OpenMP worker, a contract predicate
 or an initializer with no supported cleanup path.
+For C++ OpenMP workers with virtual calls, an unhandled exception invokes
+`std::terminate` at the worker boundary. The compiler still rejects unresolved
+ordinary calls that cannot be proven safe. Run
+`CXX=g++-16 sh tests/native_omp_virtual.sh ./ftlc` to test both cases.
 
 ### Native C++26 contracts
 
@@ -428,6 +455,34 @@ integral arguments can be instantiated in both the interface and its
 importers. Each specialization shares storage and one initialization guard.
 Run `CXX=g++-16 sh tests/native_module_templates.sh ./ftlc` to check both
 link orders, including a specialization used only in the importer.
+For thread-local instances, storage and initialization guards are shared
+per thread. Run `CXX=g++-16 sh tests/native_module_template_tls.sh ./ftlc`
+for concurrent access, identity and teardown through re-exported partitions.
+Explicit instantiations of supported functions, variables and simple classes
+can be defined in a module implementation unit. An `extern template`
+declaration keeps the corresponding native definitions in that object,
+including the class's defined static members and non-template methods.
+Run `CXX=g++-16 sh tests/native_module_instances.sh ./ftlc` to check
+weak entry points, initialization ownership and mixed object files.
+With `-fnative-cxx` or named modules, classes with scalar virtual methods
+can share an Itanium vtable and RTTI with GNU objects. This covers a root
+class or a single
+public primary base, ordinary overrides, virtual member pointers,
+`dynamic_cast` within the hierarchy and local `typeid` comparisons.
+Keep the runtime library's `std::type_info` objects private. The table
+includes pure virtual slots and both complete and deleting destructor
+entries. Virtual bases, multiple polymorphic bases, class-specific delete,
+qualified global delete on polymorphic objects and potentially throwing
+virtual destructors are outside this subset.
+Run `CXX=g++-16 sh tests/native_module_vtable.sh ./ftlc` for linkage tests.
+Run `CXX=g++-16 sh tests/native_virtual_dtor.sh ./ftlc` for mixed-object
+destruction through base pointers.
+An individual static data member, constructor, destructor or ordinary method
+can also be instantiated separately. For address-taken module functions and
+static methods with native callback signatures, importers resolve the same
+weak symbol. Run `CXX=g++-16 sh tests/native_module_member_instances.sh ./ftlc`
+to check function identity, non-inline TLS specializations and shared object
+lifetimes with three independent importers.
 Function templates and members of class templates also share ordinary and
 thread-local statics for supported dependent signatures. Run
 `CXX=g++-16 sh tests/native_module_local.sh ./ftlc` for concurrent first use
@@ -525,9 +580,13 @@ They do not load the host's C++ headers or compiled module files.
 
 Use `import std;` for qualified C++ library names, including `std::strlen`,
 and `import std.compat;` for the corresponding global C names. Named
-interfaces propagate this distinction through `export import`. This is
-not full header isolation: FTLC still has an implicit library prelude,
-and explicitly including C headers can expose additional global names.
+interfaces propagate this distinction through `export import`. Explicit
+C headers and re-exported header units supply the corresponding global
+names, while a provider's global module fragment remains private. A
+private standard library import supplies names to the provider's inline
+bodies without introducing `std` into an otherwise header-free consumer.
+FTLC's implicit prelude still does not model all header dependencies or
+the incidental transitive includes of a particular host C library.
 Run `sh tests/native_module_std.sh ./ftlc` for the lookup checks.
 
 On x86-64 Linux, native module builds use the GNU vector and string ABI

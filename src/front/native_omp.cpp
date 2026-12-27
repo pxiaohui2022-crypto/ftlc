@@ -3,11 +3,19 @@
 // Leave body tokens intact so their original spellings and locations survive.
 #include "front/native_omp_c.h"
 #include "front/native_omp_loop.h"
+#include "front/native_omp_doacross.h"
 #include "front/native_omp_simd.h"
+#include "front/native_omp_allocate.h"
 #include "front/native_omp_task.cpp"
+#include "front/native_omp_context.h"
+#include "front/native_omp_select.h"
+#include "front/native_omp_meta.h"
 #include "front/native_omp_atomic.h"
 #include "front/native_omp_target.h"
+#include "front/native_omp_interop.h"
 #include "front/native_omp_reduction.h"
+#include "front/native_omp_workred.h"
+#include "front/native_omp_conditional.h"
 
 template<class Emit> static void omp_prelude(Emit& emit, bool c, bool full) {
     if (c) omp_c_runtime(emit);
@@ -22,6 +30,8 @@ extern "C" void GOMP_critical_name_end(void**) noexcept;
 extern "C" void GOMP_ordered_start() noexcept;
 extern "C" void GOMP_ordered_end() noexcept;
 extern "C" void GOMP_barrier() noexcept;
+extern "C" void GOMP_warning(const char*,unsigned long) noexcept;
+extern "C" void GOMP_error(const char*,unsigned long) noexcept;
 extern "C" bool GOMP_barrier_cancel() noexcept;
 extern "C" bool GOMP_cancel(int, bool) noexcept;
 extern "C" bool GOMP_cancellation_point(int) noexcept;
@@ -29,10 +39,19 @@ extern "C" bool GOMP_single_start() noexcept;
 extern "C" void* GOMP_single_copy_start() noexcept;
 extern "C" void GOMP_single_copy_end(void*) noexcept;
 extern "C" unsigned GOMP_sections_start(unsigned) noexcept;
+extern "C" unsigned GOMP_sections2_start(unsigned,unsigned long*,void**) noexcept;
+extern "C" void GOMP_scope_start(unsigned long*) noexcept;
+extern "C" void GOMP_workshare_task_reduction_unregister(bool) noexcept;
+extern "C" unsigned GOMP_parallel_reductions(void*,void*,unsigned,unsigned) noexcept;
+extern "C" bool GOMP_loop_start(long,long,long,long,long,long*,long*,unsigned long*,void**) noexcept;
+extern "C" bool GOMP_loop_ull_start(bool,unsigned long long,unsigned long long,unsigned long long,long,unsigned long long,
+                                   unsigned long long*,unsigned long long*,unsigned long*,void**) noexcept;
+extern "C" bool GOMP_loop_ull_ordered_start(bool,unsigned long long,unsigned long long,unsigned long long,long,unsigned long long,
+                                           unsigned long long*,unsigned long long*,unsigned long*,void**) noexcept;
 extern "C" unsigned GOMP_sections_next() noexcept;
 extern "C" void GOMP_sections_end_nowait() noexcept;
-extern "C" int omp_get_num_threads();
-extern "C" int omp_get_thread_num();
+extern "C" int omp_get_num_threads() noexcept;
+extern "C" int omp_get_thread_num() noexcept;
 template<class F> static void __ftl_omp_worker(void* p) { (*static_cast<F*>(p))(); }
 template<class F> static void __ftl_omp_worker_copy(void* p) { F f = *static_cast<F*>(p); f(); }
 template<class F> static void __ftl_omp_run(unsigned n, unsigned flags, F f) {
@@ -41,6 +60,17 @@ template<class F> static void __ftl_omp_run(unsigned n, unsigned flags, F f) {
 template<class F> static void __ftl_omp_run_copy(unsigned n, unsigned flags, const F& f) {
     GOMP_parallel((void*)&__ftl_omp_worker_copy<F>, (void*)&f, n, flags);
 }
+template<bool Copy,class F> static void __ftl_omp_red_worker(void* p) {
+    F* f = (F*)((void**)p)[1];
+    if constexpr (Copy) { F local = *f; local(); }
+    else (*f)();
+}
+template<bool Copy,class F> static unsigned __ftl_omp_run_red(unsigned n, unsigned flags, unsigned long* group, F f) {
+    void* packet[] = { group, &f };
+    return GOMP_parallel_reductions((void*)&__ftl_omp_red_worker<Copy,F>, packet, n, flags);
+}
+template<class F> static void __ftl_omp_team_scope(F f) { f(); }
+template<class F> static void __ftl_omp_team_scope_copy(const F& f) { F copy=f; copy(); }
 template<class T> static T* __ftl_omp_address(T& x) noexcept {
     return (T*)&const_cast<char&>(reinterpret_cast<const volatile char&>(x));
 }
@@ -50,10 +80,32 @@ template<class T> static void __ftl_omp_assign(T& dst, const T& src) {
     } else dst = src;
 }
 )");
+    if (full) {
+        if (c) emit(R"(
+extern int omp_get_default_device(void) __attribute__((__nothrow__));
+extern int omp_get_initial_device(void) __attribute__((__nothrow__));
+extern void omp_set_default_device(int) __attribute__((__nothrow__));
+extern void GOMP_interop(int,int,void**,const int*,const char**,int,void**,int,void**,unsigned,void**) __attribute__((__nothrow__));
+)");
+        else emit(R"(
+extern "C" int omp_get_default_device() noexcept;
+extern "C" int omp_get_initial_device() noexcept;
+extern "C" void omp_set_default_device(int) noexcept;
+extern "C" void GOMP_interop(int,int,void**,const int*,const char**,int,void**,int,void**,unsigned,void**) noexcept;
+struct __ftl_omp_dispatch_device {
+    int saved;
+    explicit __ftl_omp_dispatch_device(int d) noexcept : saved(omp_get_default_device()) { omp_set_default_device(d); }
+    ~__ftl_omp_dispatch_device() noexcept { omp_set_default_device(saved); }
+};
+)");
+        emit("static int __ftl_omp_initial_device(int d) { return d == -1 || d == omp_get_initial_device(); }");
+    }
     if (!c) omp_loop_runtime(emit);
+    if (full) omp_doacross_runtime(emit, c);
     if (!c) omp_reduction_runtime(emit);
     if (!c && full) {
         emit(omp_task_prelude);
+        emit(omp_alloc_task_runtime);
         emit(omp_atomic_prelude);
         emit(omp_target_runtime);
     }
@@ -77,43 +129,7 @@ static void expand_omp(LexResult& lx, usize base) {
     usize first = base;
     while (first < in.size() && !marker(first, begin)) ++first;
     if (first == in.size()) return;
-    if (lex_options.native_omp) omp_task_split(lx.tokens, first, begin, end);
-    Vec<Token> out(in.begin(), in.begin() + base);
     SrcLoc loc = in[first].loc();
-    auto emit = [&](StringView text) {
-        Vec<Token> raw;
-        RawLexer rl(text, lx, raw);
-        rl.line = loc.line;
-        rl.run();
-        for (Token t : raw) {
-            if (t.kind == Tok::Eof) break;
-            t.col = loc.col;
-            out.push_back(t);
-        }
-    };
-    // Emit a distinct, process-wide lock for each critical name. Symbols
-    // contain a dot so a user's ordinary C++ names can never alias them.
-    auto lock_name = [&](Token t) {
-        t.sym = interner().intern(".gomp_critical_user_" + String(interner().name(t.sym)));
-        t.spelling = 0;
-        return t;
-    };
-    UnorderedSet<u32> locks;
-    for (usize k = first; k + 3 < in.size(); ++k)
-        if (marker(k, begin) && marker(k+1, interner().intern("critical"))
-            && in[k+2].kind == Tok::LParen && in[k+3].kind == Tok::Ident && locks.insert(in[k+3].sym).second) {
-            if (lx.import_header) {
-                lx.module_locks.push_back(lock_name(in[k+3]).sym);
-                continue;
-            }
-            emit("void*");
-            out.push_back(lock_name(in[k+3]));
-            emit(";");
-        }
-    const bool c = !lex_options.cxx;
-    if (!c && lx.import_header) lx.module_omp = lex_options.native_omp ? 2 : 1;
-    else omp_prelude(emit, c, lex_options.native_omp);
-    OmpReductions<decltype(emit)> reductions{in,out,end,emit,{}};
     auto at = [&](usize p) { return p < in.size() ? in[p].kind : Tok::Eof; };
     // Find the end of a whole statement, including any dangling else.
     // Never split on semicolons inside a loop header or a lambda.
@@ -138,8 +154,10 @@ static void expand_omp(LexResult& lx, usize base) {
                 if (at(q) == Tok::Eof) fatal(loc, "unterminated OpenMP directive");
                 ++q;
             }
-            if (marker(p+1, interner().intern("barrier")) || marker(p+1, interner().intern("flush"))
+            if (omp_across_at(in, p, begin) || marker(p+1, interner().intern("error"))
+                || marker(p+1, interner().intern("barrier")) || marker(p+1, interner().intern("flush"))
                 || marker(p+1, interner().intern("cancel")) || marker(p+1, interner().intern("cancellation"))
+                || marker(p+1, interner().intern("depobj")) || marker(p+1, interner().intern("interop"))
                 || marker(p+1, interner().intern("taskwait")) || marker(p+1, interner().intern("taskyield")))
                 return q+1;
             return skip(skip, q+1, nesting+1);
@@ -165,14 +183,54 @@ static void expand_omp(LexResult& lx, usize base) {
         }
         return p + 1;
     };
+    omp_select_directives(lx, first, begin, end, group_end, statement_end);
+    if (lex_options.native_omp) omp_task_split(lx.tokens, first, begin, end);
+    Vec<Token> out(in.begin(), in.begin() + base);
+    auto emit = [&](StringView text) {
+        Vec<Token> raw;
+        RawLexer rl(text, lx, raw);
+        rl.line = loc.line;
+        rl.run();
+        for (Token t : raw) {
+            if (t.kind == Tok::Eof) break;
+            t.col = loc.col;
+            out.push_back(t);
+        }
+    };
+    // Emit a distinct, process-wide lock for each critical name. Symbols
+    // contain a dot so a user's ordinary C++ names can never alias them.
+    auto lock_name = [&](Token t) {
+        t.sym = interner().intern(".gomp_critical_user_" + String(interner().name(t.sym)));
+        t.spelling = 0;
+        return t;
+    };
+    UnorderedSet<u32> locks, active_locks;
+    for (usize k = first; k + 3 < in.size(); ++k)
+        if (marker(k, begin) && marker(k+1, interner().intern("critical"))
+            && in[k+2].kind == Tok::LParen && in[k+3].kind == Tok::Ident && locks.insert(in[k+3].sym).second) {
+            if (lx.import_header) {
+                lx.module_locks.push_back(lock_name(in[k+3]).sym);
+                continue;
+            }
+            emit("void*");
+            out.push_back(lock_name(in[k+3]));
+            emit(";");
+        }
+    const bool c = !lex_options.cxx;
+    if (!c && lx.import_header) lx.module_omp = lex_options.native_omp ? 2 : 1;
+    else omp_prelude(emit, c, lex_options.native_omp);
+    OmpReductions<decltype(emit)> reductions{in,out,end,emit,{}};
+    if (c) reductions.c_runtime();
     enum Region { Outside, Parallel, Workshare, Sections, Single, Masked, OrderedLoop, Ordered, Critical, Task, Group,
-                  Simd, Target, Teams };
+                  Simd, Target, Teams, Concurrent, Scope, ReverseTarget };
     struct Context {
         Region region = Outside;
         usize depth = 0;
         String* leave = nullptr;
         String* team_exit = nullptr;
         bool nowait = false;
+        OmpDoacross<decltype(emit)>* across = nullptr;
+        bool block_collective = false, block_masked = false;
     };
     // Cancellation exits are ordinary branches within one outlined
     // function. The C++ goto machinery runs lexical cleanups. Workshare
@@ -190,6 +248,14 @@ static void expand_omp(LexResult& lx, usize base) {
             cancellable = true;
             break;
         }
+    OmpRequirements requirements;
+    Vec<SrcLoc> target_regions, variant_regions, assumption_regions;
+    const u32 variant_id = interner().intern("variant"), declare_id = interner().intern("declare");
+    bool variants = lx.import_header;
+    for (usize k=first; !variants && k<in.size(); ++k)
+        variants = marker(k,begin) && (marker(k+1,interner().intern("dispatch"))
+            || marker(k+2,variant_id) || marker(k+3,variant_id));
+    Vec<OmpTargetPlan<decltype(emit)>::Mapper> mappers;
     auto directive = [&](auto&& self, usize& i, Context parent) -> void {
         if (parent.depth > 128) fatal(loc, "excessive nesting of OpenMP regions");
         loc = in[i++].loc();
@@ -213,6 +279,13 @@ static void expand_omp(LexResult& lx, usize base) {
             if (!marker(i, end)) fatal(loc, "unexpected OpenMP clause");
             ++i;
         };
+        if (parent.region == ReverseTarget)
+            fatal(loc, "OpenMP construct in a reverse-offload target region");
+        if (parent.region == Concurrent && !word("parallel") && !word("loop") && !word("simd")
+            && !word("unroll") && !word("tile"))
+            fatal(loc, "invalid OpenMP construct inside an order(concurrent) region");
+        if (parent.region == Simd && !word("tile") && !word("unroll") && !word("simd") && !word("loop") && !word("atomic") && !word("ordered"))
+            fatal(loc, "invalid OpenMP construct inside a simd region");
         auto copy = [&](const Vec<Token>& source) { out.insert(out.end(),source.begin(),source.end()); };
         auto expression = [&]() {
             take(Tok::LParen);
@@ -222,6 +295,116 @@ static void expand_omp(LexResult& lx, usize base) {
             i = p+1;
             return value;
         };
+        auto annotation = [&](StringView name) {
+            Token mark = in[i-1];
+            mark.kind = Tok::Ident;
+            mark.sym = interner().intern(name);
+            mark.spelling = 0;
+            out.push_back(mark);
+        };
+        if (accept("nothing")) { finish(); return; }
+        if (accept("error")) {
+            bool where = false, severity = false, runtime = false, warn = false;
+            Vec<Token> message;
+            while (!marker(i,end)) {
+                if (!where && accept("at")) {
+                    where = true;
+                    take(Tok::LParen);
+                    runtime = accept("execution");
+                    if (!runtime && !accept("compilation")) fatal(loc, "invalid OpenMP error at clause");
+                    take(Tok::RParen);
+                } else if (!severity && accept("severity")) {
+                    severity = true;
+                    take(Tok::LParen);
+                    warn = accept("warning");
+                    if (!warn && !accept("fatal")) fatal(loc, "invalid OpenMP error severity");
+                    take(Tok::RParen);
+                } else if (message.empty() && accept("message")) message = expression();
+                else fatal(loc,"invalid OpenMP error clause");
+                if (kind() == Tok::Comma && marker(++i,end)) fatal(loc,"missing OpenMP error clause");
+            }
+            finish();
+            if (runtime) {
+                emit(warn ? "GOMP_warning(" : "GOMP_error(");
+                if (message.empty()) emit("0");
+                else { emit("("); copy(message); emit(")"); }
+                emit(", ~0UL);");
+            } else {
+                String diagnostic = "OpenMP error directive";
+                if (!message.empty()) {
+                    diagnostic += ": ";
+                    for (const auto& t : message) {
+                        if (t.kind != Tok::StrLit) fatal(loc, "expected a literal OpenMP compilation message");
+                        diagnostic += lx.strings[t.str];
+                    }
+                }
+                if (!warn) fatal(loc, "{}", diagnostic);
+                warning(Warn::Cpp, loc, "{}", diagnostic);
+            }
+            return;
+        }
+        if (accept("requires")) {
+            annotation("__ftl.omp.requires");
+            requirements.parse(in, i, end, loc);
+            return;
+        }
+#include "front/native_omp_variant.h"
+        auto assumptions = [&](StringView name) {
+            annotation(name);
+            while (!marker(i,end)) {
+                if (kind()==Tok::Eof) fatal(loc,"unterminated OpenMP assumption");
+                out.push_back(in[i++]);
+            }
+            annotation("__ftl.omp.assumes.done");
+            finish();
+        };
+        if (word("assumes") || ((word("begin") || word("end")) && marker(i+1,interner().intern("assumes")))) {
+            bool closed = accept("end");
+            bool open = !closed && accept("begin");
+            ++i;
+            if (closed) {
+                if (assumption_regions.empty()) fatal(loc,"unmatched OpenMP end assumes");
+                assumption_regions.pop_back();
+                annotation("__ftl.omp.assumes.end");
+                finish();
+                return;
+            }
+            if (open) assumption_regions.push_back(loc);
+            assumptions(open ? "__ftl.omp.assumes.begin" : "__ftl.omp.assumes");
+            return;
+        }
+        if (accept("interop")) {
+            requirements.device_seen = true;
+            OmpInteropPlan<decltype(emit)> plan{lx,in,out,i,loc,end,emit};
+            plan.lower();
+            finish();
+            return;
+        }
+        if (word("target")) requirements.device_seen = true;
+        if (word("begin") || word("end") || (word("declare") && marker(i+1, interner().intern("target")))) {
+            bool close = accept("end");
+            bool open = !close && accept("begin");
+            if (!accept("declare") || !accept("target")) fatal(loc, "expected OpenMP declare target");
+            if (close) {
+                if (target_regions.empty()) fatal(loc, "unmatched OpenMP end declare target");
+                target_regions.pop_back();
+                annotation("__ftl.omp.target.end");
+                finish();
+                return;
+            }
+            requirements.device_seen = true;
+            open |= marker(i, end);
+            if (open) target_regions.push_back(loc);
+            annotation(open ? "__ftl.omp.target.begin" : "__ftl.omp.target.list");
+            // Keep list items intact for qualified lookup and storage checks.
+            while (!marker(i, end)) {
+                if (kind() == Tok::Eof) fatal(loc, "unterminated OpenMP declare target");
+                out.push_back(in[i++]);
+            }
+            annotation("__ftl.omp.target.done");
+            finish();
+            return;
+        }
         if (accept("threadprivate")) {
             take(Tok::LParen);
             for (;;) {
@@ -252,9 +435,19 @@ static void expand_omp(LexResult& lx, usize base) {
             if (cancellable && team_exit) emit("{ if (GOMP_barrier_cancel()) goto " + target(*team_exit) + "; }");
             else emit("GOMP_barrier();");
         };
+        OmpDoacross<decltype(emit)>* ordered_plan = nullptr;
+        String traits;
         auto body = [&](usize& i, bool loop, Region region, usize boundary = 0) {
+            if (!traits.empty()) omp_c_marker(out,loc,"__ftl.omp.context." + traits);
             Context context{region, parent.depth+1, region == Parallel ? team_exit : &leave,
-                            region == Task ? nullptr : team_exit, nowait};
+                            region == Task || region == Target ? nullptr : team_exit, nowait, ordered_plan};
+            // Neither a taskgroup nor a scope changes the encountering
+            // team. Keep outer nesting restrictions through either one.
+            if (region != Parallel && region != Target) {
+                bool transparent = region == Group || region == Scope;
+                context.block_collective = parent.block_collective || !transparent;
+                context.block_masked = parent.block_masked || (!transparent && region != Masked && region != Critical);
+            }
             if (!boundary && marker(i, begin)) {
                 SrcLoc outer = loc;
                 self(self, i, context);
@@ -306,6 +499,11 @@ static void expand_omp(LexResult& lx, usize base) {
                         p = group_end(block);
                     }
                 }
+                if ((region == Concurrent || region == ReverseTarget) && kind() == Tok::Ident && at(i+1) == Tok::LParen
+                    && interner().name(in[i].sym).starts_with("omp_")
+                    && at(i-1) != Tok::Dot && at(i-1) != Tok::Arrow)
+                    fatal(in[i].loc(), "OpenMP runtime call in {} region",
+                          region == Concurrent ? "an order(concurrent)" : "a reverse-offload target");
                 if (word("throw") && i >= caught_end)
                     fatal(in[i].loc(), "exception may escape OpenMP worker; catch it within the same region");
                 if (marker(i, begin) || (word("return") && i >= lambda_end) || word("goto") || word("co_return")
@@ -314,7 +512,36 @@ static void expand_omp(LexResult& lx, usize base) {
                 out.push_back(in[i++]);
             }
         };
-        if (!c && accept("declare")) {
+        if (accept("assume")) {
+            assumptions("__ftl.omp.assume");
+            if (kind()!=Tok::LBrace) fatal(loc,"expected a structured block after OpenMP assume");
+            if (parent.depth) body(i,false,parent.region);
+            return;
+        }
+        OmpAllocatePlan<decltype(emit)> allocation{in,out,i,loc,end,emit};
+        if (accept("allocate")) {
+            if (!lex_options.native_omp) fatal(loc, "OpenMP allocate requires -fopenmp");
+            allocation.directive();
+            return;
+        }
+        if (word("unroll") || word("tile")) {
+            OmpLoopPlan<decltype(emit)> transform{in,out,i,loc,begin,end,emit};
+            transform.serial = transform.transform_only = true;
+            emit("{");
+            transform.declare();
+            transform.open();
+            body(i, true, parent.region);
+            transform.close();
+            emit("}");
+            return;
+        }
+        if (accept("declare")) {
+            if (accept("mapper")) {
+                OmpTargetPlan<decltype(emit)> device{in,out,i,loc,end,emit};
+                device.mappers=&mappers;
+                device.declare_mapper();
+                return;
+            }
             if (!accept("reduction")) fatal(loc, "unsupported OpenMP declaration");
             reductions.declare(i,loc);
             return;
@@ -348,13 +575,15 @@ static void expand_omp(LexResult& lx, usize base) {
             emit(")) goto " + target(*parent.leave) + "; }");
             return;
         }
-        bool group = word("taskgroup");
+        bool group = word("taskgroup") || word("taskgraph");
         bool task_simd = word("taskloop") && marker(i+1, interner().intern("simd"));
-        auto task_body = [&](usize& p, bool loop) { body(p, loop, group ? Group : task_simd ? Simd : Task); };
-        if (omp_task_directive(in, i, begin, end, loc, out, emit, task_body, leave)) return;
-        bool restricted = parent.region != Outside && parent.region != Parallel;
+        auto task_body = [&](usize& p, bool loop, bool concurrent) {
+            body(p, loop, group ? Group : concurrent ? Concurrent : task_simd ? Simd : Task);
+        };
+        if (omp_task_directive(in, i, begin, end, loc, out, emit, task_body, leave, statement_end)) return;
+        bool restricted = parent.block_collective;
         if (accept("atomic")) {
-            omp_atomic(in, i, end, loc, out, emit, group_end, statement_end);
+            omp_atomic(in, i, end, loc, out, emit, group_end, statement_end, requirements);
             return;
         }
         if (accept("barrier")) {
@@ -387,6 +616,12 @@ static void expand_omp(LexResult& lx, usize base) {
             if (!ordered) ++i;
             if (ordered && parent.region != Outside && parent.region != OrderedLoop)
                 fatal(loc, "OpenMP ordered region requires an enclosing ordered loop");
+            if (ordered && (word("depend") || word("doacross"))) {
+                if (!parent.across) fatal(loc, "OpenMP doacross requires a closely enclosing ordered loop");
+                parent.across->directive(loc);
+                return;
+            }
+            if (ordered && parent.across) fatal(loc, "incompatible OpenMP ordered block in a doacross loop");
             Token lock{};
             if (!ordered && kind() == Tok::LParen) {
                 ++i;
@@ -409,32 +644,54 @@ static void expand_omp(LexResult& lx, usize base) {
                     emit(");");
                 } else emit("GOMP_critical_" + side + "();");
             };
+            u32 key = lock.kind == Tok::Ident ? lock.sym : 0;
+            if (!ordered && !active_locks.insert(key).second)
+                fatal(loc, "nested OpenMP critical regions must use distinct names");
             emit("{");
             guard("start");
             body(i, false, ordered ? Ordered : Critical);
             guard("end");
             emit("}");
+            if (!ordered) active_locks.erase(key);
             return;
         }
         OmpTargetPlan<decltype(emit)> device{in,out,i,loc,end,emit};
+        device.mappers=&mappers;
         device.parse(parent.region == Target);
         bool target_region = device.mode == decltype(device)::Region;
         bool parallel = accept("parallel");
         if (parallel) team_exit = &worker_exit;
         bool workloop = accept("for");
         bool simd = accept("simd");
-        bool loop = workloop || simd || device.distribute;
-        bool sections = !loop && accept("sections");
-        bool single = !parallel && !loop && !sections && accept("single");
-        bool master = !parallel && !loop && !sections && !single && accept("master");
-        bool masked = !parallel && !loop && !sections && !single && !master && accept("masked");
-        if (!parallel && !loop && !sections && !single && !master && !masked && !device.teams && !device.mode)
+        if (variants) {
+            if (target_region) traits += 't';
+            if (device.teams) traits += 'T';
+            if (parallel) traits += 'p';
+            if (workloop) traits += 'f';
+            if (simd) traits += 's';
+        }
+        bool generic = !workloop && !simd && !device.distribute
+            && (parallel || device.teams || !device.mode) && accept("loop");
+        bool loop = workloop || simd || device.distribute || generic;
+        enum class Binding { Unspecified, Thread, Parallel, Teams };
+        Binding binding = Binding::Unspecified;
+        bool standalone = !loop && !device.teams && !device.mode;
+        bool sections = standalone && accept("sections");
+        standalone &= !parallel && !sections;
+        bool single = standalone && accept("single");
+        bool master = standalone && !single && accept("master");
+        bool masked = standalone && !single && !master && accept("masked");
+        bool scope = standalone && !single && !master && !masked && accept("scope");
+        if (!parallel && !loop && !sections && !single && !master && !masked && !scope && !device.teams && !device.mode)
             fatal(loc, "unsupported OpenMP directive");
+        if (device.teams && !device.mode && parent.region != Outside && parent.region != Target)
+            fatal(loc, "OpenMP teams requires an enclosing target or an outermost region");
         if ((device.teams && parallel && !device.distribute) || (device.distribute && parallel && !workloop)
             || (device.distribute && workloop && !parallel) || (device.mode > decltype(device)::Region
             && (parallel || loop || sections || single || master || masked)))
             fatal(loc, "invalid OpenMP target or teams combination");
-        if (!parallel && restricted && (workloop || sections || single || masked || master))
+        if ((!parallel && restricted && (workloop || sections || single || scope))
+            || (parent.block_masked && (masked || master)))
             fatal(loc, "invalid closely nested OpenMP work-sharing region");
         OmpLoopPlan<decltype(emit)> plan{in, out, i, loc, begin, end, emit};
         plan.serial = !workloop;
@@ -445,33 +702,68 @@ static void expand_omp(LexResult& lx, usize base) {
             unsigned attr;
             String type, outside, op;
             OmpRedItem red;
+            bool task = false;
+            usize conditional = 0;
             bool needs_pointer() const { return attr & (First|Last|Reduce|Copyin); }
         };
         Vec<Item> items;
+        OmpWorkReduction<decltype(emit), Item> task_red{emit, out, items};
+        OmpConditionalLast<decltype(emit), Item> conditional{emit, out, items};
+        OmpTargetReduction<decltype(emit)> target_red{emit,out,loc,{in,out,i,loc,end,emit}};
         Vec<Token> team, condition, filter;
-        bool has_reduction = false, inscan = false;
+        bool has_reduction = false, ordinary_reduction = false, inscan = false;
         usize broadcasts = 0;
         String sharing;
         unsigned bind = 0;
-        auto attribute = [&](Token var, unsigned attr, const String& op) {
+        auto attribute = [&](Token var, unsigned attr, const String& op) -> Item& {
             for (auto& v : items) if (v.var.sym == var.sym) {
                 if ((v.attr | attr) == (First|Last) && !(v.attr & attr)) {
                     v.attr |= attr;
-                    return;
+                    return v;
                 }
                 fatal(var.loc(), "conflicting OpenMP data-sharing clauses");
             }
             String id = std::to_string(items.size());
             items.push_back({var, attr, "__ftl_omp_type" + id, "__ftl_omp_out" + id, op, {}});
+            return items.back();
         };
         OmpSimdClauses<decltype(emit)> lanes{plan};
         while (!marker(i, end)) {
+            if (target_region && accept("uses_allocators")) {
+                allocation.parse_uses();
+                if (kind() == Tok::Comma && marker(++i,end)) fatal(loc,"trailing comma on OpenMP directive");
+                continue;
+            }
+            if (target_region && accept("in_reduction")) {
+                take(Tok::LParen);
+                String op=reductions.identifier(i,loc,!c);
+                if (reductions.builtin(op)<0) fatal(loc,"expected a built-in OpenMP target reduction");
+                take(Tok::Colon);
+                for (;;) {
+                    target_red.add(take(Tok::Ident),op);
+                    if (kind()!=Tok::Comma) break;
+                    ++i;
+                }
+                take(Tok::RParen);
+                if (kind()==Tok::Comma && marker(++i,end)) fatal(loc,"trailing comma on OpenMP directive");
+                continue;
+            }
             if (device.clause(parallel, condition)) {
                 if (kind() == Tok::Comma && marker(++i, end)) fatal(loc, "trailing comma on OpenMP directive");
                 continue;
             }
-            if (loop && plan.clause()) continue;
-            if (parallel && team.empty() && accept("num_threads")) {
+            if (loop && (!generic || word("collapse")) && plan.clause()) {
+                if (kind() == Tok::Comma && marker(++i, end)) fatal(loc, "trailing comma on OpenMP directive");
+                continue;
+            }
+            if (generic && binding == Binding::Unspecified && accept("bind")) {
+                take(Tok::LParen);
+                if (accept("parallel")) binding = Binding::Parallel;
+                else if (accept("teams")) binding = Binding::Teams;
+                else if (accept("thread")) binding = Binding::Thread;
+                else fatal(loc, "invalid OpenMP loop binding");
+                take(Tok::RParen);
+            } else if (parallel && team.empty() && accept("num_threads")) {
                 team = expression();
                 if ((team.size() == 1 && team[0].kind == Tok::IntLit && team[0].ival <= 0)
                     || (team.size() == 2 && team[0].kind == Tok::Minus && team[1].kind == Tok::IntLit))
@@ -485,9 +777,9 @@ static void expand_omp(LexResult& lx, usize base) {
                 take(Tok::RParen);
             } else if (masked && filter.empty() && accept("filter")) {
                 filter = expression();
-            } else if (!parallel && !nowait && (workloop || single || sections) && accept("nowait")) {
+            } else if (!parallel && !nowait && (workloop || single || sections || scope) && accept("nowait")) {
                 nowait = true;
-            } else if (parallel && sharing.empty() && accept("default")) {
+            } else if ((parallel || device.teams) && sharing.empty() && accept("default")) {
                 take(Tok::LParen);
                 if (!word("none") && !word("shared") && !word("private") && !word("firstprivate"))
                     fatal(loc, "unknown OpenMP default data-sharing attribute");
@@ -503,7 +795,7 @@ static void expand_omp(LexResult& lx, usize base) {
                 lanes.hint(true);
             } else if (simd && accept("nontemporal")) {
                 lanes.hint(false);
-            } else if (simd && accept("linear")) {
+            } else if ((simd || workloop) && accept("linear")) {
                 take(Tok::LParen);
                 Vec<Token> vars;
                 for (;;) {
@@ -516,44 +808,55 @@ static void expand_omp(LexResult& lx, usize base) {
                 plan.lastprivate = true;
             } else {
                 unsigned attr = 0;
+                if (!masked && !master && accept("allocate")) {
+                    if (!lex_options.native_omp) fatal(loc, "OpenMP allocate requires -fopenmp");
+                    allocation.parse(false);
+                    if (kind() == Tok::Comma && marker(++i,end)) fatal(loc,"trailing comma on OpenMP directive");
+                    continue;
+                }
                 if (!masked && !master && accept("private")) attr = Private;
-                else if ((parallel || workloop || single || sections || target_region || device.teams || device.distribute)
+                else if ((parallel || workloop || single || sections || scope || target_region || device.teams || device.distribute)
                          && accept("firstprivate")) attr = First;
                 else if ((loop || sections) && accept("lastprivate")) attr = Last, plan.lastprivate = true;
                 else if ((parallel || device.teams) && accept("shared")) attr = Shared;
                 else if (parallel && accept("copyin")) attr = Copyin;
                 else if (single && accept("copyprivate")) attr = Broadcast;
-                else if ((parallel || loop || sections || device.teams) && accept("reduction")) attr = Reduce;
+                else if ((parallel || loop || sections || scope || device.teams) && accept("reduction")) attr = Reduce;
                 else fatal(loc, "unsupported or repeated OpenMP clause");
                 take(Tok::LParen);
                 String op;
+                bool task_modifier = false;
+                bool cond = attr == Last && at(i+1)==Tok::Colon && accept("conditional");
+                if (cond) {
+                    if (device.distribute) fatal(loc, "conditional OpenMP lastprivate on distribute");
+                    take(Tok::Colon);
+                }
                 if (attr == Reduce) {
-                    bool scan = !c && at(i+1)==Tok::Comma && accept("inscan");
-                    if (scan || (!c && at(i+1)==Tok::Comma && accept("default"))) take(Tok::Comma);
+                    bool scan = at(i+1)==Tok::Comma && accept("inscan");
+                    task_modifier = !scan && at(i+1)==Tok::Comma && accept("task");
+                    if (scan || task_modifier || (at(i+1)==Tok::Comma && accept("default"))) take(Tok::Comma);
+                    if (task_modifier && (!(parallel || workloop || sections || scope) || generic || simd || (device.mode && !target_region) || device.teams))
+                        fatal(loc, "unsupported OpenMP task reduction construct");
+                    ordinary_reduction |= !task_modifier;
                     if (has_reduction && scan != inscan) fatal(loc, "cannot mix inscan and ordinary OpenMP reductions");
                     has_reduction = true;
                     inscan = scan;
-                    if (!c) op = reductions.identifier(i,loc);
-                    else if (word("max") || word("min")) op = String(interner().name(in[i].sym));
-                    else switch (kind()) {
-                        case Tok::Plus: case Tok::Minus: op = "+"; break;
-                        case Tok::Star: op = "*"; break;
-                        case Tok::Pipe: op = "|"; break;
-                        case Tok::Amp: op = "&"; break;
-                        case Tok::Caret: op = "^"; break;
-                        case Tok::AmpAmp: op = "&&"; break;
-                        case Tok::PipePipe: op = "||"; break;
-                        default: fatal(loc, "invalid OpenMP reduction identifier");
-                    }
-                    if (c) ++i;
+                    op = reductions.identifier(i,loc,!c);
                     take(Tok::Colon);
                 }
                 for (;;) {
-                    attribute(take(Tok::Ident), attr, op);
-                    if (!c && attr == Reduce) {
+                    Item& item = attribute(take(Tok::Ident), attr, op);
+                    if (cond) item.conditional = 1;
+                    if (attr == Reduce) {
                         auto& r = items.back().red;
                         r.id = std::to_string(items.size()-1);
                         if (kind() == Tok::LBrack) reductions.section(r,i,loc);
+                        if (task_modifier) {
+                            if (r.section || reductions.builtin(op)<0)
+                                fatal(loc, "OpenMP task reduction requires a built-in scalar reduction");
+                            items.back().task = true;
+                            ++task_red.count;
+                        }
                     }
                     broadcasts += attr == Broadcast;
                     if (kind() != Tok::Comma) break;
@@ -564,26 +867,146 @@ static void expand_omp(LexResult& lx, usize base) {
             if (kind() == Tok::Comma && marker(++i, end)) fatal(loc, "trailing comma on OpenMP directive");
         }
         ++i;
+        if (device.ancestor) {
+            if (!(requirements.features & OmpRequirements::Reverse))
+                fatal(loc, "OpenMP device(ancestor:) requires reverse_offload");
+            if (!target_region || parallel || loop || device.teams || device.nowait || !device.deps.empty()
+                || !device.test.empty() || !device.limit.empty() || !device.addresses.empty() || !allocation.specs.empty())
+                fatal(loc, "invalid OpenMP construct or clause for device(ancestor:)");
+        }
+        const bool explicit_parallel = parallel;
+        if (generic) {
+            if (binding == Binding::Unspecified) {
+                if (parallel) binding = Binding::Parallel;
+                else if (device.teams) binding = Binding::Teams;
+                else if (parent.region == Parallel) binding = Binding::Parallel;
+                else if (parent.region == Teams) binding = Binding::Teams;
+                else if (parent.region != Outside) binding = Binding::Thread;
+                else fatal(loc, "standalone OpenMP loop requires a bind clause");
+            }
+            if (binding == Binding::Teams && (parallel || (!device.teams && parent.region != Outside && parent.region != Teams)))
+                fatal(loc, "OpenMP loop bind(teams) must be strictly nested inside teams");
+            if (binding == Binding::Parallel && parent.region == Simd && !parallel)
+                fatal(loc, "invalid OpenMP loop bind(parallel) nested inside simd");
+            if (inscan) fatal(loc, "invalid OpenMP loop reduction modifier");
+            // A teams-bound loop distributes the logical space before
+            // launching each team's workers. A thread-bound one is local.
+            device.distribute = plan.distributed = binding == Binding::Teams;
+            parallel |= device.distribute;
+            workloop = binding != Binding::Thread;
+            plan.serial = !workloop;
+        }
         if (inscan && (!loop || (parallel && !workloop) || plan.scheduled || plan.ordered))
             fatal(loc, "OpenMP inscan requires an unordered loop without a schedule clause");
         if (nowait && broadcasts) fatal(loc, "OpenMP copyprivate and nowait are incompatible");
+        if (nowait && task_red.count) fatal(loc, "OpenMP task reduction is incompatible with nowait");
         if (!workloop && (plan.scheduled || plan.ordered)) fatal(loc, "invalid standalone OpenMP SIMD clause");
         emit("{");
+        if (target_region) allocation.prepare_target(device,items,requirements.features&OmpRequirements::Allocators);
+        allocation.prepare([&](u32 name) {
+            return any_of(items,[&](const auto& v) {
+                return name==v.var.sym && (v.attr & (Private|First|Last|Reduce))
+                    && !(v.attr & Linear) && !inscan && !v.task && !plan.index(name);
+            });
+        });
+        for (auto& v : items) if (v.red.section)
+            if (auto* spec=allocation.find(v.var.sym)) {
+                v.red.allocator=spec->allocator_arg();
+                v.red.alignment=spec->align_arg();
+            }
         if (target_region) {
+            for (const auto& v : items) if (v.attr & First) {
+                if (!c && device.nowait && allocation.find(v.var.sym)) {
+                    emit("static_assert(std::is_trivially_copyable_v<std::remove_reference_t<decltype(");
+                    out.push_back(v.var);
+                    emit(")>>,\"non-trivial allocated target firstprivate with nowait is not supported\");");
+                }
+                device.first.push_back(v.var);
+            }
+            for (const auto& v:items) if (target_red.has(v.var.sym) &&
+                (v.attr!=Reduce || v.task || v.red.section || !parallel))
+                fatal(v.var.loc(),"conflicting OpenMP target in_reduction data attribute");
+            target_red.prepare(device);
             for (const auto& v : items) if (v.attr & (Last|Reduce)) {
-                if (none_of(device.maps, [&](const auto& m) { return m.object[0].sym == v.var.sym; }))
-                    device.maps.push_back({{v.var},{},{},3});
+                if (none_of(device.maps, [&](const auto& m) { return m.base_name() && m.base_name()->sym == v.var.sym; }))
+                    device.maps.push_back({{v.var},{},3});
             }
         }
         if (device.begin()) { emit("}"); return; }
+        // A teams data environment is entered once per team, before
+        // evaluating loop bounds and before any inner parallel region.
+        bool team_scope = device.teams && !explicit_parallel && !sharing.empty() && sharing != "shared";
+        if (team_scope) {
+            if (c) {
+                omp_c_marker(out, loc, "__ftl.omp.c.team.body");
+                emit("(");
+            } else emit(sharing == "firstprivate" ? "__ftl_omp_team_scope_copy(" : "__ftl_omp_team_scope(");
+            emit(sharing == "none" ? "[" : sharing == "firstprivate" ? "[=," : "[&,");
+            emit(sharing == "private" ? "__ftl_omp_parallel_private_marker" : "__ftl_omp_parallel_marker");
+            allocation.capture();
+            for (const auto& v : items) if (v.attr != Private) {
+                emit(", &");
+                out.push_back(v.var);
+            }
+            emit(c ? "] {" : "]() mutable {");
+            sharing.clear();
+        }
+        auto copy_item = [&](const Item& v, const String& source, bool write_back = false) {
+            if (c) omp_c_marker(out, loc, "__ftl.omp.c.copy");
+            emit(c ? "(" : "__ftl_omp_assign(");
+            if (write_back) emit(source + ",");
+            out.push_back(v.var);
+            if (!write_back) emit("," + source);
+            emit(");");
+        };
+        auto bind_item = [&](const Item& v) {
+            emit(c ? "typedef __typeof__(" : "using " + v.type + " = std::remove_reference_t<decltype(");
+            out.push_back(v.var);
+            emit(c ? ") " + v.type + ";" : ")>;");
+            if (v.needs_pointer()) {
+                emit((c ? v.type : String("auto")) + "* " + v.outside + (c ? " = &" : " = __ftl_omp_address("));
+                out.push_back(v.var);
+                emit(c ? ";" : ");");
+            }
+        };
+        auto firstprivate = [&](const Item& v) {
+            if (c) {
+                emit(";");
+                copy_item(v, "*" + v.outside);
+            } else {
+                emit("=");
+                Token init = v.var;
+                init.sym = interner().intern("__ftl.omp.first");
+                out.push_back(init);
+                emit("*" + v.outside + ";");
+            }
+        };
+        if (generic && device.teams) for (auto& v : items) if (v.attr == First) {
+            omp_c_marker(out, v.var.loc(), "__ftl.omp.item");
+            out.push_back(v.var);
+            emit(";");
+            bind_item(v);
+            emit(v.type);
+            out.push_back(v.var);
+            firstprivate(v);
+            allocation.bind(v.var);
+            v.attr = Shared;
+        }
         lanes.apply_order();
-        if (simd) lanes.declare();
+        if (simd || !lanes.steps.empty()) lanes.declare();
         // A combined parallel loop evaluates its bounds and chunk in
         // the parallel data environment. Taskloops keep encounter-time
         // evaluation and capture the resulting iteration space.
-        const bool worker_bounds = parallel && workloop && !device.distribute;
+        const bool worker_bounds = parallel && (workloop || generic) && !device.distribute;
+        OmpDoacross<decltype(emit)> across{plan, emit};
+        if (plan.ordered) {
+            across.prepare(statement_end);
+            if (plan.doacross && (simd || device.distribute))
+                fatal(loc, "invalid OpenMP doacross on simd or distribute");
+        }
         if (worker_bounds) plan.read_dimensions();
         else if (loop) plan.declare();
+        if (plan.braces) plan.check_nest(statement_end, inscan);
         device.partition();
         // SIMD iteration variables declared outside the loop are implicitly
         // linear (or lastprivate for collapse), unless explicitly private.
@@ -594,15 +1017,27 @@ static void expand_omp(LexResult& lx, usize base) {
         }
         bool barrier_before = false;
         for (auto& v : items) {
+            if (generic && (v.attr & Last) && !plan.index(v.var.sym))
+                fatal(v.var.loc(), "OpenMP loop lastprivate requires an associated iteration variable");
             if (plan.index(v.var.sym) && v.attr != Private && v.attr != Last && !(v.attr & Linear))
                 fatal(v.var.loc(), "invalid OpenMP iteration variable clause");
             if (plan.index(v.var.sym) && v.attr == Private) continue;
+            if (v.conditional) {
+                if (plan.index(v.var.sym)) v.conditional = 0;
+                else {
+                    if (inscan || (!parallel && plan.doacross))
+                        fatal(v.var.loc(), "unsupported OpenMP conditional lastprivate combination");
+                    v.conditional = ++conditional.count;
+                }
+            }
             if (lex_options.native_omp) {
                 Token check = v.var;
                 check.sym = interner().intern(v.attr == Shared ? "__ftl.omp.referenced"
                     : v.attr == Copyin ? "__ftl.omp.copyin" : v.attr == Broadcast
-                    ? "__ftl.omp.copyprivate" : !parallel && (workloop || sections || single)
-                    && (v.attr & (First | Last)) ? "__ftl.omp.workshared" : "__ftl.omp.item");
+                    ? "__ftl.omp.copyprivate" : (generic ? !explicit_parallel && !device.teams && workloop && v.attr == Reduce
+                        : !parallel && (((workloop || sections || single || scope) && (v.attr & (First | Last)))
+                            || ((workloop || sections || scope) && v.attr == Reduce && !v.red.section)))
+                    ? "__ftl.omp.workshared" : "__ftl.omp.item");
                 out.push_back(check);
                 out.push_back(v.var);
                 emit(";");
@@ -612,28 +1047,22 @@ static void expand_omp(LexResult& lx, usize base) {
                 reductions.bind(v,i,barrier_before);
                 continue;
             }
-            emit(c ? "typedef __typeof__(" : "using " + v.type + " = std::remove_reference_t<decltype(");
-            out.push_back(v.var);
-            emit(c ? ") " + v.type + ";" : ")>;");
-            if (v.needs_pointer()) {
-                emit((c ? v.type : String("auto")) + "* " + v.outside + (c ? " = &" : " = __ftl_omp_address("));
-                out.push_back(v.var);
-                emit(c ? ";" : ");");
-            }
-            if ((v.attr & Linear) && !plan.index(v.var.sym)) {
-                if (c) emit(omp_c_integral("*" + v.outside, true));
-                else emit("static_assert(std::is_integral_v<" + v.type + "> || std::is_pointer_v<" + v.type
-                          + ">, \"expected pointer or integer in OpenMP linear clause\");");
-                emit((c ? "__auto_type " : "const auto ") + v.outside + "_base = *" + v.outside + ";");
-            }
-            if (!c && v.attr == Reduce) reductions.bind(v,i,barrier_before);
+            bind_item(v);
+            if ((v.attr & Linear) && !plan.index(v.var.sym)) lanes.snapshot(v.type, v.outside);
+            if (v.attr == Reduce && !v.task) reductions.bind(v,i,barrier_before);
         }
+        if (task_red.count) task_red.descriptor();
+        conditional.prepare(parallel, workloop || sections);
         if (parallel) {
             bool by_val = sharing == "firstprivate";
             if (c) {
-                omp_c_marker(out, loc, by_val ? "__ftl.omp.c.first" : "__ftl.omp.c.run");
+                if (task_red.count) emit("unsigned __ftl_work_threads;");
+                omp_c_marker(out, loc, task_red.count ? (by_val ? "__ftl.omp.c.red.first" : "__ftl.omp.c.red")
+                                                   : (by_val ? "__ftl.omp.c.first" : "__ftl.omp.c.run"));
                 emit("(");
-            } else emit(by_val ? "__ftl_omp_run_copy(" : "__ftl_omp_run(");
+            } else if (task_red.count)
+                emit(String("unsigned __ftl_work_threads = __ftl_omp_run_red<") + (by_val ? "true" : "false") + ">(");
+            else emit(by_val ? "__ftl_omp_run_copy(" : "__ftl_omp_run(");
             if (!condition.empty()) {
                 emit("(");
                 copy(condition);
@@ -646,10 +1075,15 @@ static void expand_omp(LexResult& lx, usize base) {
                 emit(")");
             }
             if (!condition.empty()) emit(": 1");
-            emit(", " + std::to_string(bind) + ", [");
+            emit(", " + std::to_string(bind) + ", ");
+            if (task_red.count) emit(c ? "&__ftl_work_threads, " : "__ftl_work_group, ");
+            emit("[");
             bool explicit_only = sharing == "none";
             if (!explicit_only) emit(by_val ? "=," : "&,");
             emit(sharing == "private" ? "__ftl_omp_parallel_private_marker" : "__ftl_omp_parallel_marker");
+            if (task_red.count) emit(", __ftl_work_group");
+            if (conditional.shared) emit(", __ftl_last_mem");
+            allocation.capture();
             for (const auto& v : items) {
                 if (v.attr == Shared && (explicit_only || by_val || sharing == "private")) {
                     emit(", &");
@@ -665,28 +1099,29 @@ static void expand_omp(LexResult& lx, usize base) {
             }
             emit(c ? "] {" : by_val ? "]() mutable {" : "]() {");
             if (cancellable) emit("{");
+            if (task_red.count) task_red.bind();
         } else if (single) {
             // The selected thread publishes this table to its peers. It
             // must remain live until the barrier after their assignments.
-            if (broadcasts) emit("void* __ftl_copy[" + std::to_string(broadcasts)
-                + "]; void** __ftl_from = (void**)GOMP_single_copy_start(); if (!__ftl_from) {");
-            else emit("if (GOMP_single_start()) {");
+            if (broadcasts) emit("void* __ftl_copy[" + std::to_string(broadcasts) + "];");
+            emit("{");
         } else if (master || masked) {
-            emit("if (omp_get_thread_num() == (");
-            if (!filter.empty()) copy(filter);
-            else emit("0");
-            emit(")) {");
+            if (filter.empty()) emit("if (omp_get_thread_num() == 0) {");
+            else {
+                emit(c ? "__auto_type __ftl_filter = (" : "const auto __ftl_filter = (");
+                copy(filter);
+                emit(");");
+                if (c) emit(omp_c_integral("__ftl_filter"));
+                else emit("static_assert(std::is_integral_v<decltype(__ftl_filter)> || std::is_enum_v<decltype(__ftl_filter)>,"
+                          "\"expected integral OpenMP filter expression\");");
+                emit("if (omp_get_thread_num() == __ftl_filter) {");
+            }
         } else emit("{");
-        auto copy_item = [&](const Item& v, const String& source, bool write_back = false) {
-            if (c) omp_c_marker(out, loc, "__ftl.omp.c.copy");
-            emit(c ? "(" : "__ftl_omp_assign(");
-            if (write_back) emit(source + ",");
-            out.push_back(v.var);
-            if (!write_back) emit("," + source);
-            emit(");");
-        };
         for (const auto& v : items) {
-            if (v.attr == Shared || v.attr == Broadcast || plan.index(v.var.sym)) continue;
+            if (v.attr == Shared || v.attr == Broadcast || v.task || plan.index(v.var.sym)) continue;
+            // A standalone target's worker already owns the firstprivate
+            // snapshot. Do not invoke a second copy constructor in its body.
+            if (target_region && !parallel && !device.teams && !loop && v.attr == First && !allocation.find(v.var.sym)) continue;
             if (v.attr & Linear) {
                 // Snapshot all initial values before a worksharing thread can
                 // publish the last logical iteration into the same storage.
@@ -699,61 +1134,83 @@ static void expand_omp(LexResult& lx, usize base) {
                 barrier_before = true;
                 continue;
             }
-            if (!c && v.attr == Reduce) { if (!inscan) reductions.init(v); continue; }
+            if (v.attr == Reduce) {
+                if (!inscan) reductions.init(v);
+                if (!v.red.section) allocation.bind(v.var,false,!c && v.red.custom ? v.red.storage() : "");
+                continue;
+            }
+            if (v.conditional) conditional.declare(v);
             emit(v.type);
             out.push_back(v.var);
             if (v.attr & First) {
-                if (c) {
-                    emit(";");
-                    copy_item(v, "*" + v.outside);
-                } else {
-                    emit("=");
-                    Token init = v.var;
-                    init.sym = interner().intern("__ftl.omp.first");
-                    out.push_back(init);
-                    emit("*" + v.outside + ";");
-                }
+                firstprivate(v);
                 if (v.attr & Last) barrier_before = true;
-            } else if (v.attr == Reduce) {
-                if (v.op == "max" || v.op == "min") emit(omp_c_limit(v.type, v.op == "max"));
-                else if (v.op == "&") emit("= ~(" + v.type + ")0;");
-                else if (v.op == "*" || v.op == "&&") emit("= 1;");
-                else emit("= 0;");
             } else emit(";");
+            allocation.bind(v.var);
+            if (v.conditional) conditional.mark(v);
         }
         if (worker_bounds) plan.emit_bounds();
-        if (barrier_before && (parallel || workloop || sections)) barrier();
+        if (barrier_before && (parallel || workloop || sections || scope)) barrier();
+        String red_cancel;
+        if (task_red.count && !parallel) {
+            if (team_exit && cancellable) team_exit = &red_cancel;
+            if (scope) {
+                emit("GOMP_scope_start(__ftl_work_group);");
+                task_red.bind();
+            }
+        }
+        // Each encountering implicit task constructs its private items.
+        // Only the winner executes the associated structured block.
+        if (single) {
+            if (broadcasts) emit("void** __ftl_from = (void**)GOMP_single_copy_start(); if (!__ftl_from) {");
+            else emit("if (GOMP_single_start()) {");
+        }
         auto last = [&]() {
-            for (const auto& v : items) if (v.attr & Last) {
+            for (const auto& v : items) if ((v.attr & Last) && !v.conditional) {
                 if (plan.index(v.var.sym)) emit("*" + v.outside + " = " + plan.after_index(v.var.sym) + ";");
                 else copy_item(v, "*" + v.outside, true);
             }
         };
         if (sections) {
             take(Tok::LBrace);
-            usize count = 0;
+            // One lexical section can consist of several statements.
+            // A section marker in a nested block belongs to that block.
+            Vec<usize> ends;
+            auto section = [&](usize p) { return marker(p, begin) && marker(p+1,interner().intern("section")); };
             for (usize p = i; at(p) != Tok::RBrace;) {
-                if (marker(p, begin) && marker(p+1,interner().intern("section"))) {
+                if (section(p)) {
                     if (!marker(p+2, end)) fatal(loc, "unexpected OpenMP section clause");
                     p += 3;
-                } else if (count) fatal(loc, "expected OpenMP section directive");
-                ++count;
-                p = statement_end(statement_end, p, 0);
+                }
+                if (section(p) || at(p) == Tok::RBrace) fatal(loc, "empty OpenMP section");
+                do { p = statement_end(statement_end, p, 0); } while (!section(p) && at(p) != Tok::RBrace);
+                ends.push_back(p);
             }
-            emit("for (unsigned __ftl_part=GOMP_sections_start(" + std::to_string(count) +
-                 "); __ftl_part; __ftl_part=GOMP_sections_next()) switch (__ftl_part) {");
+            usize count = ends.size();
+            if (!count) fatal(loc, "empty OpenMP sections construct");
+            if ((task_red.count && !parallel) || conditional.scratch) {
+                emit("unsigned __ftl_part=GOMP_sections2_start(" + std::to_string(count)
+                     + (task_red.count ? ",__ftl_work_group," : ",0,")
+                     + (conditional.scratch ? "&__ftl_last_mem" : "0") + ");");
+                if (task_red.count) task_red.bind();
+            } else emit("unsigned __ftl_part=GOMP_sections_start(" + std::to_string(count) + ");");
+            emit("for (; __ftl_part; __ftl_part=GOMP_sections_next()) switch (__ftl_part) {");
             for (usize n = 1; n <= count; ++n) {
-                if (marker(i, begin) && marker(i+1,interner().intern("section"))) i += 3;
+                if (section(i)) i += 3;
                 emit("case " + std::to_string(n) + ": {");
-                body(i, false, Sections);
+                conditional.reset();
+                body(i, false, Sections, ends[n-1]);
+                conditional.collect("__ftl_part");
                 if (n == count) last();
                 emit("break; }");
             }
             take(Tok::RBrace);
             emit("}");
             if (!leave.empty()) emit(leave + ":;");
+            conditional.publish();
             emit("GOMP_sections_end_nowait();");
         } else if (inscan) {
+            if (!plan.transforms.empty()) fatal(loc, "unsupported OpenMP scan on transformed loop");
             if (kind()!=Tok::LBrace) fatal(loc,"expected a compound OpenMP scan loop body");
             reductions.scan(i, group_end(i), plan, items, [&](usize pos, usize stop) {
                 body(pos, false, workloop ? Workshare : Simd, stop);
@@ -762,61 +1219,63 @@ static void expand_omp(LexResult& lx, usize base) {
         } else if (loop) {
             if (simd) lanes.worker_condition();
             usize before = out.size();
-            plan.open();
+            if ((task_red.count && !parallel) || conditional.scratch) {
+                if (plan.doacross) fatal(loc, "unsupported OpenMP doacross with task reduction");
+                task_red.open_loop(plan, conditional.scratch);
+            } else if (plan.doacross) across.open();
+            else plan.open(true);
+            // A linear variable is private to the generated floor iteration.
+            // Its successive points must see one another's updates.
+            for (const auto& v : items) if ((v.attr & Linear) && !plan.index(v.var.sym))
+                lanes.initialize(v.var, v.type, v.outside, v.op);
+            plan.open_points();
             // Bind the reduction list to the generated iteration loop, not
             // to its enclosing schedule, the worker or a nested user loop.
-            if (simd && has_reduction && lanes.enabled()) {
+            if ((simd || generic) && lanes.enabled()) {
                 Vec<Token> marks;
-                for (const auto& v : items) if (v.attr == Reduce && v.op == "+" && !v.red.custom && !v.red.section) lanes.sum(marks, v.var);
-                usize at = out.size();
-                while (at > before && out[at-1].kind != Tok::KwFor) --at;
-                if (at > before && !marks.empty()) out.insert(out.begin()+at, marks.begin(), marks.end());
-            }
-            // Use the global ordinal, including the schedule's chunk offset.
-            // Compute the offset modulo 2^64 before converting to signed for
-            // negative pointer steps, avoiding signed multiplication overflow.
-            for (const auto& v : items) if ((v.attr & Linear) && !plan.index(v.var.sym)) {
-                emit(v.type);
-                out.push_back(v.var);
-                emit(" = (" + v.type + ")(" + v.outside + "_base + (long long)(__ftl_i * (__ftl_omp_u64)"
-                     + v.op + "));");
+                if (!lanes.dynamic() && plan.transforms.empty()) lanes.mark(marks, in[i], true);
+                if (has_reduction) for (const auto& v : items)
+                    if (v.attr == Reduce && v.op == "+" && !v.red.custom && !v.red.section) lanes.mark(marks, v.var);
+                lanes.attach(before, marks);
             }
             // A continue on the logical last iteration must still copy out.
-            if (plan.lastprivate) emit("do {");
-            body(i, true, plan.ordered ? OrderedLoop : simd ? Simd : Workshare);
+            conditional.reset();
+            bool guard_last = plan.lastprivate && !plan.nest_open;
+            if (guard_last) emit("do {");
+            if (plan.doacross) ordered_plan = &across;
+            body(i, true, plan.ordered ? OrderedLoop : generic ? Concurrent : simd ? Simd : Workshare);
+            if (guard_last) emit("} while (0);");
+            plan.close_nest();
             if (plan.lastprivate) {
-                emit(plan.distributed ? "} while (0); if (__ftl_i == __ftl_total-1) {"
-                                      : "} while (0); if (__ftl_i == __ftl_n-1) {");
+                conditional.collect("(__ftl_i+1)");
+                emit("if (__ftl_i == ");
+                emit(plan.distributed ? "__ftl_total-1" : "__ftl_n-1");
+                plan.transform_last();
+                if (plan.doacross) across.last();
+                emit(") {");
                 last();
                 emit("}");
             }
-            plan.close(leave);
+            if (plan.doacross) across.close();
+            else plan.close(leave, conditional.scratch);
+            conditional.publish();
+            if (conditional.scratch || (task_red.count && !parallel && !plan.dispatch())) emit("GOMP_loop_end_nowait();");
             if (simd && !workloop && plan.dims.size() == 1) {
                 const auto& d = plan.dims.front();
                 if (d.decl.empty()) for (const auto& v : items) if (v.var.sym == d.var.sym && (v.attr & Last))
                     emit("if (!__ftl_n) *" + v.outside + " = " + d.lo + ";");
             }
-        } else body(i, false, parallel ? Parallel : single ? Single : device.teams ? Teams :
-                         target_region ? Target : device.mode ? parent.region : Masked);
-        if (has_reduction && !inscan) {
-            bool sync = parallel || workloop || sections;
+        } else body(i, false, parallel ? Parallel : single ? Single : scope ? Scope : device.teams ? Teams :
+                         device.ancestor ? ReverseTarget : target_region ? Target : device.mode ? parent.region : Masked);
+        if (ordinary_reduction && !inscan) {
+            bool sync = parallel || workloop || sections || scope;
             if (sync) emit("GOMP_atomic_start();");
-            for (const auto& v : items) if (v.attr == Reduce) {
-                if (!c) {
-                    reductions.combine(v);
-                    continue;
-                }
-                if (v.op == "max" || v.op == "min") {
-                    emit("if (");
-                    out.push_back(v.var);
-                    emit((v.op == "max" ? "> *" : "< *") + v.outside + ") *" + v.outside + " =");
-                } else if (v.op == "&&" || v.op == "||")
-                    emit("*" + v.outside + " = *" + v.outside + " " + v.op);
-                else emit("*" + v.outside + " " + v.op + "=");
-                out.push_back(v.var);
-                emit(";");
-            }
+            for (const auto& v : items) if (v.attr == Reduce && !v.task) reductions.combine(v);
             if (sync) emit("GOMP_atomic_end();");
+            if (c) for (const auto& v : items) if (v.red.section) {
+                if (v.red.allocator.empty()) emit("__ftl_omp_c_red_free("+v.red.storage()+");");
+                else emit("omp_free("+v.red.storage()+","+v.red.allocator+");");
+            }
         }
         if (broadcasts) {
             usize slot = 0;
@@ -831,22 +1290,33 @@ static void expand_omp(LexResult& lx, usize base) {
                 copy_item(v, "*(" + v.type + "*)__ftl_from[" + std::to_string(n++) + "]");
             }
         }
+        if (single) emit("}");
         if (parallel) {
             if (cancellable) emit("}");
             if (!worker_exit.empty()) emit(worker_exit + ":;");
             emit("});");
         } else {
             emit("}");
-            if (!nowait && (workloop || sections || single)) barrier();
+            if (!nowait && (workloop || sections || single || scope)) barrier();
             if (nowait && workloop && barrier_before && cancellable && team_exit)
                 emit("if (GOMP_cancellation_point(1)) goto " + target(*team_exit) + ";");
         }
-        device.close();
+        if (task_red.count) {
+            task_red.finish(parallel);
+            if (!red_cancel.empty())
+                emit("if (0) {" + red_cancel + ": GOMP_workshare_task_reduction_unregister(1); goto "
+                     + target(*parent.team_exit) + ";}");
+        }
+        device.close(team_scope);
+        target_red.finish();
         emit("}");
     };
     for (usize i = base; i < in.size();) {
         if (marker(i, begin)) directive(directive, i, Context{});
         else out.push_back(in[i++]);
     }
+    if (!target_regions.empty()) fatal(target_regions.back(), "missing OpenMP end declare target");
+    if (!variant_regions.empty()) fatal(variant_regions.back(), "missing OpenMP end declare variant");
+    if (!assumption_regions.empty()) fatal(assumption_regions.back(), "missing OpenMP end assumes");
     lx.tokens.swap(out);
 }

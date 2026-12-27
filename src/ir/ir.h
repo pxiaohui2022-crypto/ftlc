@@ -181,8 +181,9 @@ struct alignas(64) Inst {
     bool call_copy : 1 = false;
     bool simd_sum : 1 = false;
     bool simd_narrow : 1 = false;
-    bool fresh = false;
-    bool lifetime = false;
+    bool fresh : 1 = false;
+    bool lifetime : 1 = false;
+    u8 simd_call_lanes = 0;
     u8 tbaa = 0;
     bool boolean = false;
     u8 align_log = 0;
@@ -413,6 +414,7 @@ struct Function {
     void* code = nullptr;
     void* memo = nullptr;
     i64 text_pos = -1, table_pos = -1;
+    usize text_size = 0;
     u64 written_params = ~u64{0};
     u64 target_isa = 0;
     u64 low_isa = 0;
@@ -424,6 +426,19 @@ struct Function {
     Vec<u8> restrict_params;
     struct SimdSum { Inst* latch; Inst* slot; SimdSum* next; bool narrow; };
     SimdSum* simd_sums = nullptr;
+    struct SimdVariant {
+        struct Arg {
+            char kind;
+            i64 step;
+        };
+        Function* fn;
+        Vec<Arg> args;
+        u32 lanes;
+        char isa;
+        bool masked;
+        SimdVariant* next;
+    };
+    SimdVariant* simd_variants = nullptr;
     Vec<u32> deref_params;
     u64 asm_impossible_at = 0;
     Vec<Ty> params;
@@ -454,6 +469,7 @@ struct Function {
     bool native_indirect = false;
     bool native_variadic = false;
     bool native_cleanup = false;
+    bool native_local_runtime = false;
     bool native_tls_import = false;
     bool native_terminate = false;
     bool fnptr_unchecked = false;
@@ -811,6 +827,7 @@ struct Module {
     u64 max_memory = 0;
     UnorderedMap<const Function*, Pair<String, String>> host_imports;
     Vec<Pair<Function*, String>> host_exports;
+    UnorderedSet<String> native_weak_exports;
     Vec<Function*> native_aggregate_imports;
     Function* native_init = nullptr;
     UnorderedMap<i32, Function*> native_workers;

@@ -439,7 +439,7 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
         if (fn->undefined || callbacks.contains(fn)
             || any_of(m.host_exports, [&](const auto& e) { return e.first == fn; })) continue;
         if (fn->text_pos < 0) fatal("missing local callback '{}'", fn->name);
-        callbacks.emplace(fn, symbol(fn->name, 2, Text, u64(fn->text_pos)));
+        callbacks.emplace(fn, symbol(fn->name, 2, Text, u64(fn->text_pos), fn->text_size));
     }
     UnorderedMap<String, u32> external;
     // TLSGD needs an STT_TLS symbol, even for a file-local definition.
@@ -502,7 +502,8 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
     for (const auto& [fn, name] : m.host_exports) {
         if (fn->text_pos < 0 || external.contains(name))
             fatal("--native-object: missing or duplicate export '{}'", name);
-        external.emplace(name, symbol(name, 0x12, Text, u64(fn->text_pos)));
+        external.emplace(name, symbol(name, m.native_weak_exports.contains(name) ? 0x22 : 0x12, Text,
+                                      u64(fn->text_pos), fn->text_size));
         if (!m.native_callbacks.empty()) callbacks.emplace(fn, external.at(name));
     }
     String data, data_rela;
@@ -566,7 +567,8 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
         }
         if (g.native_public) {
             if (external.contains(g.name)) fatal("--native-object: duplicate symbol '{}'", g.name);
-            a.symbol = symbol(g.name, g.native_inline_local ? 0xa1 : 0x11, section, a.offset, g.native_import ? 0 : g.size);
+            u8 binding = m.native_weak_exports.contains(g.name) ? 0x21 : g.native_inline_local ? 0xa1 : 0x11;
+            a.symbol = symbol(g.name, binding, section, a.offset, g.native_import ? 0 : g.size);
             if (g.native_inline_local) local_groups.push_back({&g, a.symbol});
             external.emplace(g.name, a.symbol);
         }
@@ -706,9 +708,12 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
             String image(reinterpret_cast<const char*>(g->data.data()), g->data.size());
             image.resize(g->size, '\0');
             for (const auto& r : g->relocs) std::memset(image.data() + r.offset, 0, 8);
-            section(((g->tls ? ".tdata." : ".data.") + g->name).c_str(), image, 1, flags, g->align);
+            bool rtti = m.native_weak_exports.contains(g->name);
+            String prefix = g->tls ? ".tdata." : !rtti ? ".data." : g->relocs.empty() ? ".rodata." : ".data.rel.ro.";
+            if (rtti && g->relocs.empty()) flags &= ~u64(1);
+            section((prefix + g->name).c_str(), image, 1, flags, g->align);
             if (!g->relocs.empty())
-                section((".rela.data." + g->name).c_str(), inline_rela.at(g), 4, 0x240, 8, Symtab, member, 24);
+                section((".rela" + prefix + g->name).c_str(), inline_rela.at(g), 4, 0x240, 8, Symtab, member, 24);
         }
     }
     section(".shstrtab", sections, 3, 0, 1);

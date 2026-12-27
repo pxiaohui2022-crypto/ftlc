@@ -41,18 +41,23 @@ Func* Parser::tls_lazy_func(SrcLoc loc) {
     return tls_lazy_ = f;
 }
 
-String Parser::native_tls_name(Var* v) const {
+String Parser::native_data_encoding(Var* v) const {
+    if (auto it = native_c_tls_encodings_.find(v); it != native_c_tls_encodings_.end()) return it->second;
     StringView name = prog_.native_data.at(v);
-    if (name.starts_with("_Z")) return "_ZTH" + String(name.substr(2));
-    return "_ZTH" + std::to_string(name.size()) + String(name);
+    if (name.starts_with("_Z")) return String(name.substr(2));
+    return std::to_string(name.size()) + String(name);
 }
 
-void Parser::native_tls_definition(Var* v) {
+void Parser::native_tls_definition(Var* v, usize start) {
     v->tls_dyn = true;
     if (!lex_options.native_object) return;
     auto it = prog_.native_data.find(v);
     if (it == prog_.native_data.end()) fatal(v->loc, "--native-object: missing TLS linkage");
-    if (!it->second.empty()) prog_.native_tls_names.push_back(native_tls_name(v));
+    if (it->second.empty()) return;
+    // Only the aliases for inline variables are weak. The same entry can
+    // initialize ordinary definitions with strong aliases in this TU.
+    prog_.native_tls_names.push_back({"_ZTH" + native_data_encoding(v), v->native_inline_local});
+    if (v->native_inline_local) native_inline_init(v, start, v->loc);
 }
 
 void Parser::outer_auto_use(Var* v, SrcLoc loc) {
@@ -82,9 +87,12 @@ Expr* Parser::use_var(Var* v, SrcLoc loc) {
         // in another TU has no _ZTH, so its initialization hook is weak.
         Func*& init = native_tls_imports_[v];
         if (!init) {
-            init = internal_func(interner().intern(native_tls_name(v)), void_type, {});
+            init = internal_func(interner().intern("_ZTH" + native_data_encoding(v)), void_type, {});
             init->extern_c = init->strict_noexcept = true;
-            init->native_tls_import = !destroy_runs_code(v->ty);
+            Type* et = v->ty->elem();
+            // An incomplete type might have a trivial destructor and a
+            // constant initializer. Only a known destructor requires _ZTH.
+            init->native_tls_import = (et->is_struct() && !et->sd->complete) || !destroy_runs_code(v->ty);
         }
         Expr* invoke = call(init, {}, loc);
         if (init->native_tls_import) {
@@ -114,15 +122,25 @@ Expr* Parser::use_var(Var* v, SrcLoc loc) {
     if (lambdas_.empty() || fn_ != lambdas_.back()->fn || owns_var(fn_, v)) return var_ref(v, loc);
     if (v->global) {
         if (!lex_options.native_omp) return var_ref(v, loc);
-        // Only an explicit firstprivate changes how static storage is
-        // accessed. A nested construct must then use the enclosing copy.
+        // A named critical lock is compiler-owned, process-wide storage.
+        // It cannot be named in a default(none) data environment.
+        if (interner().name(v->name).starts_with(".gomp_critical_user_")) return var_ref(v, loc);
+        // Explicit firstprivate and implicit scalar target captures use
+        // a snapshot, including when the first use is in a nested worker.
         bool copied = false;
-        for (auto* parent : lambdas_) {
+        for (usize k = 0; k < lambdas_.size(); ++k) {
+            auto* parent = lambdas_[k];
             using Omp = LambdaCtx::Omp;
             if (parent->omp == Omp::None) continue;
             bool named = false;
             for (auto [ev, ref] : parent->explicit_caps)
                 if (ev == v) named = true, copied |= !ref;
+            if (!named && parent->omp == Omp::Target && !v->tls && !unevaluated()
+                && !omp_declare_target_.contains(v) && (unref(v->ty)->is_scalar() || parent->omp_defaultmap
+                    || (parent == omp_mapper_target_ && unref(v->ty)->is_struct()))) {
+                (void)captured_ref(v, k, loc);
+                copied = true;
+            }
             if (!named && !copied && !v->tls && !unevaluated()
                 && (parent->omp == Omp::Explicit || parent->omp == Omp::Firstprivate || parent->omp == Omp::Private
                     || parent->omp == Omp::ParallelPrivate || (parent->omp == Omp::Parallel && !parent->default_ref)))
@@ -131,6 +149,10 @@ Expr* Parser::use_var(Var* v, SrcLoc loc) {
         if (!copied) return var_ref(v, loc);
         return captured_ref(v, lambdas_.size() - 1, loc);
     }
+    // C uses typeof to recover an externally declared iteration type.
+    // Ordinary unevaluated names need no closure slot. VLA extents do.
+    if (!cxx() && lex_options.native_omp && decltype_depth_ && !vla_types_.contains(v)
+        && !variably_modified(v->ty)) return var_ref(v, loc);
     if (no_capture_fn_ == fn_ && !(v->name == S_this && lambdas_.back()->star_this)
         && !(!vla_types_.empty() && vla_types_.contains(v) && can_capture(v, lambdas_.size() - 1))) {
         if (none_of(lambdas_.back()->caps, [v](const auto& c) { return c.var == v; }))
@@ -221,7 +243,17 @@ Expr* Parser::captured_ref(Var* v, usize level, SrcLoc loc, bool frozen_bound) {
             if (!named) {
                 if (L->omp == Omp::Explicit)
                     fatal(loc, "'{}' not specified in OpenMP task data environment", interner().name(v->name));
-                by_ref = L->omp == Omp::Shared || (L->omp == Omp::Target && !vt->is_scalar());
+                by_ref = L->omp == Omp::Shared;
+                if (L->omp == Omp::Target) {
+                    // Initial-device mappings share the object's storage.
+                    // Categories are scalar, aggregate and pointer, respectively.
+                    bool aggregate = !vt->is_scalar() || vla_types_.contains(v);
+                    unsigned category = aggregate ? 1 : vt->is_ptr() ? 2 : 0;
+                    unsigned behavior = (L->omp_defaultmap >> (2 * category)) & 3u;
+                    if (behavior == 3 && !unevaluated())
+                        fatal(loc, "'{}' not specified in OpenMP target defaultmap(none)", interner().name(v->name));
+                    by_ref = behavior == 1 || (behavior == 0 && aggregate);
+                }
                 // An implicit task capture stays shared only if shared all
                 // the way to the innermost parallel region. Locals in a
                 // worker (including its induction variables) are private.
@@ -264,6 +296,23 @@ Expr* Parser::captured_ref(Var* v, usize level, SrcLoc loc, bool frozen_bound) {
         closure_field(L, v->name, ft, fc, vol && !by_ref);
         L->caps.push_back({v, u32(L->cls->sd->fields.size() - 1), by_ref, init, {}, slot});
         cap = &L->caps.back();
+        if (!L->omp_locators.empty() && !named && !is_this && !by_ref && !slot && !v->bf && vt->is_scalar()) {
+            // A dynamic locator (e.g. flag ? x : y) can select an otherwise
+            // firstprivate scalar. Freeze that decision at encounter, not in
+            // the deferred worker. The non-selected scalar needs its own copy.
+            Type* vp = ptr(void_type);
+            Expr* address = cast(addr_of(init), vp);
+            Expr* mapped = nullptr;
+            for (Var* locator : L->omp_locators) {
+                Expr* match = bin(ExprKind::Eq, cmp_type(), address, var_ref(locator, loc));
+                mapped = mapped ? bin(ExprKind::BitOr, cmp_type(), mapped, match) : match;
+            }
+            Type* p = ptr(vt);
+            cap->omp_alias = select(p, mapped, cast(address, p), int_lit(0, p, loc), loc);
+            cap->init = select(vt, mapped, cast(int_lit(0, int_type, loc), vt), init, loc);
+            u32 tag = interner().intern("__ftl.omp.alias." + std::to_string(cap->field));
+            closure_field(L, tag, p, false, false);
+        }
         if (in_contract() && contract_->fn == L->fn && !init_cap) cap->contract = loc;
     } else if (cap->contract.line && !(in_contract() && contract_->fn == L->fn)) {
         cap->contract = {};
@@ -282,11 +331,16 @@ Expr* Parser::captured_ref(Var* v, usize level, SrcLoc loc, bool frozen_bound) {
         return un(ExprKind::Cast, ptr(c ? Types::qual(fd.ty, Type::cv_const) : fd.ty), addr_of(m));
     }
     Expr* r = cap->by_ref ? pointee_obj(fd.ty->base, m) : m;
+    if (cap->omp_alias) {
+        Expr* alias = member(pointee_obj(L->cls, self), L->cls->sd->fields[cap->field + 1]);
+        Expr* use = bin(ExprKind::Ne, cmp_type(), alias, int_lit(0, alias->ty, loc));
+        r = pointee_obj(fd.ty, select(alias->ty, use, alias, addr_of(m), loc));
+    }
     Type* array = nullptr;
     if (!vla_types_.empty())
         if (auto it = vla_types_.find(v); it != vla_types_.end())
             vla_exprs_[r] = array = vla_in_lambda(it->second, level, loc);
-    if (lex_options.native_omp && !cxx() && r->ty->is_ptr() && has_vla(r->ty->base)) {
+    if (lex_options.native_omp && !cxx() && r->ty->is_ptr() && variably_modified(r->ty->base)) {
         // Pointer arithmetic uses the pointee type, while sizeof uses the
         // array metadata. Resolve both against the current worker packet.
         Type* p = arena().make<Type>();
@@ -299,7 +353,7 @@ Expr* Parser::captured_ref(Var* v, usize level, SrcLoc loc, bool frozen_bound) {
 }
 
 Type* Parser::vla_in_lambda(Type* t, usize level, SrcLoc loc) {
-    if (t->kind != TypeKind::Array) return t;
+    if (t->kind != TypeKind::Array && !(lex_options.native_omp && !cxx() && t->is_ptr())) return t;
     Type* c = arena().make<Type>();
     *c = *t;
     // Never reuse a pointer type whose stride still references the parent.
@@ -407,7 +461,30 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
             StringView n = interner().name(peek().sym);
             using Omp = LambdaCtx::Omp;
             if (n == "__ftl_omp_parallel_marker") L->omp = Omp::Parallel;
-            else if (n == "__ftl_omp_target_marker") L->omp = Omp::Target;
+            else if (n == "__ftl_omp_target_marker") L->omp = Omp::Target, L->omp_defaultmap = peek().suffix;
+            else if (n == "__ftl_omp_mapped_target_marker") {
+                L->omp = Omp::Target;
+                L->omp_defaultmap = peek().suffix;
+                omp_mapper_target_ = L;
+            }
+            else if (n == "__ftl_omp_target_alias_marker" && L->omp == Omp::Target) {
+                next();
+                const Entry* e = peek().kind == Tok::Ident ? lookup(peek().sym) : nullptr;
+                if (!e || e->kind != EntryKind::Var)
+                    fatal(peek().loc(), "expected an OpenMP mapping address");
+                L->omp_locators.push_back(static_cast<Var*>(e->p));
+            }
+            else if (n == "__ftl_omp_target_item_marker" && L->omp == Omp::Target) {
+                // An explicitly mapped section uses a firstprivate base
+                // pointer, but a backing array stays shared.
+                next();
+                const Token& id = peek();
+                const Entry* e = lookup(id.sym);
+                if (id.kind != Tok::Ident || !e || e->kind != EntryKind::Var)
+                    fatal(id.loc(), "expected an OpenMP target variable");
+                auto* v = static_cast<Var*>(e->p);
+                L->explicit_caps.push_back({v, !unref(v->ty)->is_scalar() || vla_types_.contains(v)});
+            }
             else if (n == "__ftl_omp_parallel_private_marker") L->omp = Omp::ParallelPrivate;
             else if (n == "__ftl_omp_task_marker") L->omp = Omp::Task;
             else if (n == "__ftl_omp_task_shared_marker") L->omp = Omp::Shared;
@@ -672,6 +749,10 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
             Expr* p = member(m, fd.ty->sd->fields.front());
             init = comma(init, assign(p, cast(addr_of(c.init), p->ty)));
         } else init = comma(init, capture_init(m, c.init, c.by_ref, loc));
+        if (c.omp_alias) {
+            Expr* alias = member(var_ref(tmp, loc), st->sd->fields[c.field + 1]);
+            init = comma(init, assign(alias, c.omp_alias));
+        }
         prev = c.by_ref ? nullptr : m;
     }
     live_.resize(cap_mark);

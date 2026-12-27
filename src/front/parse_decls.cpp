@@ -159,10 +159,12 @@ void Parser::check_placeholder_constraint(const DeclSpec& ds, Type* t) {
 
 bool Parser::is_type_start(usize k) const {
     const Token& t = peek(k);
-    if (lex_options.reflection && cxx() && is_ident(S_std, k)) {
-        StringView n = meta_name(k);
-        if (n == "operators") return peek(k + 5).kind != Tok::ColonColon;
-        if (n == "info" || n == "access_context" || n == "member_offset" || n == "data_member_options") return true;
+    if (lex_options.reflection && cxx() && (t.kind == Tok::Ident || t.kind == Tok::ColonColon)) {
+        auto q = meta_name(k);
+        StringView n = q.name;
+        if (n == "operators") return peek(k + q.length).kind != Tok::ColonColon;
+        if (n == "info" || n == "access_context" || n == "member_offset" || n == "data_member_options"
+            || n == "exception") return true;
     }
     switch (t.kind) {
         case Tok::KwStruct:
@@ -597,27 +599,51 @@ DeclSpec Parser::decl_spec_impl(Type* base) {
     for (;;) {
         const Token& t = peek();
         if (lex_options.reflection && cxx() && !base) {
-            if (is_ident(S_std)) {
-                StringView n = meta_name(0);
+            if ((t.kind == Tok::Ident || t.kind == Tok::ColonColon) && qual_ns == qual_none
+                && !kw_bases && !ints && !longs && !is_unsigned && !is_signed && !saw_short) {
+                auto q = meta_name(0);
+                StringView n = q.name;
                 if (n == "info" || n == "access_context" || n == "member_offset" || n == "data_member_options"
-                    || n == "operators") {
-                    if (!contains(lx_.includes, "meta")) fatal(t.loc(), "reflection types require <meta>");
+                    || n == "operators" || n == "exception") {
+                    if (!has_meta_header(t.loc())) fatal(t.loc(), "reflection types require <meta>");
                     init_reflection();
                     base = n == "info" ? meta_info_ : n == "access_context" ? meta_access_
                         : n == "operators" ? meta_operator_type()
+                        : n == "exception" ? meta_exception_type(t.loc())
                         : n == "data_member_options" ? meta_options_type_ : reflection_offset_type();
-                    pos_ += 5;
+                    pos_ += q.length;
                     continue;
                 }
             }
-            if (is(Tok::LBrack) && peek(1).kind == Tok::Colon && pos_ && toks_[pos_ - 1].kind == Tok::KwTypename) {
+            bool templated = is(Tok::KwTemplate);
+            if (splice_at(templated)
+                && !(kw_bases || ints || longs || is_unsigned || is_signed || saw_short)) {
+                bool named = pos_ && toks_[pos_ - 1].kind == Tok::KwTypename;
+                bool type_only = !fn_ || fn_ == trailing_fn_ || in_type_arg_
+                    || (pos_ && toks_[pos_ - 1].kind == Tok::Arrow)
+                    || (pos_ >= 2 && toks_[pos_ - 1].kind == Tok::KwEnum && toks_[pos_ - 2].kind == Tok::KwUsing)
+                    || (pos_ && toks_[pos_ - 1].kind == Tok::Ident && toks_[pos_ - 1].sym == S_new)
+                    || (pos_ >= 2 && toks_[pos_ - 1].kind == Tok::Lt && toks_[pos_ - 2].kind == Tok::Ident
+                        && named_cast(toks_[pos_ - 2].sym));
+                if (templated) next();
                 auto m = reflection_splice();
-                if (m.kind == MetaKind::Template && m.tmpl->is_class && is(Tok::Lt)) {
-                    base = instantiate_class(m.tmpl, parse_template_arg_list(m.tmpl));
+                if (!templated && m.kind == MetaKind::Namespace && accept(Tok::ColonColon)) {
+                    qual_ns = int(m.index);
                     continue;
                 }
-                if (m.kind != MetaKind::Type) fatal(t.loc(), "a type splice requires a reflection of a type");
-                base = m.owner;
+                bool specialized = m.kind == MetaKind::Template && m.tmpl->is_class && is(Tok::Lt);
+                if (specialized)
+                    base = instantiate_class(m.tmpl, parse_template_arg_list(m.tmpl));
+                else if (m.kind == MetaKind::Type) base = m.owner;
+                else fatal(t.loc(), "a type splice requires a reflection of a type");
+                if (!named && !type_only && !is(Tok::ColonColon))
+                    fatal(t.loc(), "a type splice here requires 'typename'");
+                if (templated && !(specialized && is(Tok::ColonColon)))
+                    fatal(t.loc(), "expected a specialization followed by '::' in template scope splice");
+                if (specialized && !named && !templated && is(Tok::ColonColon))
+                    fatal(t.loc(), "a template scope splice requires 'template' or 'typename'");
+                base = nested_type(base);
+                if (is(Tok::ColonColon)) fatal(peek().loc(), "expected a nested type in scope splice");
                 continue;
             }
         }
@@ -901,6 +927,10 @@ DeclSpec Parser::decl_spec_impl(Type* base) {
                             }
                         }
                     }
+                    // A C OpenMP array reduction operates on its leaf type.
+                    // Only the compiler-generated typeof carries this marker.
+                    if (!cxx() && (t.suffix & SufOmpReduction))
+                        while (base->kind == TypeKind::Array) base = base->base;
                     expect(Tok::RParen);
                     continue;
                 }
@@ -944,6 +974,11 @@ DeclSpec Parser::decl_spec_impl(Type* base) {
                 if (qual_ns == -1) maybe_check_std_prefix();
                 e = lookup_q(qual_ns, t.sym);
                 }
+                if (parse_setup.native_private_headers && e && e->rt && !e->depth
+                    && (e->kind == EntryKind::Type || e->kind == EntryKind::Template)
+                    && (qual_ns == 0 || qual_ns == qual_none) && !global_lib_usings_.contains(t.sym)
+                    && hidden_standard_member(t.sym, t.loc()))
+                    fatal(t.loc(), "'{}' is not visible through a private module import", n);
                 if (e && e->kind == EntryKind::Type && cxx() && qual_ns == -1
                     && !(pos_ > 0 && toks_[pos_ - 1].kind == Tok::ColonColon))
                     check_declared(t.sym, e, t.loc());
@@ -951,7 +986,7 @@ DeclSpec Parser::decl_spec_impl(Type* base) {
                 // same lookup rules as ordinary standard-library entries.
                 if (parse_setup.native_standard_only && (qual_ns == 0 || qual_ns == qual_none)
                     && (!e || e->rt) && !in_runtime() && builtin_int_typedef(n)
-                    && parse_setup.native_standard_only(t.loc()) && !standard_using(t.sym, qual_ns == 0))
+                    && standard_restricts(t.sym, t.loc(), qual_ns == 0))
                     fatal(t.loc(), "'{}' is not visible in the global namespace through import std", n);
                 qual_ns = -1;
                 if (Type* ft = e ? nullptr : floatn_type(t.sym)) {
@@ -962,6 +997,11 @@ DeclSpec Parser::decl_spec_impl(Type* base) {
                 if (e && e->kind == EntryKind::Type) {
                     base = static_cast<Type*>(e->p);
                     if (!cxx() && e->value == Entry::c_const_typedef) ds.is_const = ds.const_kw = true;
+                    // A typedef used solely by sizeof, a cast, or a pointer
+                    // declaration still needs its original, frozen extents.
+                    if (!cxx() && lex_options.native_omp && !lambdas_.empty() && fn_ == lambdas_.back()->fn
+                        && variably_modified(base))
+                        base = vla_in_lambda(base, lambdas_.size() - 1, t.loc());
                     next();
                     if (TemplateDef* it = base->is_struct() ? base->sd->tmpl ? base->sd->tmpl : base->sd->spec_of
                                           : ctor_guide_ && base->kind == TypeKind::Dep && base->tmpl ? base->tmpl
@@ -1490,8 +1530,13 @@ Type* Parser::struct_spec() {
         && !tags_.contains(key))
         if (const Entry* e = lookup(name); e && e->kind == EntryKind::Type && static_cast<Type*>(e->p)->is_struct()
                                            && static_cast<Type*>(e->p)->sd->is_union == is_union
-                                           && (!e->rt || in_runtime() || static_cast<Type*>(e->p)->sd->name == name))
+                                           && (!e->rt || in_runtime() || static_cast<Type*>(e->p)->sd->name == name)) {
+            // Exporting a type alias does not export the class declaration.
+            // A using-declaration, on the other hand, introduces that class.
+            if (!e->depth && !e->rt && module_class_aliases_.contains(u64(e->ns) << 32 | name))
+                fatal(loc, "typedef-name '{}' cannot follow a class-key", interner().name(name));
             return static_cast<Type*>(e->p);
+        }
     if (cxx() && !anon && cur_ns_ && !nest && !is(Tok::LBrace) && !is(Tok::Colon) && !fwd_decl
         && !tags_.contains(key)) {
         for (u32 ns = nss_[cur_ns_].parent;; ns = nss_[ns].parent) {
@@ -1532,6 +1577,22 @@ Type* Parser::struct_spec() {
     if (!cxx() && !anon && !runtime_tags_.empty() && in_runtime())
         if (auto it = runtime_tags_.find(key); it != runtime_tags_.end()) rt_slot = &it->second;
     Type*& slot = rt_slot ? *rt_slot : anon && !td_anon ? anon_slot : tags_[key];
+    // The first declaration determines whether a name is exported. Reuse
+    // that entity when a later definition is replayed in the hidden scope.
+    // Other declarators in the definition remain hidden.
+    if (!slot && module_scope(cur_ns_) && !anon && !nest && !depth() && !class_body_depth_ && name < table_.size()
+        && (fwd_decl || is(Tok::LBrace) || is(Tok::Colon))) {
+        for (const Entry& e : table_[name]) {
+            if (e.depth || e.member || e.rt || e.kind != EntryKind::Type) continue;
+            Type* t = static_cast<Type*>(e.p);
+            if (!t->is_struct() || t->sd->name != name || t->sd->tmpl || t->sd->outer) continue;
+            auto it = native_class_modules_.find(t->sd);
+            if (it != native_class_modules_.end() && module_redeclaration_scope(e.ns, it->second, loc)) {
+                slot = t;
+                break;
+            }
+        }
+    }
     // A definition from a global module fragment and the same definition
     // in an included header denote one type. Its hidden lookup scope does
     // not establish a different C++ entity.
@@ -1607,6 +1668,8 @@ Type* Parser::struct_spec() {
         StringView prior = it == native_class_modules_.end() ? StringView{} : it->second;
         if (primary_module(prior) != primary_module(native_module_at(loc)))
             fatal(loc, "declaration of '{}' conflicts with a different module", interner().name(name));
+        if (auto origin = module_introductions_.find(slot); origin != module_introductions_.end())
+            check_module_redeclaration(loc, name, origin->second);
     }
     if (!slot || own_class || shadow || (cxx() && depth() == 0 && slot->sd->local_fn && !anon)
         || (slot->sd->complete && (is(Tok::LBrace) || (cxx() && is(Tok::Colon))) && depth() > 0)) {
@@ -1925,11 +1988,14 @@ Type* Parser::enum_spec(StructDef* owner) {
         else if (prior && (is(Tok::LBrace) || (!qual && (scoped || fixed) && is(Tok::Semi)))) {
             String k0 = scope_prefix().append(interner().name(name));
             const String& ok = pd->key;
-            if (!(ok == k0 || (ok.size() > k0.size() && ok.starts_with(k0) && ok[k0.size()] == '#')))
+            if (!(ok == k0 || (ok.size() > k0.size() && ok.starts_with(k0) && ok[k0.size()] == '#'))
+                && !module_redeclaration_scope(pd->ns, pd->native_module, name_at))
                 prior = nullptr;
             else if (parse_setup.native_module_at && !owner && !depth() && !class_body_depth_ && !in_runtime()
                      && primary_module(pd->native_module) != primary_module(native_module_at(name_at)))
                 fatal(name_at, "declaration of '{}' conflicts with a different module", interner().name(name));
+            else if (auto origin = module_introductions_.find(prior); origin != module_introductions_.end())
+                check_module_redeclaration(name_at, name, origin->second);
         }
         u32 tkey = 0;
         if (tu_main_lines_ && !owner && depth() == 0 && class_body_depth_ == 0 && in_tu_main(name_at)) {
@@ -2225,7 +2291,7 @@ bool Parser::rt_const(Expr* e, i64* out) {
     return c.kind == ConstVal::Int && (*out = c.i, true);
 }
 
-void Parser::c_undeclared_library_function(Func* f, SrcLoc loc) {
+StringView Parser::c_library_headers(StringView name) {
     struct Hdr {
         const char* headers;
         const char* names;
@@ -2255,23 +2321,79 @@ void Parser::c_undeclared_library_function(Func* f, SrcLoc loc) {
         {"strings.h string.h memory.h", " strcasecmp strncasecmp "},
     };
     //@end
-    if (c_stdc_version < 199901 || implicit_decl_off || !c_lib_checked_.insert(f).second) return;
-    String name = " " + String(interner().name(f->name)) + " ";
-    for (const Hdr& h : table) {
-        if (!std::strstr(h.names, name.c_str())) continue;
-        if (c_lib_prototyped_.contains(f)) return;
-        StringView hs(h.headers);
-        for (const String& inc : lx_.includes)
-            for (StringView rest = hs; !rest.empty();) {
-                usize sp = rest.find(' ');
-                if (inc == rest.substr(0, sp)) return;
-                rest = sp == StringView::npos ? StringView() : rest.substr(sp + 1);
-            }
-        c_lib_checked_.erase(f);
-        String first(hs.substr(0, hs.find(' ')));
-        diag_note("include '<{}>' or provide a declaration of '{}'", first, name.substr(1, name.size() - 2));
-        fatal(loc, "implicit declaration of function '{}'", name.substr(1, name.size() - 2));
+    String padded = " " + String(name) + " ";
+    for (const Hdr& h : table) if (std::strstr(h.names, padded.c_str())) return h.headers;
+    return {};
+}
+
+static bool includes_owner(const Vec<String>& headers, StringView owners) {
+    while (!owners.empty()) {
+        usize at = owners.find(' ');
+        if (contains(headers, owners.substr(0, at))) return true;
+        if (at == StringView::npos) break;
+        owners.remove_prefix(at+1);
     }
+    return false;
+}
+
+bool Parser::hidden_standard_member(u32 sym, SrcLoc loc) const {
+    if (in_runtime()) return false;
+    const auto* headers = parse_setup.native_private_headers(loc);
+    if (!headers || contains(*headers, "bits/stdc++.h")) return false;
+    StringView name = interner().name(sym);
+    // Reflection has its own header check, including namespace aliases.
+    if (meta_sym_ && (sym == meta_sym_ || meta_std_builtin(name))) return false;
+    if (headers->empty()) return true;
+    StringView owners = name == "abs" ? "stdlib.h math.h" : c_library_headers(name);
+    if (!owners.empty()) return !includes_owner(*headers, owners);
+    // Use the same declaration/header mapping as the include diagnostics.
+    // Only enforce a single owner for independent families. Other names
+    // may be visible through forward declarations in several headers.
+    if (const char* source = std_header_of(name)) {
+        StringView h = source;
+        if (contains(*headers, h)) return false;
+        if (none_of(*headers, [](const String& v) { return !v.ends_with(".h"); })) return true;
+        if (h == "vector") return !includes_owner(*headers, "queue stack");
+        if (h == "deque") return !includes_owner(*headers, "queue stack regex");
+        static constexpr StringView families[] = {
+            "map", "set", "unordered_map", "unordered_set", "list", "forward_list", "queue", "stack",
+            "optional", "variant", "any", "bitset", "expected"
+        };
+        if (contains(families, h)) return true;
+    }
+    return false;
+}
+
+bool Parser::standard_restricts(u32 sym, SrcLoc loc, bool global) const {
+    const auto* headers = parse_setup.native_standard_only(loc);
+    if (!headers || standard_using(sym, global)) return false;
+    if (headers->empty()) return true;
+    StringView name = interner().name(sym);
+    StringView owners = name == "size_t" ? "stddef.h stdio.h stdlib.h string.h time.h wchar.h uchar.h"
+        : name == "ptrdiff_t" || name == "max_align_t" ? "stddef.h"
+        : name == "FILE" || name == "fpos_t" ? "stdio.h"
+        : name == "time_t" || name == "clock_t" ? "time.h"
+        : name == "abs" ? "stdlib.h math.h"
+        : builtin_int_typedef(name) ? "stdint.h inttypes.h"
+        : c_library_headers(name);
+    return !includes_owner(*headers, owners);
+}
+
+void Parser::c_undeclared_library_function(Func* f, SrcLoc loc) {
+    if (c_stdc_version < 199901 || implicit_decl_off || !c_lib_checked_.insert(f).second) return;
+    StringView name = interner().name(f->name);
+    StringView hs = c_library_headers(name);
+    if (hs.empty() || c_lib_prototyped_.contains(f)) return;
+    for (const String& inc : lx_.includes)
+        for (StringView rest = hs; !rest.empty();) {
+            usize sp = rest.find(' ');
+            if (inc == rest.substr(0, sp)) return;
+            rest = sp == StringView::npos ? StringView() : rest.substr(sp + 1);
+        }
+    c_lib_checked_.erase(f);
+    String first(hs.substr(0, hs.find(' ')));
+    diag_note("include '<{}>' or provide a declaration of '{}'", first, name);
+    fatal(loc, "implicit declaration of function '{}'", name);
 }
 
 bool Parser::c_address_int(Expr* e, i64* out) {
@@ -3981,7 +4103,7 @@ Type* Parser::declarator(Type* base, u32* name, Vec<Var*>* params, bool direct_i
         } else if (cxx() && params && decl_ns_ >= 0 && class_body_depth_ == 0 && depth() == 0) {
             cur_ns_ = u32(decl_ns_);
         }
-        bool empty_parens = !cxx() && is(Tok::RParen);
+        bool empty_parens = !cxx() && (c_before_c23 || in_runtime()) && is(Tok::RParen);
         if (is(Tok::KwVoid) && peek(1).kind == Tok::RParen) {
             meta_forbid_annotations(pos_, pos_ + 1, "a void parameter cannot have an annotation");
             next();
@@ -3993,7 +4115,7 @@ Type* Parser::declarator(Type* base, u32* name, Vec<Var*>* params, bool direct_i
             if (sfinae_ && et->kind == TypeKind::Void && !et->copy_in) sfinae_fail_ = true;
             if (et->kind == TypeKind::Array) et = ptr(et->base);
             if (et->kind == TypeKind::Func) et = ptr(et);
-            if (et->kind == TypeKind::Struct) {
+            if (et->kind == TypeKind::Struct || et->native_pmf()) {
                 et = ref(et);
                 et->copy_in = true;
             }
@@ -4256,7 +4378,7 @@ Type* Parser::declarator(Type* base, u32* name, Vec<Var*>* params, bool direct_i
                 if (cxx() && (ecv & Type::cv_const)) pcv |= Var::pointee_const;
             }
             if (pt->kind == TypeKind::Func) pt = ptr(pt);
-            if (pt->kind == TypeKind::Struct) {
+            if (pt->kind == TypeKind::Struct || pt->native_pmf()) {
             incomplete_param_decls_ += pt->sd && !pt->sd->complete;
                 pt = ref(pt);
                 pt->copy_in = true;
@@ -4581,17 +4703,29 @@ void Parser::using_directive() {
         pos_ += 2;
     u32 sym = expect(Tok::Ident).sym;
     expect(Tok::Semi);
-    if (sym == S_std && (q < 0 || (q == 0 && parse_setup.native_standard_only))) {
+    const Entry* local_std = sym == S_std && q == qual_none && cur_ns_ && parse_setup.native_private_headers
+        ? lookup(sym) : nullptr;
+    if (sym == S_std && (q < 0 || (q == 0 && parse_setup.native_standard_only))
+        && !(local_std && local_std->kind == EntryKind::Namespace && local_std->ns)) {
+        if (parse_setup.native_private_standard && !in_runtime()
+            && parse_setup.native_private_standard(toks_[pos_-2].loc()))
+            fatal(toks_[pos_-2].loc(), "namespace 'std' is not visible through a private module import");
         // Record block directives alongside block using-declarations so
         // unwinding a scope and capturing a lambda preserve their extent.
-        if (parse_setup.native_standard_only && depth()) lib_usings_.push_back({depth(), S_std});
-        if ((cur_ns_ || parse_setup.native_standard_only) && depth() == 0 && !nss_[cur_ns_].using_std_pos) {
+        if ((parse_setup.native_standard_only || meta_sym_) && depth()) lib_usings_.push_back({depth(), S_std});
+        if ((cur_ns_ || parse_setup.native_standard_only || meta_sym_) && depth() == 0 && !nss_[cur_ns_].using_std_pos) {
             nss_[cur_ns_].using_std_pos = in_runtime() || pos_ < user_start_ ? SIZE_MAX : pos_;
             forget_all_lookups();
         }
         return;
     }
-    const Entry* e = lookup_q(q, sym);
+    const Entry* e;
+    {
+        Override source(pos_, pos_ - 2);
+        e = lookup_q(q, sym);
+        if ((!e || e->kind != EntryKind::Namespace) && hidden_module_namespace(sym))
+            fatal(peek().loc(), "namespace '{}' is not visible through a private module import", interner().name(sym));
+    }
     if (!e || e->kind != EntryKind::Namespace) return;
     u32 target = u32(e->value);
     note_lookup_change();
@@ -4633,6 +4767,7 @@ bool Parser::using_enumerator(StructDef* cls) {
     if (auto* sc = et && et->is_enum && type_end == k - 2 ? enum_scope(et) : nullptr)
         for (auto& [sym, v] : *sc)
             if (sym == toks_[k - 1].sym) {
+                if (!cls) check_module_export(toks_[k-1].loc(), sym, {EntryKind::EnumConst, 0, et, v});
                 if (cls) cls->enumerators.push_back({sym, v, et}), mark_member_name(sym);
                 declare(sym, EntryKind::EnumConst, et, v, {});
                 pos_ = k + 1;
@@ -4651,6 +4786,24 @@ bool Parser::using_enumerator(StructDef* cls) {
 }
 
 void Parser::using_declaration() {
+    if (meta_sym_) {
+        usize last = 0;
+        int q = qual_chain(0, &last);
+        if (peek(last).kind == Tok::Ident && (peek(last+1).kind == Tok::Semi || peek(last+1).kind == Tok::Comma)
+            && (q == meta_namespace_.value || (q == qual_std && meta_std_builtin(interner().name(peek(last).sym))))) {
+            pos_ += last;
+            Token id = next();
+            // The namespace can be named even when none of its members
+            // are visible through an imported module's private headers.
+            if (!has_meta_header(id.loc())) fatal(id.loc(), "reflection declarations require <meta>");
+            if (q != qual_std && !meta_builtin(interner().name(id.sym)))
+                fatal(id.loc(), "no member '{}' in namespace 'std::meta'", interner().name(id.sym));
+            declare(id.sym, EntryKind::Meta, nullptr, q, id.loc());
+            if (accept(Tok::Comma)) return using_declaration();
+            expect(Tok::Semi);
+            return;
+        }
+    }
     if (using_enumerator(nullptr)) return;
     {
         usize k = is_ident(S_std) && peek(1).kind == Tok::ColonColon ? 2 : 0;
@@ -4696,7 +4849,7 @@ void Parser::using_declaration() {
     }
     auto bring = [&](u32 sym, const Entry& copy, SrcLoc at) {
         Override b(bringing_, true);
-        declare(sym, copy.kind, copy.p, copy.value, peek().loc());
+        declare(sym, copy.kind, copy.p, copy.value, at);
         if (tu_main_lines_ && depth() == 0 && class_body_depth_ == 0 && (copy.kind == EntryKind::Func || copy.kind == EntryKind::Var))
             unit_edit(UnitEdit::Entry, sym, copy.p, cur_ns_, at);
     };
@@ -4714,7 +4867,10 @@ void Parser::using_declaration() {
         u32 sym = operator_name();
         bool list = accept(Tok::Comma);
         if (!list) expect(Tok::Semi);
-        if (const Entry* e = lookup_in(u32(q), sym)) bring(sym, Entry(*e), at);
+        if (const Entry* e = lookup_in(u32(q), sym)) {
+            check_module_export(at, sym, *e);
+            bring(sym, Entry(*e), at);
+        }
         if (list) using_declaration();
         return;
     }
@@ -4723,7 +4879,8 @@ void Parser::using_declaration() {
             if (u32 sym = peek(end).sym; !interner().in_base(sym) && !name_class(sym)
                 && !lookup_q(-2, sym) && !is_concept_sym(sym) && !unsupported_name(interner().name(sym)))
                 error(peek(end).loc(), "no member '{}' in namespace 'std'", interner().name(sym));
-        if (q == -2 && depth() == 0 && !cur_ns_ && peek(end).kind == Tok::Ident) global_lib_usings_.insert(peek(end).sym);
+        if (q == -2 && depth() == 0 && !cur_ns_ && peek(end).kind == Tok::Ident)
+            (in_user_std_ ? std_member_usings_ : global_lib_usings_).insert(peek(end).sym);
         if (q == -2 && more && peek(end).kind == Tok::Ident) {
             pos_ += end + 2;
             return using_declaration();
@@ -4732,6 +4889,7 @@ void Parser::using_declaration() {
         return;
     }
     pos_ += end;
+    usize sym_pos = pos_;
     SrcLoc sym_loc = peek().loc();
     u32 sym = next().sym;
     if (more) {
@@ -4740,7 +4898,15 @@ void Parser::using_declaration() {
     } else {
         expect(Tok::Semi);
     }
-    const Entry* e = lib ? lookup_q(-2, sym) : lookup_in(u32(q), sym);
+    // After a semicolon the next token may already belong to the importer.
+    // Use the declaration's visibility for lookup, including its GMF.
+    const Entry* e;
+    {
+        Override source(pos_, sym_pos);
+        e = lib ? lookup_q(-2, sym) : lookup_in(u32(q), sym);
+        if (q == 0 && hidden_standard_entry(e, sym, true))
+            fatal(sym_loc, "'{}' is not visible in the global namespace through import std", interner().name(sym));
+    }
     if (lib && cxx() && !in_runtime()
         && (e ? e->kind == EntryKind::Func || e->kind == EntryKind::Template : builtin_name(sym)))
     {
@@ -4775,6 +4941,12 @@ void Parser::using_declaration() {
         fatal(sym_loc, "'{}{}' has not been declared", ns_prefix(u32(q)),
               interner().name(sym));
     Entry copy = *e;
+    check_module_export(sym_loc, sym, copy);
+    // A using-declaration can reintroduce one C library entry through
+    // a named namespace without exposing its provider's entire header.
+    if (parse_setup.native_module_at && !depth() && !cur_ns_ && !class_body_depth_
+        && (copy.rt || (copy.kind == EntryKind::Func && static_cast<Func*>(copy.p)->runtime)))
+        (in_user_std_ ? std_member_usings_ : global_lib_usings_).insert(sym);
     const Entry* own = lookup(sym);
     if (copy.kind == EntryKind::Template && !static_cast<TemplateDef*>(copy.p)->is_class && own && own != e
         && own->kind == EntryKind::Template && !static_cast<TemplateDef*>(own->p)->is_class && own->ns == cur_ns_
@@ -4805,7 +4977,8 @@ void Parser::using_declaration() {
         note_overload_decl(sym);
         return;
     }
-    if (own && own != e && own->kind == copy.kind && own->p == copy.p && own->ns == cur_ns_ && own->depth == depth()
+    if (own && (own != e || parse_setup.native_module_at)
+        && own->kind == copy.kind && own->p == copy.p && own->ns == cur_ns_ && own->depth == depth()
         && depth() == 0 && class_body_depth_ == 0)
         return unit_shared(copy.p, sym_loc);
     if (copy.kind == EntryKind::Func && !in_runtime() && !cur_class_ && !static_cast<Func*>(copy.p)->cls)
@@ -5670,6 +5843,8 @@ int Parser::namespace_alias_target() {
         pos_ += end;
         t = lookup_q(target, peek().sym);
     }
+    if ((!t || t->kind != EntryKind::Namespace) && is(Tok::Ident) && hidden_module_namespace(peek().sym))
+        fatal(peek().loc(), "namespace '{}' is not visible through a private module import", interner().name(peek().sym));
     while (!accept(Tok::Semi)) next();
     return t && t->kind == EntryKind::Namespace ? int(t->value) : -1;
 }
@@ -5753,11 +5928,23 @@ bool Parser::omp_threadprivate(StructDef* owner) {
         (v->ty->is_struct() && !v->ty->sd->complete && !v->ty->sd->lazy))
         fatal(id.loc(), "OpenMP threadprivate requires a complete type");
     if (omp_early_uses_.contains(v)) fatal(id.loc(), "OpenMP threadprivate after first use");
+    if (omp_declare_target_.contains(v)) fatal(id.loc(), "OpenMP threadprivate conflicts with declare target");
     omp_threadprivate_vars_.insert(v);
     return true;
 }
 
+#include "front/parse_declare_simd.h"
+#include "front/parse_omp_variant.h"
+#include "front/parse_omp_assume.h"
+#include "front/parse_omp_target.h"
+
 void Parser::top_level() {
+    if (lex_options.native_omp && is(Tok::Ident) && interner().name(peek().sym).starts_with("__ftl.omp.assume"))
+        return omp_assumptions(false);
+    if (lex_options.native_omp && is(Tok::Ident) && interner().name(peek().sym).starts_with("__ftl.omp.variant"))
+        return omp_declare_variant();
+    if ((lex_options.native_omp || lex_options.omp_simd_only) && tok_named(pos_, "__ftl.omp.declare.simd"))
+        return omp_declare_simd();
     struct NsRestore {
         Parser* p;
         u32 ns;
@@ -5782,7 +5969,9 @@ void Parser::top_level() {
     if (pos_ < user_start_ && lib_attr_ahead()) lib_fn_attributes();
     decl_ns_ = -1;
     if (accept(Tok::Semi)) return;
-    if (lex_options.native_omp && omp_threadprivate()) return;
+    if (lex_options.native_omp && (omp_threadprivate() || omp_target_declaration())) return;
+    if (lex_options.native_omp && is(Tok::Ident) && interner().name(peek().sym)=="__ftl.omp.allocate")
+        fatal(peek().loc(),"OpenMP allocate requires an automatic object in this backend");
     if (consteval_block()) return;
     if (sym_support_mark_ && is(Tok::Ident)) [[unlikely]] {
         if (sym_derive_mark_ && peek().sym == sym_derive_mark_) {
@@ -5860,6 +6049,7 @@ void Parser::top_level() {
             decl_types_lazy_ = false;
             expect(Tok::Semi);
             i64 alias_id = alias_identity(name);
+            note_module_alias(name, t);
             declare(name, EntryKind::Type, t, alias_id, loc);
             if (alias_id < 0 && !lx_.annotation_tokens.empty())
                 meta_declaration_annotations({MetaKind::Type, t, usize(-alias_id)}, alias_pos);
@@ -5867,15 +6057,21 @@ void Parser::top_level() {
         }
         if (cxx() && accept(Tok::KwEnum)) {
             Type* et;
-            if (auto* sc = using_enum_scope(et))
+            SrcLoc loc = peek().loc();
+            if (auto* sc = using_enum_scope(et)) {
+                if (!sc->empty()) check_module_export(loc, sc->front().first, {EntryKind::EnumConst, 0, et, 0});
                 for (auto& [sym, v] : *sc) declare(sym, EntryKind::EnumConst, et, v, {});
+            }
             expect(Tok::Semi);
             return;
         }
         using_declaration();
         return;
     }
-    if (cxx() && ((is(Tok::KwTemplate) && peek(1).kind != Tok::Lt) || (is(Tok::KwExtern) && peek(1).kind == Tok::KwTemplate))) {
+    bool splice_scope = is(Tok::KwTemplate) && splice_at(1);
+    if (cxx() && ((is(Tok::KwTemplate) && peek(1).kind != Tok::Lt && !splice_scope)
+                  || (is(Tok::KwExtern) && peek(1).kind == Tok::KwTemplate))) {
+        if (parse_setup.native_module_at && !in_runtime() && native_instantiation(is(Tok::KwExtern))) return;
         usize k = is(Tok::KwExtern) ? 2 : 1, n = k + 1;
         if (peek(n).kind == Tok::ColonColon) ++n;
         while (peek(n).kind == Tok::Ident && peek(n + 1).kind == Tok::ColonColon && peek(n + 2).kind == Tok::Ident) n += 2;
@@ -6073,7 +6269,7 @@ void Parser::top_level() {
         expect(Tok::Semi);
         return;
     }
-    if (is(Tok::KwTemplate)) {
+    if (is(Tok::KwTemplate) && !splice_scope) {
         note_template_at();
         template_decl();
         return;
@@ -6356,8 +6552,9 @@ void Parser::top_level() {
             SrcLoc loc = toks_[at].loc();
             pos_ = spec_from;
             sb_inner_ = true;
+            Override storage(sb_storage_, interner().intern("__sb." + std::to_string(at)));
             top_level();
-            const Entry* e = lookup(interner().intern("__sb." + std::to_string(at)));
+            const Entry* e = lookup(sb_storage_);
             if (!e || e->kind != EntryKind::Var) fatal(loc, "invalid structured binding declaration");
             Override sv(fn_, global_init_func());
             decl_internal_ = ds.is_static;
@@ -6431,7 +6628,9 @@ void Parser::top_level() {
             if (lex_options.native_object && !in_runtime() && (g->tls || ds.is_tls)) {
                 if (!g->tls || (!ds.is_tls && !omp_threadprivate_vars_.contains(g)))
                     fatal(dloc, "--native-object: conflicting TLS declarations for '{}'", interner().name(name));
-                if (g->spec_def) fatal(dloc, "redefinition of TLS static member '{}'", interner().name(name));
+                if (g->spec_def || (!g->undefined && !(ds.is_constexpr && is(Tok::Semi))))
+                    fatal(dloc, "redefinition of TLS static member '{}'", interner().name(name));
+                if (ds.is_inline && !imported && !prog_.native_data.at(g).empty()) native_inline_storage(g, dloc);
                 if (!imported) g->undefined = g->tls_undef = false;
             }
             if (module_static) {
@@ -6493,6 +6692,7 @@ void Parser::top_level() {
                 else if (n == "char32_t") ty = char32_type;
                 else if (n == "wchar_t") ty = wchar_type;
             }
+            note_module_alias(name, ty);
             declare(name, EntryKind::Type, typedef_type(ty), c_decl_const_ ? Entry::c_const_typedef : alias_identity(name), dloc);
         } else if (ty->kind == TypeKind::Func) {
             bool cv = ty->fn_const || (cxx() && last_vol_qual_);
@@ -6630,18 +6830,47 @@ void Parser::top_level() {
             }
             decl_internal_ = ds.is_static && depth() == 0;
             decl_inline_ = ds.is_inline;
+            Func* variant_base = nullptr;
+            if (!omp_regions_.empty() && !in_runtime() && (is(Tok::LBrace) || is(Tok::LazyBody))) {
+                if (omp_pending_ || spec_pending_ || ds.is_consteval)
+                    fatal(dloc,"invalid function in OpenMP declare variant region");
+                variant_base = declare_func(decl_name, ty, dloc, params);
+                decl_name = interner().intern("__ftl_omp_variant_" + std::to_string(++omp_variant_number_));
+                decl_internal_ = true;
+            }
             Func* f;
             {
                 LexResult::AttrRec a = lx_.attrs.empty() ? LexResult::AttrRec{} : attrs_in(ds.from, pos_);
                 Override alias(decl_alias_, a.fn & FnAttr::Weak ? 0 : a.alias);
                 f = declare_func(decl_name, ty, dloc, params);
             }
-            if (parse_setup.native_module_at && !in_runtime() && !f->runtime && !spec_pending_ && !f->extern_c) {
+            if (pending_simd_) attach_declare_simd(f, params);
+            if (variant_base || omp_pending_) {
+                if (ds.is_consteval || is(Tok::Assign))
+                    fatal(dloc,"invalid OpenMP variant function");
+                omp_bind_variant(variant_base ? variant_base : f, variant_base ? f : nullptr, params);
+            }
+            if (parse_setup.native_module_at && !in_runtime() && !f->runtime && !spec_pending_) {
                 auto it = native_func_modules_.find(f);
                 StringView prior = it == native_func_modules_.end() ? StringView{} : it->second;
                 if (primary_module(prior) != primary_module(native_module_at(dloc)))
                     fatal(dloc, "declaration of '{}' conflicts with a different module", interner().name(name));
+                check_module_redeclaration(dloc, name, f->loc);
                 bool imported_def = parse_setup.native_module_defined && parse_setup.native_module_defined(dloc);
+                // [dcl.inline] The private fragment starts a separate
+                // definition domain, even though this is one source file.
+                if (!prior.empty() && !parse_setup.native_module_imported(dloc) && !is(Tok::Assign)
+                    && (ds.is_inline || ds.is_constexpr || ds.is_consteval || f->declared_inline || f->constexpr_kind >= 2)) {
+                    if (is(Tok::LBrace) || is(Tok::LazyBody)) {
+                        SrcLoc first = parse_setup.native_private_begin;
+                        auto after = [&](SrcLoc at) { return at.line > first.line || (at.line == first.line && at.col >= first.col); };
+                        if (first.line && after(dloc) && !after(f->loc))
+                            fatal(f->loc, "inline function '{}' must be defined before the private module fragment", interner().name(name));
+                        native_missing_inlines_.erase(f);
+                    } else if (!native_module_definitions_.contains(f)) {
+                        native_missing_inlines_.try_emplace(f, dloc);
+                    }
+                }
                 if (imported_def || is(Tok::LBrace) || is(Tok::LazyBody)) {
                     if (!native_module_definitions_.insert(f).second)
                         fatal(dloc, "redefinition of module function '{}'", interner().name(name));
@@ -7055,7 +7284,7 @@ void Parser::function_body(Func* f, Vec<Var*>& params) {
                     pre.push_back(expr_stmt(cast(it->second, void_type), it->second->loc));
                     param_size_effects_.erase(it);
                 }
-            if (p->ty->is_ptr() && has_vla(p->ty->base))
+            if (p->ty->is_ptr() && variably_modified(p->ty->base))
                 if (Expr* e = freeze_vla_bounds(p->ty, f->loc)) pre.push_back(expr_stmt(e, f->loc));
         }
     if (wall_ && cxx() && !f->lazy && !in_runtime() && warn_on(Warn::UseAfterMove)) body_at_[f] = pos_;
@@ -7162,7 +7391,8 @@ void Parser::static_member_definition(Var* g, SrcLoc dloc, bool lazy) {
         usize before;
         ~TlsRedirect() {
             if (!on) return;
-            if (p->global_init_->body->list().size() > before) p->native_tls_definition(g);
+            if (p->global_init_->body->list().size() > before && !p->native_template_statics_.contains(g))
+                p->native_tls_definition(g, before);
             p->global_init_ = saved;
         }
     } redirect{this, g, g->tls && cxx() && !in_runtime(), global_init_, 0};
@@ -7240,6 +7470,9 @@ bool Parser::constant_initialization(Var* g, Expr*& c) {
     bool dtor = ty->is_class() && destroy_runs_code(ty);
     if (!cxx() || !ty->is_class() || !ty->sd || (dtor && g->tls) || ty->sd->polymorphic || !ty->sd->vbases.empty())
         return false;
+    // GCC users of a non-constexpr constructor can have a strong _ZTH
+    // reference, even if the constructor merely sets an integer field.
+    Override strict(ce_strict_, ce_strict_ || (g->tls && lex_options.native_object));
     ce_no_ptr_int_ = true;
     bool ok = const_eval_into(g, c, g->data);
     ce_no_ptr_int_ = false;
@@ -7366,7 +7599,7 @@ void Parser::native_data_name(Var* g, u32 ns, bool internal, SrcLoc loc) {
     if (g->weak_undef) fatal(loc, "--native-object: unsupported weak global");
     String name(interner().name(g->name));
     String module = itanium_module(native_module_at(loc));
-    if (ns && !module_root(ns) && !user_extern_c_) {
+    if (ns && !module_root(ns) && (!user_extern_c_ || g->tls)) {
         Vec<StringView> scopes;
         for (u32 n = ns; n; n = nss_[n].parent) {
             if (module_root(n)) break;
@@ -7378,7 +7611,11 @@ void Parser::native_data_name(Var* g, u32 ns, bool internal, SrcLoc loc) {
             prefix += std::to_string(scopes[k-1].size());
             prefix += scopes[k-1];
         }
-        name = prefix + module + std::to_string(name.size()) + name + "E";
+        String encoded = prefix + module + std::to_string(name.size()) + name + "E";
+        // C storage keeps its unqualified ELF name. GNU C++ still gives
+        // the per-thread initializer and inline guard their lexical scope.
+        if (user_extern_c_) native_c_tls_encodings_.emplace(g, encoded.substr(2));
+        else name = std::move(encoded);
     } else if (!module.empty()) name = "_Z" + module + std::to_string(name.size()) + name;
     it->second = std::move(name);
 }
@@ -7400,7 +7637,8 @@ Stmt* Parser::native_inline_guard(Var* g, SrcLoc loc) {
     Override in_init(fn_, global_init_);
     Var* guard = new_global("__ftl_inline_guard", long_type);
     guard->native_inline_local = true;
-    prog_.native_data[guard] = "_ZGV" + prog_.native_data.at(g).substr(2);
+    guard->tls = g->tls;
+    prog_.native_data[guard] = "_ZGV" + native_data_encoding(g);
     Stmt* once = mk_stmt(StmtKind::If, loc);
     once->expr = binary(ExprKind::Eq, var_ref(guard, loc), int_lit(0, long_type), loc);
     once->body = block_of({expr_stmt(assign(var_ref(guard, loc), int_lit(1, long_type)), loc)}, loc);
@@ -7446,6 +7684,15 @@ void Parser::global_var(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
                     s->expr = comma(s->expr, r);
             }
         last_il_array_ = outer_il;
+        // A folded query such as members_of(...)[i] creates its vector in
+        // the evaluator only. Its storage has already expired there. Never
+        // emit a runtime destructor for an uninitialized vector slot.
+        if (ds.is_constexpr && meta_info_ && temps_.size() > tm
+            && global_init_ && global_init_->body->list().size() == code)
+            if (Var* g = global_named(name); g && g->has_init)
+                for (usize i = tm; i < temps_.size(); ++i)
+                    if (temps_[i]->ty->is_vector() && consteval_only_type(temps_[i]->ty))
+                        temps_[i]->no_dtor = true;
         global_temps(tm, loc);
         code = native_init_start(code);
         // Declarations from an interface retain constant values and types,
@@ -7484,7 +7731,7 @@ void Parser::global_var(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     if (!ds.is_extern) static_dtor_only(global_named(name), n_objs, loc);
     if (ti->body->list().size() > before) {
         if (const Entry* e = lookup(name); e && e->kind == EntryKind::Var)
-            native_tls_definition(static_cast<Var*>(e->p));
+            native_tls_definition(static_cast<Var*>(e->p), before);
     }
 }
 
@@ -7528,7 +7775,17 @@ void Parser::check_global_redecl(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     bool defines = init || (cxx() && !ds.is_extern && (!ds.is_inline || !owner.empty()));
     bool is_const = cxx() ? ds.is_const : c_decl_const_;
     GlobalDecl now{tu_count_, ty, loc, init, defines, is_const, ds.static_kw, pos_, owner};
-    auto [it, fresh] = global_decls_.try_emplace(u64{cxx() ? cur_ns_ : 0} << 32 | name, now);
+    u64 key = u64{cxx() ? cur_ns_ : 0} << 32 | name;
+    if (lex_options.native_object && cxx() && !decl_internal_) {
+        // Language linkage is inherited at the declaration's own scope.
+        // All C declarations then denote one object, also shared with a
+        // same-named global variable, independent of namespace spelling.
+        auto [link, first] = native_variable_linkage_.try_emplace(key, user_extern_c_);
+        if (!first && user_linkage_spec_ && link->second != user_extern_c_)
+            fatal(loc, "conflicting language linkage for '{}'", interner().name(name));
+        if (link->second) key = name;
+    }
+    auto [it, fresh] = global_decls_.try_emplace(key, now);
     GlobalDecl& d = it->second;
     if (fresh || d.unit != tu_count_) {
         d = now;
@@ -7538,6 +7795,7 @@ void Parser::check_global_redecl(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     String n(interner().name(name));
     if (primary_module(d.module) != primary_module(owner))
         fatal(loc, "declaration of '{}' conflicts with a different module", n);
+    check_module_redeclaration(loc, name, d.loc);
     Type *a = Types::unqual(d.ty), *b = Types::unqual(ty);
     bool placeholder = ds.is_auto || is_ctad_placeholder(ty) || is_fn_ctad(ty) || is_ctad_placeholder(d.ty)
         || is_fn_ctad(d.ty) || d.ty->kind == TypeKind::Void || ty->kind == TypeKind::Void;
@@ -7570,13 +7828,17 @@ void Parser::check_global_redecl(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
 
 void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     ConstexprInit cx_init(c_constexpr_init_, !cxx() && ds.is_constexpr);
+    if (lex_options.native_object && !in_runtime() && !decl_internal_ && (user_extern_c_ || !cur_ns_))
+        if (native_c_functions_.contains(name))
+            fatal(loc, "variable '{}' conflicts with a C linkage function", interner().name(name));
     if (!unit_hidden_vars_.empty() && !lx_.asm_labels.empty() && !asm_label_target(name, loc))
         if (u32 label = asm_label(name, loc); label && unit_hidden_vars_.contains(label))
             outer_var(label, 0, ty, ds.is_tls, false, loc);
     if (const Entry* te = asm_label_target(name, loc))
         if (const Entry* own = lookup(name); !own || own->depth != 0 || own->ns != cur_ns_)
             declare(name, EntryKind::Var, te->p, 0, loc);
-    if (!in_runtime() && (cxx() ? user_extern_c_ : !extern_c_vars_.empty())) [[unlikely]]
+    bool shared_global = lex_options.native_object && !cur_ns_ && !decl_internal_ && extern_c_vars_.contains(name);
+    if (!in_runtime() && (cxx() ? user_extern_c_ || shared_global : !extern_c_vars_.empty())) [[unlikely]]
         if (auto [it, fresh] = extern_c_vars_.try_emplace(name, cur_ns_);
             (fresh && cur_ns_ ? 0 : it->second) != cur_ns_ && !lookup_in(cur_ns_, name, false)
             && !unit_hidden_vars_.contains(u64{cur_ns_} << 32 | name)) {
@@ -7745,6 +8007,9 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     ty = complete_array(ty, init);
     if (meta_info_ && !in_runtime() && (!ds.is_constexpr || ds.is_constinit) && consteval_only_type(ty))
         fatal(loc, "variable with a consteval-only type must be declared 'constexpr'");
+    if (meta_info_ && Types::unqual(ty) == meta_info_ && !ds.is_extern && !paren
+        && (!init || (init->kind == ExprKind::InitList && init->args().empty())))
+        init = int_lit(0, meta_info_, loc);
     if (cxx() && !ds.is_typedef) check_abstract(ty, name, loc);
     const Entry* prev = own ? nullptr : lookup(name);
     if (prev && prev->rt && !in_runtime() && prev->kind == EntryKind::Var
@@ -7784,6 +8049,7 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         fresh = true;
         if (tu_main_lines_ && (!ds.is_extern || init || paren) && !ds.is_inline && !decl_internal_) tu_var_definition(g, loc, !init && !paren);
     }
+    if (!omp_target_regions_.empty() && !in_runtime()) omp_target_variable(g, false, loc);
     g->align = u16(max<u32>(g->align, ds.align));
     if (lx_.sections) [[unlikely]]
         add_section(g, var_attrs_->section);
@@ -7795,19 +8061,19 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     if (lex_options.native_object && !in_runtime()) {
         if (g->tls != ds.is_tls)
             fatal(loc, "--native-object: conflicting TLS declarations for '{}'", interner().name(name));
-        if (g->tls && (ty->kind == TypeKind::Ref || ds.is_inline))
-            fatal(loc, "--native-object: unsupported inline or reference TLS variable");
+        if (g->tls && ty->kind == TypeKind::Ref)
+            fatal(loc, "--native-object: unsupported reference TLS variable");
         if (weak_definition() || pragma_weak(name))
             fatal(loc, "--native-object: unsupported weak global '{}'", interner().name(name));
-        bool module_inline = ds.is_inline && !decl_internal_ && !native_module_at(loc).empty();
-        if (!decl_internal_ && ds.is_inline && !module_inline && !g->is_const)
+        bool shared_inline = ds.is_inline && !decl_internal_ && (g->tls || !native_module_at(loc).empty());
+        if (!decl_internal_ && ds.is_inline && !shared_inline && !g->is_const)
             fatal(loc, "--native-object: unsupported mutable inline global '{}'", interner().name(name));
-        native_data_name(g, cur_ns_, decl_internal_ || (ds.is_inline && !module_inline), loc);
-        if (module_inline && !g->undefined && !prog_.native_data.at(g).empty()) native_inline_storage(g, loc);
+        native_data_name(g, cur_ns_, decl_internal_ || (ds.is_inline && !shared_inline), loc);
         // Keep initializers for constant evaluation. The defining module
         // owns storage even when the consumer takes a constant's address.
-        if (!decl_internal_ && !ds.is_inline && parse_setup.native_module_imported
+        if (!decl_internal_ && (!ds.is_inline || g->tls) && parse_setup.native_module_imported
             && parse_setup.native_module_imported(loc)) g->undefined = true;
+        if (shared_inline && !g->undefined && !prog_.native_data.at(g).empty()) native_inline_storage(g, loc);
         // A constant image does not remove the per-thread destructor.
         if (g->tls && cxx()) g->tls_undef = g->undefined
             && (!constinit_vars_.contains(g) || destroy_runs_code(g->ty));
@@ -7894,6 +8160,8 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
             g->ro_image = const_object(ty, ds);
             return;
         }
+        if (ds.is_constexpr && meta_info_ && !in_runtime() && !in_pattern_ && consteval_only_type(ty))
+            fatal(loc, "constexpr reflection object requires a constant initializer");
         if (ds.is_constexpr && !observable) constexpr_failed(name, loc);
         if (!ds.is_constexpr) {
             bool had = g->has_init;
@@ -7920,8 +8188,10 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     if (Expr* el = based_arr && ty->count >= 0 ? elide_elements(ty, init) : nullptr;
         el && el->args().size() > usize(ty->count))
         fatal(el->args()[ty->count]->loc, "too many initializers");
-    if (dynamic && (is_ctor_class_array(ty, init) || based_arr)) {
-        Expr* c = class_array_init(var_ref(g, loc), init, loc, dflt);
+    bool binding_copy = sb_storage_ && sb_storage_ == name && ty->kind == TypeKind::Array && init;
+    if (dynamic && (binding_copy || is_ctor_class_array(ty, init) || based_arr)) {
+        Expr* c = binding_copy ? sb_array_copy(g, init, init_last, loc)
+                               : class_array_init(var_ref(g, loc), init, loc, dflt);
         Type* et = ty->elem();
         if (based_arr && !ds.is_constexpr && !full_dtor(et)) {
             Override sv(ce_no_ptr_int_, true);
@@ -7951,7 +8221,7 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         Vec<u8> img;
         Vec<Var::Reloc> relocs;
         bool sv = exchange(ce_no_ptr_int_, !ds.is_constexpr);
-        bool evaluated = !ty->base->needs_zero_init() && const_eval_data(check_init(ty, init), ty, img, &relocs);
+        bool evaluated = !ty->base->needs_zero_init() && const_eval_data(check_init(ty, init), ty, img, &relocs, union_output(g));
         ce_no_ptr_int_ = sv;
         if (evaluated) {
             g->data = std::move(img);
@@ -7971,6 +8241,14 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     }
     if (ty->is_string() || ty->is_vector()) {
         if (!dynamic) fatal(loc, "a global std::string or std::vector is not supported in the runtime");
+        if (ds.is_constexpr && meta_info_ && ty->is_vector() && consteval_only_type(ty) && init) {
+            i64 count = 0;
+            if (init->kind == ExprKind::InitList ? !init->cargs().empty() :
+                !constant_int(vec_size(materialize(init)), &count) || count)
+                fatal(loc, "a constexpr reflection vector cannot retain allocated storage");
+            g->const_agg = g->has_init = true;
+            return;
+        }
         if (init && !paren) check_owning_init(ty, init, OwnInit::Copy);
         if (Expr* c = paren ? owning_ctor(g, args, loc) : init ? assign(var_ref(g, loc), init) : nullptr)
             global_init_->body->list().push_back(expr_stmt(c, loc));
@@ -7978,9 +8256,14 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
             global_init_->body->list().push_back(expr_stmt(d, loc));
         return;
     }
+    if (!init && meta_info_ && ds.is_constexpr && Types::unqual(ty) == meta_info_) {
+        g->has_init = g->const_init = true;
+        g->const_value = 0;
+    }
     if (init) {
         if (c_constexpr_init_) c_constexpr_overflow_check(init);
         Expr* c = check_init(ty, init);
+        if (meta_info_ && ds.is_constexpr && !in_runtime()) check_meta_pointer(c, loc);
         i64 cv;
         auto no_ptr_int = [&](auto&& f) {
             Override sv(ce_no_ptr_int_, !ds.is_constexpr);
@@ -8015,7 +8298,7 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
             return (t->is_scalar() || (t->is_class() && !full_dtor(t))) && !is_sf(t) && !is_i128(t);
         };
         bool computed = dynamic && !constant_init(c);
-        if (computed && ds.is_constexpr && ty->is_aggregate() && const_eval_data(c, ty, img)) {
+        if (computed && ds.is_constexpr && ty->is_aggregate() && const_eval_data(c, ty, img, nullptr, union_output(g))) {
             g->data = std::move(img);
             g->has_init = true;
             g->const_agg = true;
@@ -8030,7 +8313,7 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
             g->has_init = true;
             g->ro_image = const_object(ty, ds);
         } else if (computed && cxx() && ty->kind == TypeKind::Array && scalar_array(ty)
-                   && no_ptr_int([&] { return const_eval_data(c, ty, img, &relocs); })) {
+                   && no_ptr_int([&] { return const_eval_data(c, ty, img, &relocs, union_output(g)); })) {
             g->data = std::move(img);
             g->relocs = std::move(relocs);
             g->has_init = true;
@@ -8922,6 +9205,12 @@ Func* Parser::array_helper(Type* cls, bool destroy_it, bool fwd) {
     HelperFn h(*this, n, void_type, {ptr(cls), long_type}, {"p", "n"});
     if (!h.made) return h.f;
     h.f->is_noexcept = destroy_it ? !cls->is_class() || !dtor_may_throw(cls, true) : cxx() && nothrow_special(cls, 0);
+    if (!destroy_it && native_unwind_context() && !h.f->is_noexcept) {
+        // The constructor loop owns only its completed prefix. A failure
+        // then unwinds to the new-expression that owns the raw storage.
+        h.f->compiler_helper = false;
+        h.f->attrs |= FnAttr::Internal;
+    }
     Var *p = h[0], *cnt = h[1];
     SrcLoc loc{};
     Var* i = new_temp(long_type, loc);
@@ -8944,7 +9233,7 @@ Func* Parser::array_helper(Type* cls, bool destroy_it, bool fwd) {
     } else {
         usize tm = temps_.size();
         usize mark = live_.size();
-        if (has_exc_ && cxx() && elem_needs_dtor(cls)) {
+        if ((has_exc_ || native_unwind_context()) && cxx() && elem_needs_dtor(cls)) {
             array_helper(cls, true);
             live_.push_back({p, depth(), true, false, fwd, i});
         }
@@ -9166,16 +9455,57 @@ Func* Parser::placement_delete(Type* t, bool global, Func* alloc, const char* op
     return nullptr;
 }
 
+// A new-expression and both of its releases (delete-expression and
+// failed construction) must select the same replaceable allocation
+// family in the host C++ runtime. Prelude storage still pairs with free.
+Expr* Parser::native_new(Expr* size, Expr* alignment, bool array, bool nothrow, SrcLoc loc) {
+    String name = array ? "_Znam" : "_Znwm";
+    Vec<Expr*> args{cast(size, ulong_type)};
+    Vec<Type*> types{ulong_type};
+    if (alignment) {
+        name += "St11align_val_t";
+        args.push_back(cast(alignment, ulong_type));
+        types.push_back(ulong_type);
+    }
+    if (nothrow) {
+        name += "RKSt9nothrow_t";
+        Var*& tag = native_rtti_[interner().intern("_ZSt7nothrow")];
+        if (!tag) {
+            tag = new_global("_ZSt7nothrow", char_type);
+            tag->undefined = true;
+            prog_.native_data.emplace(tag, "_ZSt7nothrow");
+        }
+        args.push_back(cast(addr_of(var_ref(tag, loc)), ptr(void_type)));
+        types.push_back(ptr(void_type));
+    }
+    Func* f = internal_func(interner().intern(name), ptr(void_type), types);
+    f->extern_c = true;
+    f->strict_noexcept = f->compiler_helper = nothrow;
+    if (!nothrow) native_allocators_.insert(f);
+    return call(f, std::move(args), loc);
+}
+
+Expr* Parser::default_delete(Type* t, Expr* mem, bool array, SrcLoc loc) {
+    if (!parse_setup.native_cxx || in_runtime()) return rt_call("free", {mem}, loc);
+    String name = array ? "_ZdaPv" : "_ZdlPv";
+    Vec<Expr*> args{mem};
+    if (t->align > 16) {
+        name += "St11align_val_t";
+        args.push_back(int_lit(t->align, ulong_type, loc));
+    }
+    return native_c_host_call(name, void_type, std::move(args), loc);
+}
+
 Expr* Parser::new_unwind_release(Type* t, Expr* mem, Expr* size, const char* op, bool global, SrcLoc loc,
                                  bool nothrow, bool sized_first) {
     mem = cast(mem, ptr(void_type));
-    if (!alloc_ops_) return rt_call("free", {mem}, loc);
+    if (!alloc_ops_) return default_delete(t, mem, op[15] == '[', loc);
     if (t->align > 16) {
         for (const char* aop : {op, "operator delete"}) {
             if (Expr* u = user_alloc_aligned(t, aop, {mem}, loc, global)) return u;
             if (Expr* u = user_alloc_aligned(t, aop, {mem, size}, loc, global)) return u;
         }
-        return rt_call("free", {mem}, loc);
+        return default_delete(t, mem, op[15] == '[', loc);
     }
     Vec<Func*> cands;
     dealloc_cands(t, global, op, cands);
@@ -9195,9 +9525,9 @@ Expr* Parser::new_unwind_release(Type* t, Expr* mem, Expr* size, const char* op,
             for (Func* f : plain)
                 if (f->ty->params.size() == 1 && !f->ty->variadic) return call_func(f, {mem}, loc);
         }
-        return rt_call("free", {mem}, loc);
+        return default_delete(t, mem, op[15] == '[', loc);
     }
-    if (cands.empty()) return rt_call("free", {mem}, loc);
+    if (cands.empty()) return default_delete(t, mem, op[15] == '[', loc);
     Func* sized = nullptr;
     Func* unsized = nullptr;
     for (Func* f : cands) {
@@ -9655,10 +9985,16 @@ Expr* Parser::new_expr(SrcLoc loc) {
         null_ok = !placed && place && last_user_alloc_ && last_user_alloc_->is_noexcept;
         if (Expr* v = nothrow && !placed ? nothrow_via(place, int_lit(t->size ? t->size : 1, ulong_type, loc), loc) : nullptr)
             place = v, null_ok = via = true;
+        if (!place && parse_setup.native_cxx && !in_runtime()) {
+            place = alloc_mark(native_new(int_lit(t->size ? t->size : 1, ulong_type, loc),
+                                          t->align > 16 ? int_lit(t->align, ulong_type, loc) : nullptr,
+                                          false, nothrow, loc), 1);
+            null_ok = via = nothrow;
+        }
         if (!place && t->align > 16)
             place = alloc_mark(rt_call("aligned_alloc", {int_lit(t->align, ulong_type, loc), int_lit(t->size ? t->size : 1, ulong_type, loc)}, loc), 1);
         p = new_temp(ptr(t), loc);
-        if (exc_active_ && fn_ && (!placed || del_fn)) {
+        if ((exc_active_ || native_unwind_context()) && fn_ && (!placed || del_fn)) {
             push_release({.t = t, .p = p, .del = del_fn, .args = std::move(del_args), .op = "operator delete", .loc = loc, .global = global, .nothrow = nothrow && !del_fn});
             if (!temps_.empty()) live_.back().after_temp = temps_.back();
         }
@@ -9853,9 +10189,10 @@ Expr* Parser::array_new(Type* t, Expr* n, SrcLoc loc, Expr* list, bool zero, boo
     u32 cookie = array_cookie(t);
     Var* cnt = new_temp(long_type, loc);
     Var* p = new_temp(ptr(t), loc);
-    bool throws = new_may_throw()
+    bool native = parse_setup.native_cxx && !in_runtime();
+    bool throws = !native && (new_may_throw()
         || (has_exc_ && cxx() && !nothrow_new_ && n->kind != ExprKind::Int
-            && lookup(interner().intern("__ftl_new_array_or_throw")));
+            && lookup(interner().intern("__ftl_new_array_or_throw"))));
     bool checked = n->kind != ExprKind::Int && !throws && !nothrow_new_;
     Expr* bytes = checked ? array_bytes(var_ref(cnt, loc), sz, cookie, loc)
                           : binary(ExprKind::Mul, var_ref(cnt, loc), int_lit(sz, long_type), loc);
@@ -9899,6 +10236,24 @@ Expr* Parser::array_new(Type* t, Expr* n, SrcLoc loc, Expr* list, bool zero, boo
         if (Expr* v = nothrow_via(u, cast(bytes, ulong_type), loc)) u = v, null_ok = true, last_user_alloc_ = nullptr;
     Expr* head = nullptr;
     Var* m = nullptr;
+    if (!u && native) {
+        u = native_new(bytes, over ? al : nullptr, true, nothrow_new_, loc);
+        alloc_mark(u, 2);
+        Expr* valid = binary(ExprKind::Le, cast(var_ref(cnt, loc), ulong_type),
+                             int_lit((INT64_MAX - cookie) / sz, ulong_type, loc), loc);
+        if (nothrow_new_) {
+            u = null_or(valid, u, loc);
+            null_ok = true;
+        } else {
+            Func* fail = internal_func(interner().intern("__cxa_throw_bad_array_new_length"), void_type, {});
+            fail->extern_c = true;
+            fail->compiler_helper = false;
+            // The normal continuation is unreachable, but the unwind edge
+            // must not be discarded before the landing pad is emitted.
+            native_allocators_.insert(fail);
+            seq = comma(seq, when(binary(ExprKind::Eq, valid, int_lit(0, int_type), loc), call(fail, {}, loc), loc));
+        }
+    }
     if (!u && over && throws)
         over = comma(lib_call("__ftl_new_array_length",
                               {var_ref(cnt, loc), int_lit(sz, ulong_type, loc), int_lit(cookie, ulong_type, loc)}, loc),
@@ -9937,7 +10292,7 @@ Expr* Parser::array_new(Type* t, Expr* n, SrcLoc loc, Expr* list, bool zero, boo
         seq = comma(seq, assign(var_ref(p, loc), cast(raw, ptr(t))));
     }
     usize rel_mark = live_.size();
-    if (exc_active_ && fn_ && (cls || list)) {
+    if ((exc_active_ || native_unwind_context()) && fn_ && (cls || list)) {
         push_release({.t = t, .p = p, .del = nullptr, .args = {}, .op = "operator delete[]", .raw = h, .cnt = cnt, .loc = loc, .elem = sz, .header = cookie, .global = global, .nothrow = nothrow_new_});
     }
     auto elem = [&](usize k) {
@@ -9947,7 +10302,7 @@ Expr* Parser::array_new(Type* t, Expr* n, SrcLoc loc, Expr* list, bool zero, boo
         if (k && cls) track_constructed(seq, elem(k - 1), t, loc);
         Expr* el = elem(k);
         Expr* a = list->args()[k];
-        if (exc_active_ && fn_ && !no_exc_check_)
+        if ((exc_active_ || native_unwind_context()) && fn_ && !no_exc_check_)
             add_elem_cleanup(a, rel_mark);
         seq = comma(seq, new_list_elem(t, el, a, list, loc, true));
     }
@@ -10025,7 +10380,7 @@ Expr* Parser::class_release(Type* t, Expr* mem, Expr* dyn_size, bool is_array, b
     if (!u) u = user_alloc(t, op, {mem}, loc, global);
     if (!u && alloc_ops_ && (!is_array || dyn_size || !members.empty())) u = user_alloc(t, op, {mem, size}, loc, global);
     if (!u && is_array) u = user_alloc(t, "operator delete", {mem}, loc, true);
-    return u ? u : rt_call("free", {mem}, loc);
+    return u ? u : default_delete(t, mem, is_array, loc);
 }
 
 Expr* Parser::delete_expr(SrcLoc loc) {
@@ -10111,6 +10466,9 @@ Expr* Parser::delete_expr(SrcLoc loc) {
         body = comma(body, release(var_ref(hv, loc)));
     } else if (owning) {
         body = comma(destroy_any(deref(var_ref(pv, loc), loc)), release(var_ref(pv, loc)));
+    } else if (vdtor && native_vtables_.contains(t->sd)) {
+        if (global) fatal(loc, "--native-object: qualified global delete of a virtual class is unsupported");
+        body = native_virtual_delete(t, var_ref(pv, loc), loc);
     } else if (vdtor) {
         Var* cid = new_temp(int_type, loc);
         Expr* get = assign(var_ref(cid, loc), member(deref(var_ref(pv, loc), loc), t->sd->cid_offset, int_type));

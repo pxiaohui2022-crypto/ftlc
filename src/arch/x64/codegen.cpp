@@ -121,7 +121,7 @@ struct Image {
     Function* fold_into(Function* f, const FuncCode& fc, const Vec<i32>& pooled) {
         fold_words_.resize(fold_from_);
         if (f->native_terminate || (fc.dbg && !fc.dbg->cleanups.empty())) return nullptr;
-        if (link.debug || link.symbols || !f->fnptr_table.empty() || f->align > 16 || !fc.asm_calls.empty())
+        if (link.debug || link.symbols || !f->fnptr_table.empty() || f->align > 1 || !fc.asm_calls.empty())
             return nullptr;
         u64 h = 0;
         auto put = [&](u64 v) {
@@ -172,17 +172,19 @@ struct Image {
         for (PoolReq r : fc.pool) pooled.push_back(pool_global(r));
         if (Function* same = fold_into(f, fc, pooled)) {
             f->text_pos = same->text_pos;
+            f->text_size = same->text_size;
             return;
         }
         if (!f->fnptr_table.empty()) append_table(f);
         while (a.pos() % (fc.line_aligned ? 64 : optimize ? 16 : 1)) a.byte(0x90);
         if (fc.line_aligned) link.code_align = max<u32>(link.code_align, 64);
-        if (f->align > 16) {
+        if (f->align > 1) {
             while ((a.pos() + fc.entry) % f->align) a.byte(0x90);
             link.code_align = max(link.code_align, f->align);
         }
         usize base = a.pos();
         f->text_pos = i64(base + fc.entry);
+        f->text_size = fc.a.code.size() - fc.entry;
         a.code.resize(base + fc.a.code.size());
         if (!fc.a.code.empty()) std::memcpy(a.code.data() + base, fc.a.code.data(), fc.a.code.size());
         if (usize words = fold_words_.size() - fold_from_) {
@@ -2724,7 +2726,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
 
     static bool is_xmm_ty(Ty t) { return t == Ty::F64 || t == Ty::F32 || is_vec_ty(t); }
     static bool is_fp(Ty t) { return t == Ty::F64 || t == Ty::F32; }
-    static bool sse_arg(Ty t) { return is_fp(t) || t == Ty::V128; }
+    static bool sse_arg(Ty t) { return is_fp(t) || is_vec_ty(t); }
     static u8 ss_sd(Ty t) { return t == Ty::F32 ? 0xF3 : 0xF2; }
     void load_promoted(const Vec<Pair<i32, i8>>& loads) {
         for (auto& [v, r] : loads) reg_load(static_cast<Reg>(r), spill_mem(home_loc_[v]));
@@ -4035,6 +4037,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
             for (Inst* x : args)
                 if (x->imm == k) arg = x;
             if (src == NoReg) {
+                if (is_vec_ty(f_.params[k])) {
+                    bytes = ty_size(f_.params[k]);
+                    si = (si + bytes/8 - 1) & -(bytes/8);
+                }
                 if (arg && loc_[arg->id] != no_loc) from_stack.push_back({arg, 16 + 8 * si});
                 si += bytes ? (bytes + 7) / 8 : 1;
                 continue;
@@ -4070,6 +4076,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
         for (auto& [arg, off] : from_stack) {
             Reg d = dest(arg, es);
             if (f_.byval_size(arg->imm)) a_.lea(d, frame_mem(off));
+            else if (arg->ty == Ty::V512) a_.vmovdqu64_rm(d, frame_mem(off));
+            else if (arg->ty == Ty::V256) a_.vmovdqu_rm(d, frame_mem(off), true);
+            else if (is_vec_ty(arg->ty)) a_.movups_rm(d, frame_mem(off));
             else if (is_xmm(d)) a_.movsd_rm(d, frame_mem(off));
             else a_.mov_rm(d, frame_mem(off), true);
             finish(arg, d);
@@ -4894,7 +4903,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (target_os_windows && n > page - 16) a_.alu_mi(Alu::Cmp, Mem{RSP, NoReg, 1, 0}, 0, false);
     }
     void epilogue() {
-        leave_avx();
+        if (f_.ret_ty != Ty::V256 && f_.ret_ty != Ty::V512) leave_avx();
         if (framed_) leave_frame();
         a_.ret();
         if (dbg_) [[unlikely]] cfi_frame(framed_);
@@ -5316,7 +5325,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 fix.push_back(a_.jcc(ret_side == 0 ? invert(cc) : cc));
             } else if (i->op == Op::Ret) {
                 if (!i->ops.empty()) move_to(sse_arg(i->ops[0]->ty) ? XMM0 : RAX, i->ops[0]);
-                leave_avx();
+                if (f_.ret_ty != Ty::V256 && f_.ret_ty != Ty::V512) leave_avx();
                 a_.ret();
             } else if (i->op != Op::Br && i->op != Op::Arg && !skip_[i->id] && needed[i->id]) {
                 inst(i, nullptr);
@@ -6203,16 +6212,18 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
         if (lane == Ty::F32 || lane == Ty::F64) {
             int pp = lane == Ty::F64;
-            bool z = lane == Ty::F64 && i->ty == Ty::V512;
+            bool z = i->ty == Ty::V512;
             auto wide = [&](int map, int p, u8 op, int rx, Reg ry) {
-                if (z) a_.evex_rr(map, 1, op, d, rx, ry, 2, true);
+                if (z) a_.evex_rr(map, p, op, d, rx, ry, 2, lane == Ty::F64);
                 else a_.vex_rr(map, p, op, d, rx, ry, true);
             };
             if (i->op == Op::Splat) {
                 Inst* x = i->ops[0];
                 MemRef mr;
                 if (z && !in_reg(x) && in_memory(x, mr)) {
-                    with_mem(mr, [&](const Mem& m) { a_.evex_rm(2, 1, 0x19, d, 0, m, 2, true, 8); });
+                    with_mem(mr, [&](const Mem& m) {
+                        a_.evex_rm(2, 1, pp ? 0x19 : 0x18, d, 0, m, 2, pp, pp ? 8 : 4);
+                    });
                 } else if (l || z) {
                     wide(2, 1, lane == Ty::F64 ? 0x19 : 0x18, 0, get_xmm(x, d));
                 } else {
@@ -6225,7 +6236,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 else a_.sse_rr(0, 0x51, d, x);
             } else if (u8 opc = sse_fp_opcode(i->op); z || v) {
                 Reg rx = get_xmm(i->ops[0], XTmp);
-                if (z) wide(1, 1, opc, rx, get_xmm(i->ops[1], XS));
+                if (z) wide(1, pp, opc, rx, get_xmm(i->ops[1], XS));
                 else vex_xy(1, pp, opc, d, rx, i->ops[1], l);
             } else {
                 Inst* y = i->ops[1];
@@ -7512,6 +7523,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
             }
             case Op::Call: {
                 const Vec<Function*>& table = i->callee ? i->callee->fnptr_table : no_table_;
+                // A vector ABI call consumes the upper lanes of its arguments.
+                bool wide_args = has_ymm_ && any_of(i->ops, [](Inst* x) { return x->ty == Ty::V256 || x->ty == Ty::V512; });
                 bool bound = !table.empty() && !i->callee->fnptr_unchecked;
                 Reg id = NoReg;
                 for (int gi = 0, fi = 0, k = 0; !table.empty() && k <= i->callee->dispatch_arg; ++k)
@@ -7522,7 +7535,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     for (Inst* o : i->ops) moves.push_back({next_arg_reg(sse_arg(o->ty), gi, fi), o});
                     parallel_move(moves);
                     release_tmps();
-                    leave_avx();
+                    if (!wide_args) leave_avx();
                     if (framed_) leave_frame();
                     if (!table.empty()) {
                         if (bound) {
@@ -7608,7 +7621,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 parallel_move(moves);
                 call_moves_ = std::move(moves);
                 release_tmps();
-                leave_avx();
+                if (!wide_args) leave_avx();
                 if (!table.empty()) {
                     if (bound) {
                         a_.alu_ri(Alu::Cmp, id, i32(table.size()), true);

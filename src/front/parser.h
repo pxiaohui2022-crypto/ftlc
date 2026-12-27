@@ -26,13 +26,21 @@ struct ParseSetup {
     // the global module, including declarations before a module declaration.
     StringView (*native_module_at)(SrcLoc) = nullptr;
     StringView native_module_init;
+    SrcLoc native_private_begin;
     const Vec<String>* native_module_inits = nullptr;
     bool (*native_module_imported)(SrcLoc) = nullptr;
     bool (*native_module_defined)(SrcLoc) = nullptr;
     bool (*native_module_unexported)(SrcLoc) = nullptr;
+    bool (*native_explicit_export)(SrcLoc) = nullptr;
     bool (*native_module_dependency)(SrcLoc, u32) = nullptr;
     bool (*native_module_visible)(SrcLoc, SrcLoc) = nullptr;
-    bool (*native_standard_only)(SrcLoc) = nullptr;
+    bool (*native_module_adl)(u32, u32) = nullptr;
+    // Null means ordinary prelude lookup. A std-only import permits
+    // global C names from these explicitly visible headers.
+    const Vec<String>* (*native_standard_only)(SrcLoc) = nullptr;
+    bool (*native_private_standard)(SrcLoc) = nullptr;
+    const Vec<String>* (*native_private_headers)(SrcLoc) = nullptr;
+    bool (*native_meta_header)(SrcLoc) = nullptr;
 };
 extern ParseSetup parse_setup;
 String itanium_module(StringView module, bool partition = false);

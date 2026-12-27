@@ -30,11 +30,11 @@ template<class Emit> struct OmpSimdClauses {
         }
     }
 
-    void parse_if(Vec<Token> expr, bool parallel, bool simd, Vec<Token>& team) {
+    void parse_if(Vec<Token> expr, bool parallel, bool simd, Vec<Token>& team, StringView outer = "parallel") {
         bool p = parallel, s = simd;
         if (expr.size() >= 2 && expr[1].kind == Tok::Colon && expr[0].kind == Tok::Ident) {
             StringView name = interner().name(expr[0].sym);
-            p &= name == "parallel";
+            p &= name == outer;
             s &= name == "simd";
             if ((!p && !s) || unmodified) fatal(loop.loc, "invalid OpenMP if modifier");
             expr.erase(expr.begin(), expr.begin()+2);
@@ -133,6 +133,9 @@ template<class Emit> struct OmpSimdClauses {
     // The SIMD constituent of a combined construct is encountered by each
     // implicit task. It can see worker-private variables and team state.
     void worker_condition() {
+        loop.coalesce_partial = loop.transforms.size() == 1 && loop.transforms[0].unroll
+            && loop.transforms[0].hint > 1 && loop.dims.size() == 1 && !loop.lastprivate
+            && !loop.cyclic() && steps.empty() && safe.empty() && length.empty() && enabled() && !dynamic();
         if (!condition.empty()) {
             loop.emit(lex_options.cxx ? "const bool __ftl_simd_if = (" : "const _Bool __ftl_simd_if = (");
             loop.copy(condition);
@@ -186,9 +189,29 @@ template<class Emit> struct OmpSimdClauses {
         return condition.empty() || dynamic() || condition[0].kind == Tok::KwTrue
             || (condition[0].kind == Tok::IntLit && condition[0].ival);
     }
-    void sum(Vec<Token>& marks, Token var) const {
+    void snapshot(const String& type, const String& outside) {
+        if (!lex_options.cxx) loop.emit(omp_c_integral("*" + outside, true));
+        else loop.emit("static_assert(std::is_integral_v<" + type + "> || std::is_pointer_v<" + type
+                       + ">, \"expected pointer or integer in OpenMP linear clause\");");
+        loop.emit((lex_options.cxx ? "const auto " : "__auto_type ") + outside + "_base = *" + outside + ";");
+    }
+    // Use the global ordinal including the task or schedule chunk offset.
+    // Compute modulo 2^64 before converting to signed for negative pointer steps.
+    void initialize(Token var, const String& type, const String& outside, const String& step) {
+        loop.emit(type);
+        loop.out.push_back(var);
+        loop.emit(" = (" + type + ")(" + outside + "_base + (long long)(__ftl_i * (__ftl_omp_u64)" + step + "));");
+    }
+    // Attach to the generated iteration loop, not its enclosing schedule.
+    void attach(usize before, const Vec<Token>& marks) const {
+        usize at = loop.out.size();
+        while (at > before && loop.out[at-1].kind != Tok::KwFor) --at;
+        if (at > before && !marks.empty()) loop.out.insert(loop.out.begin()+at, marks.begin(), marks.end());
+    }
+    void mark(Vec<Token>& marks, Token var, bool calls = false) const {
         auto marker = [&](StringView name) {
             Token mark = var;
+            mark.kind = Tok::Ident;
             mark.sym = interner().intern(name);
             mark.spelling = 0;
             marks.push_back(mark);
@@ -203,7 +226,10 @@ template<class Emit> struct OmpSimdClauses {
                 marker(length.empty() ? "__ftl_simd_safe" : "__ftl_simd_length");
             }
         }
-        marker("__ftl.omp.simd.sum");
-        marks.push_back(var);
+        if (calls) marker("__ftl.omp.simd.calls");
+        else {
+            marker("__ftl.omp.simd.sum");
+            marks.push_back(var);
+        }
     }
 };

@@ -5,6 +5,7 @@
 
 #include "front/unsupported.h"
 #include "ir/alias.h"
+#include "ir/builder.h"
 #include "ir/passes.h"
 #include "ir/x86_vops.h"
 
@@ -38,6 +39,7 @@ Ty value_ty(const Type* t) { return value_tys[usize(t->kind)]; }
 Ty abi_ty(const Type* t) { return t->kind == TypeKind::Float ? Ty::F32 : value_ty(t); }
 
 Ty mem_ty(const Type* t) { return mem_tys[usize(t->kind)]; }
+#include "ir/declare_simd.h"
 static const Type* ref_word() { return target_ptr_size == 8 ? Types::long_type : Types::char_ptr_type; }
 
 static Inst* mark_narrow(Inst* v, const Type* t) {
@@ -220,6 +222,11 @@ void sysv_classify(const Type* t, u32 off, SysvClass* cls) {
 }
 bool sysv_ret_pieces(Type* t, SmallVec<Function::RetPiece, 2>& out) {
     using enum SysvClass;
+    if (t->native_pmf()) {
+        out.push_back({0, Ty::I64, false});
+        out.push_back({8, Ty::I64, false});
+        return true;
+    }
     if (!t->is_struct() || !t->size || t->size > 16 || !trivially_copyable(t)) return false;
     SysvClass cls[2] = {None, None};
     sysv_classify(t, 0, cls);
@@ -249,11 +256,11 @@ bool sysv_ret_pieces(Type* t, SmallVec<Function::RetPiece, 2>& out) {
 // remaining register. A memory result consumes the first integer register.
 void native_aggregate_abi(const Func* src, Function& f) {
     Type* result = src->ty->base;
-    if (!result->is_struct() && !any_of(src->ty->params, [](const Type* p) { return p->copy_in; })) return;
+    if (!result->is_aggregate() && !any_of(src->ty->params, [](const Type* p) { return p->copy_in; })) return;
     f.native_aggregate = true;
     f.arg_pieces.clear();
     f.ret_pieces.clear();
-    if (result->is_struct()) {
+    if (result->is_aggregate()) {
         f.reg_ret = sysv_ret_pieces(result, f.ret_pieces);
         if (!f.reg_ret) f.ret_pieces.clear();
         f.sret_size = result->size;
@@ -452,10 +459,13 @@ class Lowerer {
                 }
                 auto it = prog.native_data.find(g);
                 if (it != prog.native_data.end() && !it->second.empty()) {
+                    if (g->ty->elem()->is_ptr() && g->ty->elem()->mem_of && !g->ty->elem()->native_pmf())
+                        fatal(g->loc, "--native-object: a member function pointer cannot have external data linkage");
                     gl.name = it->second;
                     gl.native_public = true;
                     gl.native_import = g->undefined;
                     gl.native_inline_local = g->native_inline_local;
+                    if (prog.native_weak_data.contains(g)) mod.native_weak_exports.insert(gl.name);
                     // Other objects can change the definition or preempt it.
                     gl.readonly = false;
                 }
@@ -543,6 +553,7 @@ class Lowerer {
             if (mod.host_imports.contains(irf)) continue;
             if (opts.native_object) {
                 native_aggregate_abi(g, *irf);
+                if (g->declare_simd) lower_declare_simd(prog, mod, g, irf);
                 if (irf->native_aggregate) mod.native_aggregate_imports.push_back(irf);
             }
             opts.undefined->push_back({g, u, irf});
@@ -590,12 +601,60 @@ class Lowerer {
                 native_aggregate_abi(f, *fn);
                 auto it = prog.native_cxx_names.find(f);
                 mod.host_exports.push_back({fn, it == prog.native_cxx_names.end() ? fn->name : it->second});
-                if (auto base = prog.native_cxx_base_names.find(f); base != prog.native_cxx_base_names.end())
+                if (prog.native_weak_instances.contains(f))
+                    mod.native_weak_exports.insert(mod.host_exports.back().second);
+                if (f->declare_simd) lower_declare_simd(prog, mod, f, fn);
+                if (auto base = prog.native_cxx_base_names.find(f); base != prog.native_cxx_base_names.end()) {
                     mod.host_exports.push_back({fn, base->second});
+                    if (prog.native_weak_instances.contains(f)) mod.native_weak_exports.insert(base->second);
+                }
                 if (f == prog.native_tls_init)
-                    for (usize k = 1; k < prog.native_tls_names.size(); ++k)
-                        mod.host_exports.push_back({fn, prog.native_tls_names[k]});
+                    for (const auto& [name, weak] : prog.native_tls_names) {
+                        if (name != fn->name) mod.host_exports.push_back({fn, name});
+                        if (weak) mod.native_weak_exports.insert(name);
+                    }
             }
+        if (opts.native_object && prog.native_resume) {
+            // A landing pad uses the second result for the exception
+            // pointer. Keep the implicit result buffer on private calls.
+            // SysV register returns need a private ABI adapter to unpack
+            // both words only on the successful edge of the call.
+            UnorderedMap<Function*, Function*> adapters;
+            for (Function* f : mod.funcs)
+                if (f->has_call_hi)
+                    for (Block* b : f->blocks)
+                        for (Inst* i : b->insts)
+                            if (i->op == Op::CallHi && i->imm && i->ops[0]->callee->reg_ret) {
+                                Function* target = i->ops[0]->callee;
+                                if (!target->native_aggregate && !target->naked_asm) {
+                                    target->reg_ret = false;
+                                    target->ret_pieces.clear();
+                                    continue;
+                                }
+                                Function*& adapter = adapters[target];
+                                if (!adapter) {
+                                    adapter = arena().make<Function>();
+                                    adapter->name = target->name + ".unwind";
+                                    adapter->attrs |= FnAttr::NoInline;
+                                    adapter->params = target->params;
+                                    IRBuilder ir(*adapter, adapter->new_block());
+                                    Vec<Inst*> args;
+                                    for (Ty t : adapter->params) {
+                                        Inst* arg = ir.make(Op::Arg, t);
+                                        arg->imm = i64(args.size());
+                                        args.push_back(arg);
+                                    }
+                                    Inst* invoke = ir.make(Op::Call, Ty::None);
+                                    invoke->callee = target;
+                                    for (Inst* arg : args) invoke->ops.push_back(arg);
+                                    ir.make(Op::Ret, Ty::None);
+                                }
+                                i->ops[0]->callee = adapter;
+                            }
+            for (auto [target, adapter] : adapters) mod.funcs.push_back(adapter);
+        }
+        for (auto [worker, address] : prog.native_workers)
+            if (worker->strict_noexcept) mod.native_workers.at(address->id)->native_terminate = true;
         if (prog.exc_active) mod.exc_flag = prog.exc_active->id;
         mod.fn_ids = prog.fn_ids;
         mod.coroutines = prog.has_coroutines;
@@ -748,6 +807,7 @@ class Lowerer {
     bool saw_goto_ = false;
     bool names_addr_ = false;
     bool in_loop_cond_ = false;
+    u8 simd_call_lanes_ = 0;
     u32 alloca_count_ = 0;
     Block* cur_ = nullptr;
     Block* entry_ = nullptr;
@@ -799,13 +859,53 @@ class Lowerer {
         irf->weak_inline = f->inline_out_of_class;
         irf->exc_entry_clear = f->may_throw || f->exc_checks;
         irf->keeps_exc_flag = !f->may_throw && (f->body || !f->exc_checks);
-        if (f->dispatcher) irf->dispatch_arg = i8(f->fp_id);
+        // Local native member calls use the closed switch built by the
+        // front end. They have no runtime function table or raw thunk.
+        if (f->dispatcher && !f->native_member_dispatch) irf->dispatch_arg = i8(f->fp_id);
         irf->fnptr_thunk = f->fp_thunk;
         irf->native_indirect = f->native_indirect;
         irf->native_variadic = f->native_variadic;
         irf->native_cleanup = f->native_cleanup;
+        if (opts_.native_object && f->runtime && !f->user_def) {
+            // These are generated members of prelude classes, including
+            // defaulted definitions emitted outside their class body.
+            if (f->cls && f->method && (f->implicit || f->defaulted))
+                irf->native_local_runtime = true;
+            if (!f->cls && !f->method && f->declared_inline && irf->name == "__ftl_str_len_check")
+                irf->native_local_runtime = true;
+            if (f->cls && f->method && f->is_static && f->declared_inline) {
+                static constexpr StringView clocks[] = {"chrono::system_clock::now", "chrono::steady_clock::now",
+                    "chrono::file_clock::now", "chrono::system_clock::to_time_t", "chrono::system_clock::from_time_t"};
+                irf->native_local_runtime |= contains(clocks, interner().name(f->name));
+            }
+            if (f->c_runtime && !f->cls && !f->ns && !f->method) {
+                static constexpr StringView local[] = {
+                    "__builtin_ctzl", "__builtin_ctzll", "__ftl_find_u32", "__ftl_alloc_raw", "__ftl_um_alloc",
+                    "__ftl_um_node_free", "__ftl_um_alloc_aligned", "__ftl_um_vec_set_capacity",
+                    "__ftl_vec_destroy", "__ftl_um_vec_free", "__ftl_um_vec_alloc", "__ftl_vec_alloc_aligned",
+                    "__ftl_um_vec_assign_fill", "__ftl_um_str_eq_heap", "__ftl_str_eq", "__ftl_str_eq_raw",
+                    "__ftl_memeq", "__ftl_memeq_long", "__ftl_mismatch_words", "__ftl_str_cmp",
+                    "__ftl_str_lt", "__ftl_str_lt_heap", "__ftl_str_cmp_lit", "__ftl_str_cmp_raw",
+                    "__ftl_str_cmp_cstr", "__ftl_cmp_bytes", "__ftl_len_diff", "__ftl_str_cmp_sub",
+                    "__ftl_um_cmp_bytes_long",
+                    "__ftl_mum", "__ftl_shash3", "__ftl_str_hash", "__ftl_hash_heap", "__ftl_hash_long",
+                    "__ftl_vec_push_slot", "__ftl_vec_reserve", "__ftl_vec_resize",
+                    "__ftl_vec_resize_uninit", "__ftl_vec_regrow_zeroed", "__ftl_vec_erase",
+                    "__ftl_vec_insert_gap", "__ftl_vec_insert_copy", "__ftl_vecx_slot", "__ftl_vecx_finish",
+                    "__ftl_vec_copy", "__ftl_elem_copy", "__ftl_vec_drop", "__ftl_vec_fill_copy",
+                    "__ftl_slen", "__ftl_sdata", "__ftl_scap", "__ftl_ssetlen", "__ftl_sinit",
+                    "__ftl_um_str_capacity", "__ftl_str_set", "__ftl_str_set_slow", "__ftl_str_set_char",
+                    "__ftl_str_set_cstr", "__ftl_str_append", "__ftl_str_append_raw", "__ftl_str_append_slow",
+                    "__ftl_str_append_cstr", "__ftl_str_append_sub", "__ftl_str_cat", "__ftl_str_cat_slow",
+                    "__ftl_str_copy", "__ftl_str_copy_slow", "__ftl_str_fill", "__ftl_str_resize_zeroed",
+                    "__ftl_str_shrink", "__ftl_um_str_free", "__ftl_str_destroy", "__ftl_str_reserve", "__ftl_str_capacity",
+                    "__ftl_str_push", "__ftl_str_push_slow", "__ftl_str_cstr", "__ftl_free_later"
+                };
+                irf->native_local_runtime = contains(local, interner().name(f->name));
+            }
+        }
         irf->native_tls_import = f->native_tls_import;
-        if (f->dispatcher && f->body && !f->body->clist().empty() && f->body->clist()[0]->kind == StmtKind::Switch)
+        if (irf->dispatch_arg >= 0 && f->body && !f->body->clist().empty() && f->body->clist()[0]->kind == StmtKind::Switch)
             irf->dispatch_targets =
                 u16(std::min<usize>(0xffff, f->body->clist()[0]->clist().size()));
         irf->always_inline = f->always_inline;
@@ -814,6 +914,10 @@ class Lowerer {
         irf->no_popcnt = (f->attrs & FnAttr::NoPopcnt) != 0;
         if (!prog_.fn_align.empty())
             if (auto it = prog_.fn_align.find(f); it != prog_.fn_align.end()) irf->align = it->second;
+        // An address may first be taken in a different translation unit.
+        // Itanium reserves bit zero of a member pointer for virtual slots.
+        if (opts_.native_object && f->cls && !f->is_static && !f->runtime)
+            irf->align = max<u32>(2, irf->align);
         if (!prog_.fn_isa.empty())
             if (auto it = prog_.fn_isa.find(f); it != prog_.fn_isa.end()) irf->target_isa = it->second;
         if (!prog_.fn_low_isa.empty())
@@ -1755,7 +1859,10 @@ class Lowerer {
         int hint = body->likely ? body->likely : c && !is_do ? expected_branch_direction(c) : 0;
         usize first = f_->blocks.size();
         set_block(body_b);
+        u8 old_lanes = simd_call_lanes_;
+        simd_call_lanes_ = source ? source->simd_call_lanes : 0;
         stmt(body);
+        simd_call_lanes_ = old_lanes;
         br(latch);
         if (hint < 0) mark_cold(body_b, first), latch->cold = true;
         jump_scopes_.pop_back();
@@ -2274,7 +2381,7 @@ class Lowerer {
                 init_list(addr, et, a);
             } else if (a->kind == ExprKind::Str && et->kind == TypeKind::Array) {
                 store_string(addr, a->ival, et->size);
-            } else if (et->is_class()) {
+            } else if (et->is_class() || et->native_pmf()) {
                 copy(addr, value(a), et);
             } else {
                 store(et, addr, value(a));
@@ -3037,10 +3144,22 @@ class Lowerer {
         for (usize k = rest.size(); k-- > 1;) value(rest[k]);
         return value(rest[0]);
     }
+    // Mark actual stores, after evaluating the RHS. The item's identity
+    // distinguishes a private scalar from a same-named local in the body.
+    void conditional_write(Expr* lhs) {
+        if (src_ && src_->conditional_last && lhs->kind == ExprKind::Var) [[unlikely]]
+            for (auto* c = src_->conditional_last; c; c = c->next)
+                if (c->item == lhs->var)
+                    store(c->written->ty, var_slot(c->written), iconst(1, Ty::I32));
+    }
     Inst* value(Expr* e) {
         if (stack_low()) stack_overflow(src_ ? src_->loc : e->loc);
         switch (e->kind) {
             case ExprKind::Int: {
+                if (e->ty->native_pmf()) {
+                    if (!e->pmf_image || !e->pmf_image->global) fatal(e->loc, "--native-object: invalid member pointer constant");
+                    return var_addr(e->pmf_image);
+                }
                 Ty t = value_ty(e->ty);
                 if constexpr (target_ptr_size == 4)
                     if (e->ty->kind == TypeKind::Ptr) return iconst(i64(u32(e->ival)), Ty::I64);
@@ -3118,6 +3237,15 @@ class Lowerer {
             case ExprKind::Gt:
             case ExprKind::Ge: {
                 Inst* a = value(e->a);
+                if (e->a->ty->native_pmf() && e->b->ty->native_pmf()) {
+                    Inst* b = value(e->b);
+                    Inst* pa = load(word_type(8), a);
+                    Inst* pb = load(word_type(8), b);
+                    Inst* same = emit(Op::Eq, Ty::I32, {pa, pb});
+                    Inst* adj = emit(Op::Eq, Ty::I32, {load(word_type(8), offset(a, 8)), load(word_type(8), offset(b, 8))});
+                    Inst* eq = emit(Op::And, Ty::I32, {same, emit(Op::Or, Ty::I32, {zero_test(pa, true), adj})});
+                    return e->kind == ExprKind::Eq ? eq : zero_test(eq, true);
+                }
                 if ((e->kind == ExprKind::Eq || e->kind == ExprKind::Ne) && e->b->kind == ExprKind::Int
                     && !e->b->ival && (a->ty == Ty::F64 || a->ty == Ty::F32))
                     return zero_test(a, e->kind == ExprKind::Eq);
@@ -3134,7 +3262,7 @@ class Lowerer {
                     init_list(dst, e->a->ty, e->b);
                     return dst;
                 }
-                if (e->ty->kind == TypeKind::Struct || e->ty->kind == TypeKind::Array) {
+                if (e->ty->is_aggregate()) {
                     Inst* src = value(e->b);
                     Inst* dst = addr(e->a);
                     bool vol_src = e->b->ty->vol && e->b->kind != ExprKind::Call, vol_dst = e->a->ty->vol;
@@ -3179,6 +3307,7 @@ class Lowerer {
                     return v;
                 }
                 store(e->a->ty, a, v, tbaa_of(e->a, e->a->ty), vol_lvalue(e->a));
+                conditional_write(e->a);
                 return v;
             }
             case ExprKind::Cast: {
@@ -3228,6 +3357,7 @@ class Lowerer {
                     }
                 }
                 store(e->ty, a, nv, tb, vol);
+                conditional_write(e->a);
                 return e->kind == ExprKind::PreInc ? nv : old;
             }
             case ExprKind::Call: {
@@ -3255,6 +3385,7 @@ class Lowerer {
                 Function* callee = func_of(terminate ? prog_.uncaught : e->fn);
                 f_->calls_vec_alloc |= callee->vec_alloc;
                 Inst* c = mark_narrow(f_->new_inst(Op::Call, callee->ret_ty), e->fn->ty->base);
+                c->simd_call_lanes = simd_call_lanes_;
                 if (callee->is_runtime && callee->name == "__ftl_fnptr_raw")
                     c->ty = e->ty->kind == TypeKind::Void ? Ty::None : abi_ty(e->ty);
                 bool checked = e->b && prog_.exc_active && e->fn->may_throw && handlers();
@@ -3322,8 +3453,6 @@ class Lowerer {
                 cur_->insts.push_back(c);
                 if (opts_.native_object && prog_.native_resume && e->b && (native_try_ || e->b->kind != ExprKind::Int)
                     && e->fn->method != S_dtor && native_throwing_call(e->fn)) {
-                    if (callee->reg_ret || e->ty->is_aggregate())
-                        fatal(e->loc, "--native-object: aggregate return with exception cleanup is unsupported");
                     // A second result carries the exception pointer on an
                     // exceptional edge and zero on the normal return edge.
                     Inst* pending = emit(Op::CallHi, Ty::I64, {c});

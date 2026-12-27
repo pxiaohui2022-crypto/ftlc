@@ -28,7 +28,7 @@ static bool meta_identifier(StringView name) {
     return !contains(keywords, name);
 }
 
-void Parser::meta_check_sequence(Expr* seq) {
+void Parser::meta_check_sequence(Expr*& seq) {
     Type* t = Types::unqual(unref(seq->ty));
     if (seq->kind == ExprKind::InitList) {
         for (Expr* item : seq->cargs())
@@ -36,6 +36,7 @@ void Parser::meta_check_sequence(Expr* seq) {
         return;
     }
     if (t == meta_range_) return;
+    if (t->is_vector() && Types::unqual(t->base) == meta_info_) return;
     if (t->kind == TypeKind::Array && t->count >= 0 && Types::unqual(t->base) == meta_info_) return;
     if (t->is_struct()) {
         complete_grown(t);
@@ -46,6 +47,14 @@ void Parser::meta_check_sequence(Expr* seq) {
             && sd->fields[0].ty->count == sd->bindings[1].second.value) return;
         if ((is_init_list(t) || (sd->std_span && sd->bindings.size() == 2)) && sd->fields.size() == 2
             && sd->fields[0].ty->is_ptr() && Types::unqual(sd->fields[0].ty->base) == meta_info_) return;
+        Type* elem = promotion_element(t);
+        if (!t->is_vector() && (!elem || elem == meta_info_)) {
+            Expr* span = reflection_static_array(seq, seq->loc, SIZE_MAX);
+            if (promotion_element(span->ty) == meta_info_) {
+                seq = span;
+                return;
+            }
+        }
     }
     fatal(seq->loc, "expected a reflection sequence");
 }

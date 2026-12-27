@@ -17,7 +17,10 @@ struct Event {
     ~Event() noexcept {mark(-id);}
 };
 struct Fixed {int id; ~Fixed() noexcept {mark(-id);}};
+struct Declared {int id; Declared() noexcept : id(12) {}};
+struct Partial;
 }
+extern "C" void* partial_address();
 EOF
 cat >owner.cpp <<'EOF'
 #include "common.hpp"
@@ -36,7 +39,11 @@ cat >fixed.cpp <<'EOF'
 namespace ns {
 constinit thread_local Fixed fixed{6};
 constinit thread_local int ready=10;
+thread_local Declared declared;
+struct Partial {int id;};
+thread_local Partial partial{42};
 }
+extern "C" void* partial_address(){return &ns::partial;}
 EOF
 cat >user.cpp <<'EOF'
 #include "common.hpp"
@@ -45,6 +52,8 @@ extern thread_local int first, next, constant;
 extern thread_local Event obj;
 extern constinit thread_local Fixed fixed;
 extern constinit thread_local int ready;
+extern thread_local Declared declared;
+extern thread_local Partial partial;
 }
 extern "C" int* address();
 extern "C" int* step(int round){
@@ -52,6 +61,7 @@ extern "C" int* step(int round){
     if(ns::next!=3 || ns::obj.id!=2 || plain!=7) return nullptr;
     if(&ns::first!=address() || ns::first!=1+round || ns::constant!=5+round) return nullptr;
     if(ns::fixed.id!=6 || ns::ready!=10) return nullptr;
+    if(ns::declared.id!=12 || &ns::partial!=partial_address()) return nullptr;
     thread_local int local=mark(8);
     thread_local ns::Event final_event{9};
     if(local!=8+round || final_event.id!=9)return nullptr;
@@ -135,6 +145,8 @@ for opt in -O0 -O3; do
         nm -g "owner.$a.o" | awk '$2=="T" && $3~/^_ZTH/{n++;seen[$1]=1} END{exit n!=5 || length(seen)!=1}'
         nm -g "user.$a.o" | grep -q ' w _ZTHN2ns8constantE$'
         nm -g "user.$a.o" | grep -q ' U _ZTHN2ns5fixedE$'
+        nm -g "fixed.$a.o" | grep -q ' T _ZTHN2ns8declaredE$'
+        nm -g "user.$a.o" | grep -q ' w _ZTHN2ns7partialE$'
         if nm -g "user.$a.o" | grep -q '_ZTHN2ns5readyE$'; then exit 1; fi
         readelf -rW "user.$a.o" | grep -q 'GOTPCREL.*_ZTHN2ns8constantE'
         "$host" -shared -Wl,-z,text "owner.$a.o" "fixed.$a.o" -o libowner.so

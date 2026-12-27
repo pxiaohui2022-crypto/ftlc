@@ -29,7 +29,7 @@ static auto __ftl_omp_atomic_delta(T* p, U d, int order, int failure) {
 template<class Emit, class Group, class Statement>
 static void omp_atomic(const Vec<Token>& in, usize& i, u32 end, SrcLoc loc,
                        Vec<Token>& out, Emit& emit, Group& group, Statement& statement,
-                       int default_order = 0) {
+                       OmpRequirements& requirements) {
     auto at = [&](usize k) { return k < in.size() ? in[k].kind : Tok::Eof; };
     auto word = [&](StringView s) { return at(i) == Tok::Ident && interner().name(in[i].sym) == s; };
     auto fail = [&]() { fatal(loc, "invalid OpenMP atomic statement"); };
@@ -112,7 +112,11 @@ static void omp_atomic(const Vec<Token>& in, usize& i, u32 end, SrcLoc loc,
         || (mode == Read && (order == 3 || order == 4))
         || (mode == Write && (order == 2 || order == 4)))
         fatal(loc, "incompatible OpenMP atomic clauses");
-    if (order < 0) order = default_order == 4 && mode != Update ? (mode == Read ? 2 : 3) : default_order;
+    if (order < 0) {
+        requirements.implicit_atomic = true;
+        order = requirements.order;
+        if (order == 4 && mode != Update) order = mode == Read ? 2 : 3;
+    }
     if (failure < 0) failure = order == 3 ? 0 : order == 4 ? 2 : order;
     String mo = std::to_string(order), fm = std::to_string(failure);
 

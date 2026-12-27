@@ -82,7 +82,7 @@ for o in -O0 -O3; do
         done
     done
 done
-for decl in 'struct A { virtual int get(); };' 'struct Base { int x; }; struct A: Base { int get(); };' \
+for decl in 'struct A { virtual int get(); virtual int& ref(); };' 'struct Base { int x; }; struct A: virtual Base { int get(); };' \
             'struct A { unsigned x:3; int get(); };' 'struct A { int& x; int get(); };' \
             'struct __attribute__((packed)) A { char x; int y; int get(); };' \
             'struct alignas(32) A { int x; int get(); };'; do

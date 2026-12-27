@@ -74,8 +74,8 @@ void Parser::check_read_only(const Expr* l, const char* what) {
         fatal(l->loc, "{} of read-only location: a contract assertion sees its variables as const", what);
     if (l->kind == ExprKind::Int && l->var && !in_runtime()) [[unlikely]]
         fatal(l->loc, "{} of read-only variable '{}'", what, String(interner().name(l->var->name)));
-    auto field_at = [](const Field& f, const Expr* m) {
-        return f.offset == m->ival && f.bit_offset == m->bit_offset && f.bit_width == m->bit_width && same_type(f.ty, m->ty);
+    auto field_at = [](const Field& f, const Expr* m, u32 offset = 0) {
+        return offset + f.offset == m->ival && f.bit_offset == m->bit_offset && f.bit_width == m->bit_width && same_type(f.ty, m->ty);
     };
     if (l->ty->is_owning()) {
         if (obj_const(l)) {
@@ -153,14 +153,27 @@ void Parser::check_read_only(const Expr* l, const char* what) {
     if (v ? tmp(v) || in_runtime() : !typed) return;
     String mname;
     for (const Expr* m = l; m != b; m = m->a) {
-        bool found = false;
-        for (const Field& f : m->a->ty->sd->fields)
-            if (field_at(f, m)) {
-                if (f.is_mutable) return;
-                if (mname.empty()) mname = Types::display(Types::unqual(m->a->ty)) + "::" + String(interner().name(f.name));
-                found = true;
+        // A member access can name a base subobject or carry the combined
+        // offset of an inherited field. Neither removes the object's const.
+        bool mut = false;
+        auto part = [&](auto& self, Type* cls, u32 offset) -> bool {
+            bool found = false;
+            for (const Field& f : cls->sd->fields)
+                if (field_at(f, m, offset)) {
+                    mut |= f.is_mutable;
+                    if (mname.empty()) mname = Types::display(Types::unqual(cls)) + "::" + String(interner().name(f.name));
+                    found = true;
+                }
+            if (found) return true;
+            for (const BaseSpec& base : cls->sd->bases) {
+                u32 at = offset + base.offset;
+                if (base.is_virtual || !base.ty->is_class() || at > m->ival) continue;
+                if (at == m->ival && m->ty->is_class() && base.ty->sd == m->ty->sd) return true;
+                if (self(self, base.ty, at)) return true;
             }
-        if (!found) return;
+            return false;
+        };
+        if (!part(part, m->a->ty, 0) || mut) return;
     }
     if (!mname.empty()) fatal(l->loc, "{} of member '{}' in read-only object", what, mname);
     if (!v) fatal(l->loc, "{} of read-only location", what);
@@ -2009,9 +2022,33 @@ Expr* Parser::finish_sizeof(Expr* e, const SizeofSyntax& syntax) {
     if (e->kind == ExprKind::Member && e->bit_width && !sfinae_fails())
         fatal(loc, "invalid application of 'sizeof' to a bit-field");
     if (temps_.size() > tmark) temps_.resize(tmark);
-    if (Type* vt = vla_type_of(e)) return size_expr(vt);
-    if (has_vla(e->ty))
-        return !cxx() && has_effects(e) ? comma(e, size_expr(e->ty)) : size_expr(e->ty);
+    Type* array = vla_type_of(e);
+    if (array || has_vla(e->ty)) {
+        bool worker = !cxx() && lex_options.native_omp && !lambdas_.empty() && fn_ == lambdas_.back()->fn;
+        bool evaluate = !array && !cxx() && has_effects(e);
+        if (worker && !array) {
+            // Ordinary sizeof is unevaluated. A VLA operand can evaluate
+            // pointer expressions and side effects. Bind those names in the
+            // worker only after the operand type is known.
+            auto needs_capture = [&](auto& self, Expr* x) -> bool {
+                if (!x) return false;
+                if (x->kind == ExprKind::Var)
+                    return !x->var->global && !contains(fn_->locals, x->var) && !vla_types_.contains(x->var)
+                        && variably_modified(x->ty);
+                return self(self, x->a) || self(self, x->b) || self(self, x->third());
+            };
+            if (evaluate || needs_capture(needs_capture, e)) {
+                pos_ = sz_from;
+                e = unary();
+            }
+        }
+        // An array named only in sizeof needs its frozen bounds, even
+        // when the array itself has no slot under default(none).
+        Type* shape = array ? array : e->ty;
+        if (worker) shape = vla_in_lambda(shape, lambdas_.size() - 1, loc);
+        Expr* size = size_expr(shape);
+        return evaluate ? comma(e, size) : size;
+    }
     if (e->kind == ExprKind::Var && e->ty->kind == TypeKind::Ptr && fn_ && !in_runtime()) [[unlikely]]
         check_sizeof_pointer(e->var, sz_from - 1);
     complete_grown(e->ty);
@@ -2186,6 +2223,17 @@ Expr* Parser::array_prvalue(Type* ty, Expr* list, SrcLoc loc) {
 
 Expr* Parser::postfix(Expr* e) {
     Tok k = peek().kind;
+    if (meta_exception_ && ((k == Tok::Dot && Types::unqual(e->ty) == meta_exception_)
+                        || (k == Tok::Arrow && e->ty->is_ptr() && e->ty->base == meta_exception_))
+        && is_ident(interner().intern("from"), 1)) {
+        if (k == Tok::Arrow) e = deref(e, e->loc);
+        pos_ += 2;
+        expect(Tok::LParen);
+        expect(Tok::RParen);
+        u32 off = 0;
+        if (!find_field(meta_exception_, interner().intern("__origin"), &off)) fatal(e->loc, "invalid exception layout");
+        return postfix(scalar_prvalue(member(e, off, meta_info_)));
+    }
     if (meta_access_ && k == Tok::Dot && Types::unqual(e->ty) == meta_access_)
         return postfix(reflection_access(e));
     if (meta_options_type_ && k == Tok::Dot && Types::unqual(e->ty) == meta_options_type_)
@@ -2267,9 +2315,10 @@ Expr* Parser::postfix_full(Expr* e) {
             bool arrow = next().kind == Tok::Arrow;
             bool of_prvalue = !arrow && cxx() && e->ty->is_struct() && is_rvalue(e);
             if (arrow) e = finish_arrow(e, loc);
+            Type* outer_q = nullptr;
             if (lex_options.reflection && cxx() && is(Tok::LBrack) && peek(1).kind == Tok::Colon) {
-                e = splice_value(e);
-                continue;
+                e = splice_value(e, &outer_q);
+                if (!outer_q) continue;
             }
             bool global_q = cxx() && is(Tok::ColonColon) && peek(1).kind == Tok::Ident;
             if (global_q) next();
@@ -2330,8 +2379,7 @@ Expr* Parser::postfix_full(Expr* e) {
             }
             usize ae = 0;
             i64 qns = global_q ? 0 : qual_none;
-            Type* outer_q = nullptr;
-            bool had_qual = false;
+            bool had_qual = outer_q != nullptr;
             while (e->ty->is_class()
                    && (peek().kind == Tok::ColonColon
                        || (peek().kind == Tok::Lt && (ae = angle_end(pos_)) && toks_[ae].kind == Tok::ColonColon))) {
@@ -3197,7 +3245,7 @@ void Parser::warn_deprecated_class(Type* ty, SrcLoc loc) {
 
 Expr* Parser::primary() {
     Tok k = peek().kind;
-    if (lex_options.reflection && cxx() && is_ident(S_std) && peek(1).kind == Tok::ColonColon)
+    if (lex_options.reflection && cxx() && (k == Tok::Ident || k == Tok::ColonColon))
         if (Expr* r = reflection_call()) return r;
     if (k == Tok::IntLit || k == Tok::FloatLit || k == Tok::CharLit) return number_literal();
     if (k == Tok::Ident && !cxx() && peek(1).kind != Tok::ColonColon)
@@ -3884,10 +3932,10 @@ Expr* Parser::adl_call(u32 name, Vec<Expr*>& args, Vec<TArg>* targs, SrcLoc loc)
     return call_func(f, std::move(args), loc);
 }
 
-Expr* Parser::fn_template_value(TemplateDef* td, Vec<TArg>& targs, bool has_explicit, SrcLoc loc) {
+Expr* Parser::fn_template_value(TemplateDef* td, Vec<TArg>& targs, bool has_explicit, SrcLoc loc, bool single) {
     if (has_explicit) {
         Vec<Func*> alts;
-        for (TemplateDef* o = td->next; o; o = o->next) {
+        for (TemplateDef* o = single ? nullptr : td->next; o; o = o->next) {
             if (o->is_class || o->is_var || targs.size() > o->params.size()) continue;
             Func* of = nullptr;
             softly([&] {
@@ -3921,6 +3969,7 @@ Expr* Parser::fn_template_value(TemplateDef* td, Vec<TArg>& targs, bool has_expl
         else if (partial) partial_refs_[r] = std::move(given);
         return r;
     }
+    if (single) return template_ref({td}, loc);
     Vec<TemplateDef*> tds;
     for (TemplateDef* t = td; t; t = t->next) tds.push_back(t);
     if (!td->plain) return template_ref(tds, loc);
@@ -3947,6 +3996,11 @@ Expr* Parser::var_value(Var* v, SrcLoc loc, i64 entry_value) {
     };
     if (v->header_static == 2 || v->name == sym_placeholder_) [[unlikely]]
         v = var_value_rare(v, loc);
+    // Constant-expression objects and references can be named without
+    // odr-use. Mutable storage and taking the object's address cannot.
+    if (v->global && !module_local_vars_.empty() && module_local_vars_.contains(v)
+        && v->ty->kind != TypeKind::Ref && (!v->is_const || address_of()) && module_exposure_body())
+        fatal(loc, "inline definition exposes TU-local variable '{}'", interner().name(v->name));
     if (v->const_init) {
         if (!address_of()) return folded_const(v, loc);
         if (lambdas_.empty() && !v->global && !v->nttp && fn_ && fn_->cls && fn_->cls->is_struct()
@@ -3990,7 +4044,7 @@ Expr* Parser::concept_id_expr(SrcLoc loc) {
     return int_lit(any_dependent(args) ? 1 : eval_concept(cd, args), bool_type, loc);
 }
 
-Expr* Parser::primary_full() {
+Expr* Parser::primary_full(int pre_ns) {
     usize memo_at = SIZE_MAX;
     u32 memo_sym = 0;
     const Entry* memo_e = nullptr;
@@ -4004,7 +4058,6 @@ Expr* Parser::primary_full() {
     };
     bool std_temp = false;
     bool pre_qualified = false;
-    int pre_ns = qual_none;
     usize q0_start = pos_;
     const Token& t = peek();
     SrcLoc loc = t.loc();
@@ -4057,8 +4110,8 @@ Expr* Parser::primary_full() {
             }
             if (cxx()) {
                 usize q0 = pos_;
-                pre_ns = skip_qualifiers();
-                pre_qualified = pos_ != q0;
+                pre_ns = skip_qualifiers(pre_ns);
+                pre_qualified = pre_ns != qual_none || pos_ != q0;
                 q0_start = q0;
             }
             std_temp = cxx() && expr_name_at0()
@@ -4211,10 +4264,14 @@ Expr* Parser::primary_full() {
             return concept_id_expr(loc);
         }
     }
+    bool explicit_builtin = false;
     if (peek().kind == Tok::Ident && !memo_lookup(peek().sym)) {
         StringView n = interner().name(peek().sym);
         if (Expr* r = floatn_call(n, loc)) return r;
         if (n.starts_with("__builtin_") && n.size() > 10) {
+            // A compiler builtin may be lowered through a library entry.
+            // Its original spelling does not require a library declaration.
+            explicit_builtin = true;
             StringView m = n.substr(10);
             if (m == "memcpy_inline" || m == "memset_inline") m = m.substr(0, 6);
             u32 mapped = interner().intern(String(m));
@@ -4337,7 +4394,7 @@ Expr* Parser::primary_full() {
                 fatal(loc, "internal: '{}' is a member but has no member-name bit", name);
             return r;
         }
-    if ((qns == 0 || qns == qual_none) && hidden_standard_entry(e, id.sym, qns == 0)) {
+    if (!explicit_builtin && (qns == 0 || qns == qual_none) && hidden_standard_entry(e, id.sym, qns == 0)) {
         // Removing a C prelude entry from ordinary lookup must still
         // permit ADL to find declarations in the arguments' namespaces.
         if (adl && peek(1).kind == Tok::LParen) {
@@ -5481,6 +5538,7 @@ Expr* Parser::finish_decay_copy(Expr* e, SrcLoc loc) {
 
 Expr* Parser::scalar_functional_cast(Type* ty, const Vec<Expr*>& args, SrcLoc loc) {
     if (args.size() > 1) fatal(loc, "too many arguments for a functional cast to a scalar");
+    if (args.empty() && Types::unqual(ty) == meta_info_) return int_lit(0, meta_info_, loc);
     if (args.empty() && ty->kind == TypeKind::Ref && cxx())
         fatal(loc, "invalid value-initialization of reference type '{}'", Types::display(ty));
     if (args.empty() || (ty->is_arith() && args[0]->ty->is_arith()))

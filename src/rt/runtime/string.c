@@ -12,6 +12,10 @@ static inline long __ftl_str_usable_for(char* p, long c) {
 long __ftl_um_str_usable_for(char* p, long c) {
   return __builtin_is_constant_evaluated() ? __ftl_str_usable(p) : c;
 }
+long __ftl_um_str_capacity(char* p, long c) {
+  (void)p;
+  return c;
+}
 void __ftl_str_reserve(struct __ftl_string* s, long need) {
   long cap = __ftl_scap(s);
   if (need <= cap) return;
@@ -28,7 +32,7 @@ void __ftl_str_reserve(struct __ftl_string* s, long need) {
   s->n = len;
   s->cap = c | (long)0x8000000000000000UL;
 }
-void __ftl_str_free(struct __ftl_string* s) {
+static void __ftl_str_destroy(struct __ftl_string* s) {
   if (((signed char*)s)[23] < 0) free(s->p);
   s->p = 0;
 #if __SIZEOF_POINTER__ == 4
@@ -36,6 +40,11 @@ void __ftl_str_free(struct __ftl_string* s) {
 #endif
   s->n = 0;
   s->cap = 0;
+}
+void __ftl_str_free(struct __ftl_string* s) { __ftl_str_destroy(s); }
+void __ftl_um_str_free(struct __ftl_string* s) {
+  __ftl_free_later(0);
+  __ftl_str_destroy(s);
 }
 __attribute__((noinline)) void __ftl_str_set_slow(struct __ftl_string* s, const char* p, long n) {
   long cap = __ftl_scap(s);
@@ -303,6 +312,10 @@ int __ftl_cmp_result(int d, long k, long m) { return m == 1 || (m == 3 && k == 2
 #define __FTL_CMP_RESULT(a, b, k, m) (int)a - (int)b
 #endif
 int __ftl_len_diff(long d) { return d > 2147483647L ? 2147483647 : d < -2147483648L ? (int)-2147483648L : (int)d; }
+int __ftl_um_cmp_bytes_long(const char* ap, long an, const char* p, long n) {
+  int d = memcmp(ap, p, (unsigned long)(an < n ? an : n));
+  return d ? d : __ftl_len_diff(an - n);
+}
 __attribute__((noinline)) int __ftl_cmp_bytes_long(const char* ap, long an, const char* p, long n) {
   long m = an < n ? an : n;
   long k = __ftl_mismatch(ap, p, m);
@@ -403,6 +416,10 @@ __attribute__((noinline)) int __ftl_str_eq_heap(struct __ftl_string* a, struct _
   if (n <= 16) return __ftl_mismatch16(x, y, n) == n;
   if ((__builtin_ftl_isa() & 256) && n >= 32) return __ftl_memeq32(x, y, n);
   return __ftl_memeq(x, y, n);
+}
+int __ftl_um_str_eq_heap(struct __ftl_string* a, struct __ftl_string* b) {
+  long n = __ftl_slen(a);
+  return n == __ftl_slen(b) && !memcmp(__ftl_sdata(a), __ftl_sdata(b), (unsigned long)n);
 }
 int __ftl_str_eq(struct __ftl_string* a, struct __ftl_string* b) {
   if ((((signed char*)a)[23] | ((signed char*)b)[23]) >= 0) {

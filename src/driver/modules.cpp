@@ -12,7 +12,7 @@ struct NativeModules {
     struct Fragment { bool visible, global, local, definition; String text; };
     Vec<Fragment> fragments;
     bool interface = false, partition = false, private_fragment = false;
-    struct Edge { String name, fingerprint; bool exported; String before; };
+    struct Edge { String name, fingerprint; bool exported; String before; bool fragment = false; };
     Vec<Edge> edges;
     Vec<String> initializers;
     String precompiled_tokens, expected_module;
@@ -27,11 +27,39 @@ struct NativeModules {
     // Header units have no ELF initializer of their own. Keep the ordered
     // list of named imports that must be initialized by their importer.
     UnorderedMap<String, Vec<String>> header_initializers;
-    // 0: no library import, 1: std, 2: std.compat or explicit C headers.
+    // 0: no library import, 1: std, 2: std.compat.
     // Keep the provider's lookup context separate from its public imports.
-    struct LibraryView { unsigned local = 0, visible = 0; };
+    struct LibraryView {
+        unsigned local = 0, visible = 0;
+        Vec<String> headers, public_headers;
+        void include(const String& h, bool exported) {
+            if (!contains(headers, h)) headers.push_back(h);
+            if (exported && !contains(public_headers, h)) public_headers.push_back(h);
+        }
+        String encode() const {
+            String s = std::to_string(local) + std::to_string(visible);
+            for (const String& h : headers) s += (contains(public_headers, h) ? " +" : " -") + h;
+            return s;
+        }
+        template<class Bad> void decode(StringView s, Bad bad) {
+            if (s.size() < 2 || s[0] < '0' || s[0] > '2' || s[1] < '0' || s[1] > s[0]) bad();
+            local = unsigned(s[0]-'0');
+            visible = unsigned(s[1]-'0');
+            s.remove_prefix(2);
+            while (!s.empty()) {
+                if (s.size() < 3 || s[0] != ' ' || (s[1] != '+' && s[1] != '-')) bad();
+                bool exported = s[1] == '+';
+                s.remove_prefix(2);
+                String h(s.substr(0, s.find(' ')));
+                if (!builtin_header(h, true)) bad();
+                include(h, exported);
+                s.remove_prefix(h.size());
+            }
+        }
+    };
     LibraryView library;
     UnorderedMap<String, LibraryView> library_views;
+    bool private_standard = false, private_headers = false;
     u32 standard_line = 0, compat_line = 0;
     void import_library(unsigned view, bool exported, u32 line) {
         library.local = max(library.local, view);
@@ -44,13 +72,17 @@ struct NativeModules {
         return !a.empty() && a.substr(0, a.find(':')) == b.substr(0, b.find(':'));
     }
     UnorderedMap<u32, String> imported_lines;
+    // A hidden API and the implementation details of a module share a
+    // C++ namespace, but only the API can contribute ordinary ADL names.
+    UnorderedMap<u32, String> scope_modules;
+    UnorderedSet<u32> api_scopes;
     UnorderedSet<u32> global_lines, defined_lines;
-    // Reflection must distinguish exported and non-exported declarations,
+    // Linkage and reflection distinguish exported and non-exported declarations,
     // even when both occur on the same line. These are presumed token
     // positions before any diagnostic #line remapping.
     UnorderedMap<u32, Vec<Pair<u32, u32>>> unexported;
+    UnorderedSet<u64> explicit_exports;
     void note_unexported(const Vec<Token>& tokens, usize first, usize end) {
-        if (!opt.reflection) return;
         for (usize i = first; i < end;) {
             u32 line = tokens[i].line, lo = tokens[i].col, hi = lo;
             while (++i < end && tokens[i].line == line) {
@@ -68,6 +100,7 @@ struct NativeModules {
     UnorderedMap<u32, String> header_imports;
     Vec<String> scan_headers;
     u32 last_line = 0, first_owned = 0;
+    SrcLoc private_begin;
     static inline NativeModules* current = nullptr;
     static bool is_header(StringView name) { return name.starts_with("@/") || name.starts_with("@<"); }
     String header_id() const { return opt.builtin_unit ? "<" + String(opt.input) + ">" : canonical_path(opt.input); }
@@ -79,18 +112,43 @@ struct NativeModules {
     void activate() {
         current = this;
         if (interface || partition) parse_setup.native_module_init = owner;
+        parse_setup.native_private_begin = private_begin;
         // A non-partition implementation implicitly imports its primary.
         if (!owner.empty() && !interface && !partition) initializers.push_back(owner);
         for (const Edge& e : edges) add_initializer(initializers, e.name);
         if (!initializers.empty()) parse_setup.native_module_inits = &initializers;
-        if (standard_line || !library_views.empty()) parse_setup.native_standard_only = [](SrcLoc at) {
+        // A replayed definition uses its provider's header visibility.
+        // Its private global fragment does not grant access to the caller.
+        if (opt.reflection) parse_setup.native_meta_header = [](SrcLoc at) {
+            auto origin = current->imported_lines.find(at.line);
+            auto has_meta = [](const LibraryView& view) { return view.local != 0 || contains(view.headers, "meta"); };
+            if (origin == current->imported_lines.end()) return has_meta(current->library);
+            auto it = current->library_views.find(origin->second);
+            return it != current->library_views.end() && has_meta(it->second);
+        };
+        // A private import can supply declarations to an inline definition
+        // without making the standard library visible in its caller.
+        if (!library.local) {
+            for (const auto& [name, view] : library_views) {
+                private_standard |= view.local != 0;
+                private_headers |= view.headers.size() != view.public_headers.size();
+            }
+            if (private_standard && library.headers.empty()) parse_setup.native_private_standard = [](SrcLoc at) {
+                return at.line && !current->imported_lines.contains(at.line) && !current->global_lines.contains(at.line);
+            };
+            if (private_standard || private_headers) parse_setup.native_private_headers = [](SrcLoc at) -> const Vec<String>* {
+                if (!at.line || current->imported_lines.contains(at.line) || current->global_lines.contains(at.line)) return nullptr;
+                return &current->library.headers;
+            };
+        }
+        if (standard_line || !library_views.empty()) parse_setup.native_standard_only = [](SrcLoc at) -> const Vec<String>* {
             auto origin = current->imported_lines.find(at.line);
             if (origin != current->imported_lines.end()) {
                 auto it = current->library_views.find(origin->second);
-                return it != current->library_views.end() && it->second.local == 1;
+                return it != current->library_views.end() && it->second.local == 1 ? &it->second.headers : nullptr;
             }
-            return current->standard_line && at.line >= current->standard_line
-                && (!current->compat_line || at.line < current->compat_line);
+            return current->private_standard || current->private_headers || (current->standard_line && at.line >= current->standard_line
+                && (!current->compat_line || at.line < current->compat_line)) ? &current->library.headers : nullptr;
         };
         if (!sections.empty()) parse_setup.native_module_dependency = [](SrcLoc at, u32 scope) {
             auto it = current->imported_lines.find(at.line);
@@ -102,6 +160,11 @@ struct NativeModules {
             auto from = current->imported_lines.find(use.line), to = current->imported_lines.find(decl.line);
             if (from == current->imported_lines.end() || to == current->imported_lines.end()) return false;
             return from->second == to->second || parse_setup.native_module_dependency(use, private_scope(to->second));
+        };
+        if (!sections.empty()) parse_setup.native_module_adl = [](u32 associated, u32 candidate) {
+            if (!current->api_scopes.contains(candidate)) return false;
+            auto it = current->scope_modules.find(associated);
+            return it != current->scope_modules.end() && same_primary(it->second, current->scope_modules.at(candidate));
         };
         parse_setup.native_module_imported = [](SrcLoc at) {
             auto it = current->imported_lines.find(at.line);
@@ -115,6 +178,9 @@ struct NativeModules {
                     if (lo <= at.col && at.col <= hi) return true;
             return false;
         };
+        if (!explicit_exports.empty()) parse_setup.native_explicit_export = [](SrcLoc at) {
+            return current->explicit_exports.contains(u64(at.line) << 32 | at.col);
+        };
         parse_setup.native_module_at = [](SrcLoc at) -> StringView {
             if (current->global_lines.contains(at.line)) return {};
             auto it = current->imported_lines.find(at.line);
@@ -126,14 +192,20 @@ struct NativeModules {
     void deactivate() {
         current = nullptr;
         parse_setup.native_module_init = {};
+        parse_setup.native_private_begin = {};
         parse_setup.native_module_inits = nullptr;
         parse_setup.native_standard_only = nullptr;
+        parse_setup.native_private_standard = nullptr;
+        parse_setup.native_private_headers = nullptr;
+        parse_setup.native_meta_header = nullptr;
         parse_setup.native_module_at = nullptr;
         parse_setup.native_module_imported = nullptr;
         parse_setup.native_module_defined = nullptr;
         parse_setup.native_module_unexported = nullptr;
+        parse_setup.native_explicit_export = nullptr;
         parse_setup.native_module_dependency = nullptr;
         parse_setup.native_module_visible = nullptr;
+        parse_setup.native_module_adl = nullptr;
     }
 
     // File-based GCC mapper protocol. Do not spawn a mapper program or
@@ -200,7 +272,7 @@ struct NativeModules {
         return opt.module_dir + "/" + name + ".fmi";
     }
     String format() const {
-        return "ftlc-interface 2 " + target_name() + " " + std::to_string(lib_source_hash)
+        return "ftlc-interface 3 " + target_name() + " " + std::to_string(lib_source_hash)
              + (opt.strict_std ? " strict" : "") + (opt.cxx26 ? " 26 " : " 23 ")
              + std::to_string(opt.contracts) + " " + std::to_string(int(opt.x87_long_double))
              + (opt.gnu_vector_abi ? " gnu-vector" : "")
@@ -278,8 +350,14 @@ struct NativeModules {
             if (!precompiled_tokens.empty()) put_field(data, "unit", precompiled_tokens);
         }
         if (!omp.empty()) put_field(data, "omp", omp);
-        if (library.local) put_field(data, "library", std::to_string(library.local*10 + library.visible));
+        if (library.local || !library.headers.empty()) put_field(data, "library", library.encode());
         for (const Edge& edge : edges) {
+            // Recompiling a precompiled provider needs its implementation
+            // dependencies. An importer never reads those declarations.
+            if (edge.fragment) {
+                if (!precompiled_tokens.empty()) put_field(data, "private-import", edge.name + " " + edge.fingerprint);
+                continue;
+            }
             if (!edge.before.empty()) put_field(data, "before", edge.before);
             // CMake supplies only direct import paths to each compile.
             // A later map always overrides this transitive location.
@@ -369,14 +447,17 @@ struct NativeModules {
         StringView unit = field("unit");
         OmpNames markers;
         if (in.starts_with("omp ")) read_omp(field("omp"), lx, markers, bad);
-        if (in.starts_with("library ")) field("library");
-        while (in.starts_with("import ") || in.starts_with("export ") || in.starts_with("location ")) {
+        if (in.starts_with("library ")) library.decode(field("library"), bad);
+        while (in.starts_with("import ") || in.starts_with("export ") || in.starts_with("location ")
+                || in.starts_with("private-import ")) {
             if (in.starts_with("location ")) field("location");
             bool visible = in.starts_with("export ");
-            StringView edge = field(visible ? "export" : "import");
+            bool fragment = in.starts_with("private-import ");
+            if (fragment && kind != "private") bad();
+            StringView edge = field(fragment ? "private-import" : visible ? "export" : "import");
             usize sep = edge.rfind(' ');
             if (sep == StringView::npos) bad();
-            expected_edges.push_back({String(edge.substr(0, sep)), String(edge.substr(sep+1)), visible, {}});
+            expected_edges.push_back({String(edge.substr(0, sep)), String(edge.substr(sep+1)), visible, {}, fragment});
         }
         // These tokens have already been preprocessed. Re-lex without
         // re-expanding macros or opening the original source and headers.
@@ -461,6 +542,7 @@ struct NativeModules {
         StringView in = payload(data, bad);
         auto field = [&](StringView key) { return field_text(in, key, bad); };
         StringView header_part;
+        bool private_unit = false;
         if (hu) {
             if (field("header") != StringView(name).substr(1)) bad();
             header_part = field("tokens");
@@ -468,6 +550,7 @@ struct NativeModules {
         } else {
             if (field("name") != name) bad();
             StringView kind = field("kind");
+            private_unit = kind == "private";
             if (kind != "interface" && kind != "partition" && kind != "private") bad();
             if (kind == "private" && same_primary(owner, name))
                 fatal(at, "a module with a private module fragment cannot have another module unit");
@@ -477,24 +560,26 @@ struct NativeModules {
         }
         OmpNames markers;
         if (in.starts_with("omp ")) read_omp(field("omp"), lx, markers, bad);
-        if (in.starts_with("library ")) {
-            StringView view = field("library");
-            if (view.size() != 2 || view[0] < '1' || view[0] > '2' || view[1] < '0' || view[1] > view[0]) bad();
-            library_views[name] = {unsigned(view[0]-'0'), unsigned(view[1]-'0')};
-        }
+        if (in.starts_with("library ")) library_views[name].decode(field("library"), bad);
         bool fresh = !validated.contains(name);
         bool same_module = !hu && same_primary(owner, name);
         // Keep declaration order, including unexported declarations used
         // in template definitions. Only an implementation sees them directly.
         String local = "#" + name;
+        if (fresh && !expose) imports[name].push_back(private_scope(name));
         if (fresh && !same_module) imports[name].push_back(private_scope(local));
+        if (fresh && !hu) {
+            scope_modules.emplace(private_scope(name), name);
+            scope_modules.emplace(private_scope(local), name);
+            api_scopes.insert(private_scope(name));
+        }
         String gmf = "!" + name;
         auto restore = [&](StringView part, bool api, bool global, bool tu_local = false, bool definition = false) {
             if (opt.preprocess || !fresh || part.empty()) return;
             if (global || tu_local) imports[name].push_back(private_scope(gmf));
             usize before = out.size();
             lex_source(part.data(), part.data()+part.size(), {last_line+1, 1}, lx, out);
-            if (!api && !hu && !global && !tu_local) note_unexported(out, before, out.size());
+            if (!api && !hu && !global) note_unexported(out, before, out.size());
             for (usize i = before; i < out.size(); ++i) {
                 restore_omp(out[i], markers);
                 last_line = max(last_line, out[i].line);
@@ -542,6 +627,8 @@ struct NativeModules {
                 if (visible) add(exports[name]);
             }
         }
+        if (private_unit)
+            while (in.starts_with("private-import ")) field("private-import");
         String digest = std::to_string(fnv1a(data));
         auto prior = validated.emplace(name, digest).first;
         if (!fresh && prior->second != digest) fatal(at, "module '{}' changed during compilation", name);
@@ -568,11 +655,11 @@ struct NativeModules {
         // their own and may contribute the same named critical sections.
         if (lx.module_omp) omp = std::to_string(lx.module_omp);
         OmpNames markers;
-        for (const String& h : lx.includes)
-            if (h.ends_with(".h") || (h.starts_with("c") && builtin_header(h.substr(1) + ".h", true))) {
-                import_library(2, opt.header_unit, 1);
-                break;
-            }
+        for (const String& h : lx.includes) {
+            if (!builtin_header(h, true)) continue;
+            String alt = h.starts_with("c") && !h.ends_with(".h") ? h.substr(1) + ".h" : "";
+            library.include(!alt.empty() && builtin_header(alt, true) ? alt : h, opt.header_unit);
+        }
         const Vec<Token>& ts = lx.tokens;
         Vec<Token> out;
         for (usize k = base; k < ts.size(); ++k) last_line = max(last_line, ts[k].line);
@@ -623,7 +710,7 @@ struct NativeModules {
         bool fragment = false, seen_decl = false, imports_done = false;
         usize header_cursor = base;
         String prefix, suffix;
-        auto declarations = [&](auto&& self, usize i, usize end, bool exported, bool top) -> void {
+        auto declarations = [&](auto&& self, usize i, usize end, bool exported, bool top, bool unnamed) -> void {
             while (i < end && tok(i) != Tok::Eof) {
                 usize start = i;
                 bool exp = word(i) == "export";
@@ -644,6 +731,7 @@ struct NativeModules {
                         for (const Edge& e : edges)
                             if (same_primary(e.name, owner)) fatal(loc, "private module fragment after a partition import");
                         private_fragment = true;
+                        private_begin = ts[start].loc();
                         imports_done = false;
                         i += 3;
                         continue;
@@ -677,8 +765,10 @@ struct NativeModules {
                                 if (ts[k].line > first_owned) global_lines.insert(ts[k].line);
                         if (!exp && !partition) {
                             load(name, lx, out, true, false, loc);
-                            if (auto it = library_views.find(name); it != library_views.end())
+                            if (auto it = library_views.find(name); it != library_views.end()) {
                                 import_library(it->second.local, false, loc.line);
+                                for (const String& h : it->second.headers) library.include(h, false);
+                            }
                         }
                     } else {
                         if (exp && !opt.header_unit && (!interface || private_fragment)) fatal(loc, "export import outside an interface");
@@ -694,14 +784,17 @@ struct NativeModules {
                             // Imports in a header unit are implicitly exported.
                             // Serialize the edge, never a copy of dependency tokens.
                             String hash = load(name, lx, out, true, reexport, loc);
-                            if (auto it = library_views.find(name); it != library_views.end())
+                            if (auto it = library_views.find(name); it != library_views.end()) {
                                 import_library(it->second.visible, reexport, loc.line);
+                                for (const String& h : it->second.public_headers) library.include(h, reexport);
+                            }
                             if (opt.pcm_input && (edges.size() >= expected_edges.size()
                                 || expected_edges[edges.size()].name != name
                                 || expected_edges[edges.size()].fingerprint != hash
+                                || expected_edges[edges.size()].fragment != private_fragment
                                 || expected_edges[edges.size()].exported != reexport))
                                 fatal(loc, "stale precompiled module '{}': rebuild after changing '{}'", expected_module, name);
-                            edges.push_back({name, hash, reexport, {}});
+                            edges.push_back({name, hash, reexport, {}, private_fragment});
                             if (opt.header_unit) {
                                 append(edges.back().before, header_cursor, start);
                                 header_cursor = i;
@@ -712,9 +805,10 @@ struct NativeModules {
                 }
                 if (exp && (!interface || private_fragment || exported))
                     fatal(ts[start].loc(), "invalid export outside the module interface");
+                if (exp && unnamed) fatal(ts[start].loc(), "cannot export from an unnamed namespace");
                 if (exp && tok(i) == Tok::LBrace) {
                     usize next = close(i);
-                    self(self, i+1, next-1, true, false);
+                    self(self, i+1, next-1, true, false, false);
                     i = next;
                     continue;
                 }
@@ -725,7 +819,7 @@ struct NativeModules {
                 usize begin = i, body = 0;
                 bool ns = tok(i) == Tok::KwNamespace || (tok(i) == Tok::KwInline && tok(i+1) == Tok::KwNamespace)
                        || (tok(i) == Tok::KwExtern && tok(i+1) == Tok::StrLit && tok(i+2) == Tok::LBrace);
-                bool qualified = false, tu_local = false;
+                bool qualified = false, tu_local = unnamed;
                 bool keep = tok(i) == Tok::KwTemplate, function = false, assigned = false;
                 bool visible = exported || exp;
                 bool global = fragment && owner.empty();
@@ -745,10 +839,17 @@ struct NativeModules {
                     if (!opens(k)) { ++i; continue; }
                     usize next = close(i);
                     if (k == Tok::LBrace && ns) {
+                        usize head = begin + usize(tok(begin) == Tok::KwInline);
+                        bool anonymous = tok(head) == Tok::KwNamespace && head + 1 == i;
+                        if (visible && anonymous) fatal(ts[head].loc(), "cannot export an unnamed namespace");
                         out.insert(out.end(), ts.begin()+begin, ts.begin()+i+1);
                         usize a = prefix.size(), h = suffix.size();
                         if (record) append(prefix, begin, i+1), suffix += "} ";
-                        self(self, i+1, next-1, visible, false);
+                        // Empty namespaces can be exported, aliased or named
+                        // by a using-directive and later extended in the importer.
+                        if (record && tok(head) == Tok::KwNamespace && !anonymous && i + 2 == next)
+                            fragments.push_back({visible, global, tu_local, false, prefix + suffix});
+                        self(self, i+1, next-1, visible, false, unnamed || anonymous);
                         prefix.resize(a);
                         suffix.resize(h);
                         out.push_back(ts[next-1]);
@@ -767,7 +868,8 @@ struct NativeModules {
                 if (opt.header_unit && body && !keep && !tu_local)
                     fatal(ts[begin].loc(), "non-inline function definition in a header unit is unsupported");
                 out.insert(out.end(), ts.begin()+begin, ts.begin()+i);
-                if (!owner.empty() && !visible && !tu_local) note_unexported(ts, begin, i);
+                if (!owner.empty() && !visible) note_unexported(ts, begin, i);
+                if (exp) explicit_exports.insert(u64(ts[begin].line) << 32 | ts[begin].col);
                 if (!record || word(begin) == "static_assert") continue;
                 // Deduction and constant evaluation can still need declarations
                 // of TU-local helpers, even in another unit of the same module.
@@ -787,7 +889,7 @@ struct NativeModules {
                 dest += suffix;
             }
         };
-        declarations(declarations, base, ts.size(), false, true);
+        declarations(declarations, base, ts.size(), false, true, false);
         if (opt.pcm_input && (owner != expected_module || (!interface && !partition) || edges.size() != expected_edges.size()))
             fatal("precompiled module declaration does not match its interface");
         // Wrap once after all explicit imports are known. A later direct

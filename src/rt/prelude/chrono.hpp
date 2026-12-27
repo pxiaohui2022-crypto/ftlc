@@ -365,14 +365,14 @@ template <class D> using local_time = time_point<local_t, D>;
 typedef local_time<seconds> local_seconds;
 typedef local_time<days> local_days;
 inline steady_clock::time_point steady_clock::now() noexcept {
-  long ts[2];
-  __ftl_clock_gettime(1, ts);
-  return time_point(nanoseconds(ts[0] * 1000000000 + ts[1]));
+  timespec ts{};
+  clock_gettime(1, &ts);
+  return time_point(nanoseconds(ts.tv_sec * 1000000000 + ts.tv_nsec));
 }
 inline system_clock::time_point system_clock::now() noexcept {
-  long ts[2];
-  __ftl_clock_gettime(0, ts);
-  return time_point(nanoseconds(ts[0] * 1000000000 + ts[1]));
+  timespec ts{};
+  clock_gettime(0, &ts);
+  return time_point(nanoseconds(ts.tv_sec * 1000000000 + ts.tv_nsec));
 }
 inline file_clock::time_point file_clock::now() noexcept { return time_point(system_clock::now().__d); }
 inline long system_clock::to_time_t(const time_point& t) noexcept { return t.__d.count() / 1000000000; }

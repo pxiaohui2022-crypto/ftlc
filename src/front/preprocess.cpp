@@ -2571,14 +2571,19 @@ struct Preprocessor {
     // A combined loop still has a SIMD constituent in -fopenmp-simd
     // mode. Strip only whole, balanced clauses belonging to other constructs.
     Vec<Token> simd_constituent(const Vec<Token>& tokens) {
-        if (!tokens.empty() && spell(tokens[0]) == "scan") return tokens;
+        if (!tokens.empty() && (spell(tokens[0]) == "scan" || spell(tokens[0]) == "tile"
+                               || spell(tokens[0]) == "unroll")) return tokens;
         if (tokens.size() >= 2 && spell(tokens[0]) == "declare" && spell(tokens[1]) == "reduction")
             return tokens;
         usize k = 0;
         while (k < tokens.size() && tokens[k].kind == Tok::Ident
                && (spell(tokens[k]) == "target" || spell(tokens[k]) == "teams" || spell(tokens[k]) == "distribute"
                    || spell(tokens[k]) == "parallel")) ++k;
-        if (k < tokens.size() && spell(tokens[k]) == "for") ++k;
+        if (k < tokens.size() && (spell(tokens[k]) == "masked" || spell(tokens[k]) == "master")) {
+            ++k;
+            if (k >= tokens.size() || spell(tokens[k]) != "taskloop") return {};
+        }
+        if (k < tokens.size() && (spell(tokens[k]) == "for" || spell(tokens[k]) == "taskloop")) ++k;
         if (k >= tokens.size() || spell(tokens[k]) != "simd") return {};
         if (!k) return tokens;
         Vec<Token> kept{tokens[k++]};
@@ -2610,7 +2615,8 @@ struct Preprocessor {
             return;
         }
         Vec<Token> expanded = expanded_attribute ? clause : expand_tokens(clause);
-        if (lex_options.omp_simd_only) {
+        bool declare_simd = expanded.size() >= 2 && spell(expanded[0]) == "declare" && spell(expanded[1]) == "simd";
+        if (lex_options.omp_simd_only && !declare_simd) {
             expanded = simd_constituent(expanded);
             if (expanded.empty()) return;
         }
@@ -2621,6 +2627,16 @@ struct Preprocessor {
             return;
         }
         at.kind = Tok::Ident;
+        if (declare_simd) {
+            // Keep the directive with its function declaration until semantic
+            // analysis can bind the clause names to this overload's parameters.
+            at.sym = interner().intern("__ftl.omp.declare.simd");
+            dst->push_back(at);
+            dst->insert(dst->end(), expanded.begin()+2, expanded.end());
+            at.sym = interner().intern("__ftl.omp.declare.end");
+            dst->push_back(at);
+            return;
+        }
         at.sym = interner().intern("__ftl.omp.begin");
         dst->push_back(at);
         dst->insert(dst->end(), expanded.begin(), expanded.end());

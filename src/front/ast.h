@@ -72,6 +72,7 @@ struct Type {
     bool is_float() const { return kind == TypeKind::Double || kind == TypeKind::Float; }
     bool is_arith() const { return kind >= TypeKind::Bool && kind <= TypeKind::Double; }
     bool is_ptr() const { return kind == TypeKind::Ptr; }
+    bool native_pmf() const { return kind == TypeKind::Ptr && mem_of && size == 16; }
     [[gnu::always_inline]] bool is_scalar() const { return is_arith() || is_ptr(); }
     template <class Self> Self* elem(this Self& self) {
         Self* t = &self;
@@ -94,7 +95,7 @@ struct Type {
     }
     bool bit_unsigned() const { return is_unsigned() || enum_uns; }
     bool is_aggregate() const {
-        return kind == TypeKind::Struct || kind == TypeKind::Array;
+        return kind == TypeKind::Struct || kind == TypeKind::Array || native_pmf();
     }
     bool is_owning() const { return is_string() || is_vector(); }
     bool empty_class() const;
@@ -122,7 +123,8 @@ inline bool native_callback_type(const Type* f) {
     while (!pending.empty()) {
         const Type* sig = pending.back();
         pending.pop_back();
-        if (sig->variadic || sig->noproto || sig->mem_of || (sig->base->kind != TypeKind::Void && !scalar(sig->base))
+        if (sig->variadic || (sig->noproto && !sig->params.empty()) || sig->mem_of
+            || (sig->base->kind != TypeKind::Void && !scalar(sig->base))
             || !std::all_of(sig->params.begin(), sig->params.end(), scalar)) return false;
     }
     return true;
@@ -498,6 +500,8 @@ struct Var {
         i32 string_index;
         Var* target = nullptr;
         i64 addend = 0;
+        // Constant-evaluation provenance, never part of the target address.
+        u64 member_path = 0;
     };
     Vec<Reloc> relocs;
 };
@@ -559,6 +563,7 @@ struct Expr {
         Expr* c = nullptr;
         Stmt* stmt;
         Vec<Expr*>* list;
+        Var* pmf_image;  // Int: backing pair, distinct from a folded lvalue's var.
     };
     union {
         Var* var = nullptr;
@@ -614,6 +619,7 @@ struct Stmt {
     bool is_default = false;
     i8 likely = 0;
     u8 unroll = 0;
+    u8 simd_call_lanes = 0;
     SrcLoc loc;
     Expr* expr = nullptr;
     Stmt* init = nullptr;
@@ -652,6 +658,19 @@ static_assert(sizeof(Stmt) == (sizeof(void*) == 8 ? 56 : 40));
 struct LazyBody;
 
 using ParamCv = SmallVec<u8, 8>;
+struct OmpSimdDecl {
+    struct Param {
+        char kind = 'v';
+        i64 step = 1;
+        int stride = -1;
+        u32 align = 0;
+    };
+    Vec<Param> params;
+    u32 length = 0;
+    char branch = 0;
+    SrcLoc loc;
+    OmpSimdDecl* next = nullptr;
+};
 struct Func {
     u32 name;
     u32 ns = 0;
@@ -721,6 +740,7 @@ struct Func {
     bool dispatcher = false;
     bool fp_thunk = false;
     bool native_indirect = false;
+    bool native_member_dispatch = false;
     bool native_variadic = false;
     bool native_cleanup = false;
     bool native_tls_import = false;
@@ -755,6 +775,9 @@ struct Func {
     Vec<Var*> locals;
     struct SimdSum { Stmt* loop; Var* var; SimdSum* next; Expr* guard; bool narrow; };
     SimdSum* simd_sums = nullptr;
+    struct ConditionalLast { Var* item; Var* written; ConditionalLast* next; };
+    ConditionalLast* conditional_last = nullptr;
+    OmpSimdDecl* declare_simd = nullptr;
     Vec<u32> pack_syms;
     ParamCv param_cv;
     Vec<u32> defaults;
@@ -786,7 +809,7 @@ struct Program {
     Vec<Pair<Func*, Var*>> weak_addrs;
     Func* native_init = nullptr;
     Func* native_tls_init = nullptr;
-    Vec<String> native_tls_names;
+    Vec<Pair<String, bool>> native_tls_names; // _ZTH alias and weak binding
     Vec<Pair<Func*, Var*>> native_workers;
     Vec<Pair<Func*, Var*>> native_callbacks;
     Vec<Pair<Var*, u32>> section_vars;
@@ -821,8 +844,10 @@ struct Program {
     Vec<Func*> roots;
     UnorderedMap<const Func*, Array<u32, 3>> host_names;
     UnorderedMap<const Func*, String> native_cxx_names;
+    UnorderedSet<const Func*> native_weak_instances;
     UnorderedMap<const Func*, String> native_cxx_base_names;
     UnorderedMap<const Var*, String> native_data;
+    UnorderedSet<const Var*> native_weak_data;
     Func* native_resume = nullptr;
 
     Var* exc_active = nullptr;
@@ -850,15 +875,49 @@ String ubsan_type_name(const Type* t, bool cxx);
 bool obj_vol(const Expr* e);
 bool points_to_vol(const Expr* p);
 bool trivially_copyable(Type* t);
+// Keep the runtime selected for native code and the worker call graph in
+// sync. Host-allocated memory, random streams, process environment and
+// exit handlers must be shared with the surrounding executable and DSOs.
+inline bool native_host_libc(const Func* f) {
+    StringView name = interner().name(f->name);
+    return f->c_runtime && !f->user_def && !f->ns && !f->method
+        && (name == "malloc" || name == "calloc" || name == "realloc" || name == "free"
+            || name == "aligned_alloc" || name == "posix_memalign" || name == "malloc_usable_size"
+            || name == "rand" || name == "srand" || name == "rand_r" || name == "random" || name == "srandom"
+            || name == "drand48" || name == "lrand48" || name == "srand48" || name == "mrand48"
+            || name == "getenv" || name == "setenv" || name == "unsetenv" || name == "putenv"
+            || name == "exit" || name == "_Exit" || name == "_exit" || name == "abort"
+            || name == "time" || name == "difftime" || name == "clock" || name == "clock_gettime"
+            || name == "usleep" || name == "sleep" || name == "nanosleep"
+            || name == "puts" || name == "putchar" || name == "strlen" || name == "strcmp" || name == "strncmp" || name == "strcpy"
+            || name == "strncpy" || name == "strcat" || name == "strncat" || name == "strchr"
+            || name == "strrchr" || name == "strstr" || name == "strspn" || name == "strcspn"
+            || name == "strcasecmp" || name == "strncasecmp" || name == "strdup" || name == "strndup"
+            || name == "isspace" || name == "isdigit" || name == "isxdigit" || name == "isalnum"
+            || name == "ispunct" || name == "iscntrl" || name == "isblank" || name == "isalpha"
+            || name == "isupper" || name == "islower" || name == "isprint" || name == "isgraph"
+            || name == "toupper" || name == "tolower" || name == "atoi" || name == "atol" || name == "atoll"
+            || name == "atof" || name == "strtod" || name == "strtol" || name == "strtoul"
+            || name == "strpbrk" || name == "labs" || name == "llabs");
+}
+
 bool native_aggregate_type(Type* t);
 bool native_owned_type(Type* t);
 
-// A prelude method on a GNU container can enter the host allocator or
+// A prelude method on a private or GNU container can enter the host allocator or
 // throw a standard exception. Its caller needs the same unwind edge as
 // for an ordinary external function, even though the method is private.
 inline bool native_throwing_call(const Func* f) {
     if (f->strict_noexcept || (f->compiler_helper && !f->native_indirect)) return false;
-    return !f->runtime || f->native_comparator || (f->cls && !f->is_noexcept && native_owned_type(f->cls));
+    if (!f->runtime || f->native_comparator) return true;
+    if (f->is_noexcept) return false;
+    if (f->cls) return native_owned_type(f->cls) || (f->cls->sd && f->cls->sd->tmpl && f->cls->sd->dtor);
+    if (!f->user_def && interner().name(f->name) == "__ftl_str_len_check") return true;
+    if (f->c_runtime && !f->user_def && !f->ns) {
+        StringView n = interner().name(f->name);
+        return n.starts_with("__ftl_vec") || n.starts_with("__ftl_str_") || n.starts_with("__ftl_alloc");
+    }
+    return false;
 }
 
 }

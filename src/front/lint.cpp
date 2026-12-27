@@ -67,6 +67,9 @@ void Parser::check_enum_conv(Expr* e, Type* to) {
 
 void Parser::enum_direct_list(Type* ty, Expr* init) {
     Type* t = Types::unqual(ty);
+    // Reflection values use an internal enum representation, but cannot
+    // be constructed from an integer as a fixed underlying enum can.
+    if (t == meta_info_) return;
     if (!enum_is(t, &EnumDef::fixed) || init->kind != ExprKind::InitList || init->args().size() != 1) return;
     Expr*& v = init->args()[0];
     if (v->kind == ExprKind::InitList || !v->ty->is_integer() || scoped_enum(Types::unqual(v->ty))) return;
@@ -78,6 +81,7 @@ void Parser::enum_direct_list(Type* ty, Expr* init) {
 
 Expr* Parser::scalar_list_cast(Type* ty, Expr* list, SrcLoc loc) {
     if (list->args().size() > 1 && ty->is_scalar()) fatal(loc, "scalar initializer must have one element");
+    if (list->args().empty() && Types::unqual(ty) == meta_info_) return int_lit(0, meta_info_, loc);
     if (list->args().empty()) return explicit_cast(int_lit(0, int_type, loc), ty);
     Expr* x = list->args()[0];
     if (ty->kind == TypeKind::Ref && ty->base->is_scalar())

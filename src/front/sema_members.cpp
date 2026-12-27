@@ -29,6 +29,8 @@ void Parser::note_reflected_declaration(u32 sym, EntryKind kind, void* p, i64 va
         m.variable = static_cast<Var*>(p);
         m.index = cur_ns_;
         if (decl_internal_) meta_internal_.insert(m.variable);
+        if (user_extern_c_) meta_c_linkage_.insert(m.variable);
+        meta_object_scopes_.try_emplace(m.variable, nullptr);
     } else if (kind == EntryKind::Func) {
         m = reflected_function(static_cast<Func*>(p));
     } else if (kind == EntryKind::Template) {
@@ -105,7 +107,7 @@ Type* Parser::entity_class(MetaEntity m) {
         return it == meta_alias_owners_.end() ? nullptr : it->second;
     }
     if (m.owner->is_struct() && m.owner->sd) return m.owner->sd->outer;
-    if (const auto* d = enum_def(m.owner)) return d->cls;
+    if (const auto* d = enum_def(Types::unqual(m.owner))) return d->cls;
     return nullptr;
 }
 
@@ -145,9 +147,9 @@ Expr* Parser::evaluate_access_query(StringView name, i64 context, i64 via, SrcLo
         MetaEntity item = meta_entities_[usize(via - 1)];
         Type* c = item.owner;
         if (item.kind != MetaKind::Type || !c->is_struct() || !c->sd || c->sd->is_union)
-            fatal(loc, "expected a class as the designating type");
+            return meta_failure(loc, "expected a class as the designating type");
         complete_grown(c);
-        if (!c->sd->complete) fatal(loc, "incomplete designating class");
+        if (!c->sd->complete) return meta_failure(loc, "incomplete designating class");
     }
     ctx.designator = via;
     meta_contexts_.push_back(std::move(ctx));
@@ -156,6 +158,11 @@ Expr* Parser::evaluate_access_query(StringView name, i64 context, i64 via, SrcLo
 
 u8 Parser::entity_access(MetaEntity m, i64 context, bool* accessible) {
     if (accessible) *accessible = true;
+    if (m.kind == MetaKind::Type && !m.index && m.owner->is_struct() && m.owner->sd && m.owner->sd->outer) {
+        StructDef* sd = m.owner->sd;
+        TemplateDef* td = sd->spec_of ? sd->spec_of : sd->tmpl;
+        if (td && td->owner) return entity_access({MetaKind::Template, void_type, 0, td}, context, accessible);
+    }
     Type* cls = entity_class(m);
     if (!cls || !cls->is_struct() || !cls->sd) return 4;
     StructDef* sd = cls->sd;
@@ -252,11 +259,37 @@ void Parser::reflect_specials(Type* cls) {
         add(S_assign, true, true);
     }
     if (!dtor) add(S_dtor, false);
+    // [class.compare.default] An in-class defaulted spaceship also declares
+    // an equality operator unless an equality operator was declared. Keep
+    // this declaration separate from the overload machinery, which already
+    // synthesizes equality calls when needed.
+    if (sd->default_cmp != 2 || sd->default_eq || sd->no_implicit_eq) return;
+    u32 eq = interner().intern("operator==");
+    if (!methods_named(sd, eq).empty() || !member_templates_named(sd, eq).empty()
+        || contains(befrienders_[eq], sd)) return;
+    for (const auto& member : meta_members_[sd])
+        if (member.kind == MetaKind::Function && member.function->method == eq) return;
+    for (Func* cmp : methods_named(sd, interner().intern("operator<=>"))) {
+        if (cmp->default_cmp_fn != 2) continue;
+        Func* f = arena().make<Func>(*cmp);
+        f->name = f->method = eq;
+        f->ty = arena().make<Type>(*cmp->ty);
+        f->ty->base = bool_type;
+        f->ty->ptr_cache = f->ty->unq = f->ty->quals = nullptr;
+        f->default_cmp_fn = 1;
+        f->default_cmp_ok = 0;
+        f->implicit = true;
+        f->body = nullptr;
+        meta_implicit_.insert(f);
+        meta_members_[sd].push_back(reflected_function(f));
+    }
 }
 
 bool Parser::entity_deleted(Func* f) {
     if (deleted_specs_.contains(f) || meta_deleted_.contains(f)) return true;
     if (!f->defaulted || !f->cls) return false;
+    if (f->default_cmp_fn) return defaulted_cmp_deleted(f, f->loc);
+    if (f->method == S_dtor) return f->cls->sd->dtor_hidden && !f->access;
     SpecialMember k = special_member_kind(f->cls->sd, f);
     if (k != SpecialMember::None)
         return implicit_special_deleted(f->cls->sd, f->is_ctor,
@@ -266,6 +299,7 @@ bool Parser::entity_deleted(Func* f) {
 
 bool Parser::entity_noexcept(Func* f) {
     settle_nx(f);
+    if (f->default_cmp_fn && !f->noexcept_false) defaulted_cmp_deleted(f, f->loc);
     if (!f->defaulted || !f->cls || f->noexcept_false || f->is_noexcept) return f->is_noexcept;
     SpecialMember k = special_member_kind(f->cls->sd, f);
     if (f->is_ctor)
@@ -276,6 +310,28 @@ bool Parser::entity_noexcept(Func* f) {
 
 Expr* Parser::member_query(StringView name, MetaEntity m, i64 access, SrcLoc loc) {
     auto pred = [&](bool v) { return int_lit(v, bool_type, loc); };
+    if (m.kind == MetaKind::Object && (name == "is_namespace_member" || name == "is_class_member"
+        || name == "is_static_member" || name == "is_public" || name == "is_protected" || name == "is_private"
+        || name == "is_accessible")) {
+        auto it = meta_object_scopes_.find(m.variable);
+        if (name == "is_namespace_member") return pred(it != meta_object_scopes_.end() && !it->second);
+        if (it == meta_object_scopes_.end() || !it->second) return pred(name == "is_accessible");
+        MetaEntity member{MetaKind::Variable, it->second};
+        member.variable = m.variable;
+        return member_query(name, member, access, loc);
+    }
+    // An unscoped enumerator belongs to its enclosing class or namespace.
+    // Its reflected parent, however, is always the enumeration itself.
+    if (m.kind == MetaKind::Enumerator && !scoped_enum(m.owner)
+        && (name == "is_class_member" || name == "is_namespace_member" || name == "is_accessible"
+            || name == "is_public" || name == "is_protected" || name == "is_private"))
+        return member_query(name, {MetaKind::Type, m.owner}, access, loc);
+    if (name == "has_parent" || name == "parent_of") {
+        bool c = (m.kind == MetaKind::Function && m.function->extern_c)
+            || (m.kind == MetaKind::Variable && meta_c_linkage_.contains(m.variable));
+        if (c && name == "parent_of") return meta_failure(loc, "a declaration with C language linkage has no reflected parent");
+        if (c) return pred(false);
+    }
     if (name == "is_namespace_alias") return pred(m.kind == MetaKind::Namespace && m.value);
     if (m.kind == MetaKind::Type && (name == "is_namespace_member" || name == "parent_of")) {
         Func* enclosing = nullptr;
@@ -283,7 +339,7 @@ Expr* Parser::member_query(StringView name, MetaEntity m, i64 access, SrcLoc loc
             if (auto it = meta_local_aliases_.find(m.index); it != meta_local_aliases_.end()) enclosing = it->second;
         } else if (m.owner->is_struct() && m.owner->sd && !m.owner->sd->outer)
             enclosing = m.owner->sd->local_fn;
-        else if (const auto* d = enum_def(m.owner)) enclosing = d->local_fn;
+        else if (const auto* d = enum_def(Types::unqual(m.owner))) enclosing = d->local_fn;
         if (enclosing) return name == "is_namespace_member" ? pred(false) : reflect_entity(reflected_function(enclosing), loc);
     }
     if (m.kind == MetaKind::Namespace && m.value) {
@@ -296,12 +352,12 @@ Expr* Parser::member_query(StringView name, MetaEntity m, i64 access, SrcLoc loc
         MetaBitField field = meta_unnamed_[m.index];
         if (name == "is_bit_field" || name == "has_parent") return pred(true);
         if (name == "has_identifier") return pred(false);
-        if (name == "identifier_of") fatal(loc, "unnamed bit-field has no identifier");
+        if (name == "identifier_of") return meta_failure(loc, "unnamed bit-field has no identifier");
         if (name == "type_of") return reflect_entity({MetaKind::Type, field.type}, loc);
         if (name == "parent_of") return reflect_entity({MetaKind::Type, m.owner}, loc);
         if (name == "offset_of") return int_lit(i64(field.bit), long_type, loc);
         if (name == "bit_size_of") return int_lit(field.width, ulong_type, loc);
-        if (name == "size_of" || name == "alignment_of") fatal(loc, "bit-field has no byte size or alignment");
+        if (name == "size_of" || name == "alignment_of") return meta_failure(loc, "bit-field has no byte size or alignment");
     }
     if (name == "has_linkage" || name == "has_internal_linkage" || name == "has_external_linkage"
         || name == "has_c_language_linkage" || name == "has_module_linkage") {
@@ -312,17 +368,18 @@ Expr* Parser::member_query(StringView name, MetaEntity m, i64 access, SrcLoc loc
             linked = true;
             ns = m.index;
             internal = meta_internal_.contains(m.variable);
-            c = !cls && extern_c_vars_.contains(m.variable->name);
+            c = !cls && meta_c_linkage_.contains(m.variable);
         } else if (m.kind == MetaKind::Function) {
             linked = true;
             ns = m.function->ns;
             internal = m.function->attrs & FnAttr::Internal;
             c = m.function->extern_c;
         } else if (m.kind == MetaKind::Type && !m.index) {
-            if (m.owner->is_struct() && m.owner->sd) cls = m.owner;
-            else if (const auto* d = enum_def(m.owner)) linked = !d->anon && !d->local, ns = d->ns;
+            if (m.owner->is_struct() && m.owner->sd) cls = Types::unqual(m.owner);
+            else if (const auto* d = enum_def(Types::unqual(m.owner)))
+                linked = Types::unqual(m.owner) != meta_info_ && !d->anon && !d->local, ns = d->ns;
         } else if (m.kind == MetaKind::Template) linked = !m.tmpl->is_alias, ns = m.tmpl->ns;
-        else if (m.kind == MetaKind::Namespace && m.index && !m.value) linked = true, ns = m.index;
+        else if (m.kind == MetaKind::Namespace) linked = true, ns = m.index;
         if (cls && m.kind != MetaKind::Member && m.kind != MetaKind::Base && m.kind != MetaKind::UnnamedBitField
             && !(m.kind == MetaKind::Type && m.index)) {
             linked = !cls->sd->local_class && !cls->sd->is_closure;
@@ -360,7 +417,8 @@ Expr* Parser::member_query(StringView name, MetaEntity m, i64 access, SrcLoc loc
                     || (m.kind == MetaKind::Namespace && m.index) || m.kind == MetaKind::Template);
     }
     if (name == "is_static_member") return pred(entity_class(m) && (m.kind == MetaKind::Variable
-        || (m.kind == MetaKind::Function && m.function->is_static && !m.function->xobj)));
+        || (m.kind == MetaKind::Function && m.function->is_static && !m.function->xobj)
+        || (m.kind == MetaKind::Template && (m.tmpl->is_var || (m.tmpl->is_static && !m.tmpl->xobj)))));
     if (name == "is_public" || name == "is_protected" || name == "is_private")
         return pred(entity_access(m, 0) == (name == "is_public" ? 0 : name == "is_protected" ? 1 : 2));
     if (name == "parent_of" && (m.kind == MetaKind::Template || (m.kind == MetaKind::Type && m.index)))
@@ -381,14 +439,15 @@ Expr* Parser::member_query(StringView name, MetaEntity m, i64 access, SrcLoc loc
     };
     if (name == "is_accessible") return pred(visible(m));
     if (all && m.kind == MetaKind::Namespace) {
-        if (m.index == usize(qual_std)) fatal(loc, "standard namespace declarations are unavailable");
+        if (m.index == usize(qual_std) || (meta_sym_ && m.index == usize(meta_namespace_.value)))
+            fatal(loc, "standard namespace declarations are unavailable");
         return namespace_members(u32(m.index), loc);
     }
     Type* cls = Types::unqual(m.owner);
-    if (m.kind != MetaKind::Type || !cls->is_struct()) fatal(loc, "'{}' requires a class", name);
+    if (m.kind != MetaKind::Type || !cls->is_struct()) return meta_failure(loc, "'{}' requires a class", name);
     complete_grown(cls);
     StructDef* sd = cls->sd;
-    if (!sd || !sd->complete) fatal(loc, "'{}' requires a complete class", name);
+    if (!sd || !sd->complete) return meta_failure(loc, "'{}' requires a complete class", name);
     Vec<Expr*> result;
     if (parts || has_parts || has_bases) {
         for (usize i = 0; i < sd->bases.size(); ++i) {

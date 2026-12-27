@@ -17,8 +17,7 @@ Expr* Parser::reflect_concept_name(int ns, usize last, SrcLoc loc) {
 }
 
 Expr* Parser::meta_string_literal(SrcLoc loc) {
-    if (!contains(lx_.includes, "meta")) fatal(loc, "std::is_string_literal requires <meta>");
-    pos_ += 3;
+    if (!has_meta_header(loc)) fatal(loc, "std::is_string_literal requires <meta>");
     expect(Tok::LParen);
     Expr* arg = rvalue(assignment());
     expect(Tok::RParen);
@@ -45,6 +44,16 @@ Type* Parser::meta_text_type(bool utf8, SrcLoc loc) {
     return view;
 }
 
+StringView Parser::meta_builtin_type_name(Type* t) const {
+    if (t == meta_info_) return "info";
+    if (t == meta_access_) return "access_context";
+    if (t == meta_options_type_) return "data_member_options";
+    if (t == meta_operators_) return "operators";
+    if (t == meta_offset_) return "member_offset";
+    if (t == meta_exception_) return "exception";
+    return {};
+}
+
 SrcLoc Parser::meta_name_site(u32 sym, usize from, usize to) {
     if (from >= toks_.size()) return {};
     StringView name = sym ? last_name(interner().name(sym)) : StringView();
@@ -59,8 +68,12 @@ SrcLoc Parser::meta_name_site(u32 sym, usize from, usize to) {
 SrcLoc Parser::meta_entity_site(MetaEntity m) {
     switch (m.kind) {
         case MetaKind::Type:
+            if (m.tmpl && m.tmpl->is_alias) return meta_entity_site({MetaKind::Template, void_type, 0, m.tmpl});
             if (m.index) return meta_alias_sites_[m.index];
             if (!m.owner->is_struct() && !m.owner->is_enum) return {};
+            if (m.owner->is_struct() && m.owner->sd && m.owner->sd->tmpl
+                && !meta_type_sites_[Types::unqual(m.owner)].name.line)
+                return meta_entity_site({MetaKind::Template, void_type, 0, m.owner->sd->tmpl});
             return meta_type_sites_[Types::unqual(m.owner)].name;
         case MetaKind::Enumerator:
         case MetaKind::Member:
@@ -75,15 +88,20 @@ SrcLoc Parser::meta_entity_site(MetaEntity m) {
             return m.index && m.index < nss_.size() ? nss_[m.index].loc : SrcLoc{};
         case MetaKind::Function: {
             if (m.function->implicit && m.function->cls) return meta_type_sites_[m.function->cls].name;
+            if (!m.function->cls && m.function->def_loc.line) return m.function->def_loc;
             SrcLoc site = meta_function_sites_[m.function].name;
             return site.line ? site : m.function->loc;
         }
         case MetaKind::Parameter: {
+            if (m.function->def_loc.line)
+                if (Var* v = reflected_parameter(m.function, m.index); v && v->loc.line) return v->loc;
             const auto& params = meta_function_sites_[m.function].members;
             return m.index < params.size() ? params[m.index] : SrcLoc{};
         }
         case MetaKind::Template:
             if (!m.tmpl->pos || m.tmpl->runtime) return {};
+            if (m.tmpl->is_alias && m.tmpl->pos >= 2 && m.tmpl->pos < toks_.size()
+                && toks_[m.tmpl->pos - 1].kind == Tok::Assign) return toks_[m.tmpl->pos - 2].loc();
             return meta_name_site(m.tmpl->name, m.tmpl->pos, m.tmpl->body_pos ? m.tmpl->body_pos : toks_.size());
         case MetaKind::Variable:
         case MetaKind::StructuredBinding: return m.variable->loc;
@@ -181,10 +199,22 @@ String Parser::meta_display(i64 id, SrcLoc loc) {
     // Diagnostic aliases depend on the most recent token at the use site.
     // Reflection names instead come from the represented declaration.
     Override canonical(alias_ok_, false);
-    auto prefix = [&](usize ns) { return ns == usize(qual_std) ? String("std::") : ns_prefix(u32(ns)); };
+    auto prefix = [&](usize ns) {
+        if (meta_sym_ && ns == usize(meta_namespace_.value)) return String("std::meta::");
+        return ns == usize(qual_std) ? String("std::") : ns_prefix(u32(ns));
+    };
     switch (m.kind) {
         case MetaKind::Type: {
-            String spelling = Types::gxx_display(m.owner);
+            StringView builtin = meta_builtin_type_name(Types::unqual(m.owner));
+            String spelling;
+            if (!builtin.empty()) {
+                if (m.owner->cv & Type::cv_const) spelling += "const ";
+                if (m.owner->cv & Type::cv_volatile) spelling += "volatile ";
+                spelling += "std::meta::";
+                spelling += builtin;
+            } else if (m.owner->is_struct() && m.owner->sd && m.owner->sd->str_view && !m.owner->cv)
+                spelling = "std::basic_string_view<char>";
+            else spelling = Types::gxx_display(m.owner);
             if (!m.index) return spelling;
             auto [sym, ns] = meta_aliases_[m.index - 1];
             Type* cls = entity_class(m);

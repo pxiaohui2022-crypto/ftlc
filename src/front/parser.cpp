@@ -25,10 +25,16 @@ Program Parser::run() {
             && (defer_prelude_alias() || defer_prelude_function()))
             continue;
         lib_prefix_ = pos_ < user_start_;
+        if (lex_options.reflection && !lib_prefix_ && !meta_sym_ && has_meta_header(peek().loc()))
+            declare_meta_namespace();
         if (recoverable()) guarded_top_level();
         else top_level();
     }
     lib_prefix_ = false;
+    if (!native_missing_inlines_.empty()) {
+        auto [f, loc] = *native_missing_inlines_.begin();
+        fatal(loc, "inline function '{}' is not defined in this module unit", interner().name(f->name));
+    }
     if (debug_env().demand_all && lx_.lib_load) [[unlikely]] {
         Vec<u32> keys;
         library_demand_keys(lx_.lib_load, keys);
@@ -81,7 +87,18 @@ Program Parser::run() {
                 while (r->link) r = r->link;
                 if (!r->body) f->link = nullptr, r->link = f;
             }
-    if (user_malloc_ && runtime_func("__ftl_um_all"))
+    if (lex_options.native_object && runtime_func("__ftl_um_all")) {
+        // No standalone heap metadata precedes host allocations. The
+        // compiler's storage hooks must agree with the host free family.
+        for (auto [from, to] : {Pair<const char*, const char*>{"alloc", "alloc"}, {"node_take", "alloc"},
+                 {"node_alloc", "alloc"}, {"node_free", "node_free"}, {"alloc_aligned", "alloc_aligned"},
+                 {"vec_alloc", "vec_alloc"}, {"vec_assign_fill", "vec_assign_fill"}, {"str_eq_heap", "str_eq_heap"},
+                 {"cmp_bytes_long", "cmp_bytes_long"},
+                 {"vec_set_capacity", "vec_set_capacity"}, {"vec_set_capacity_slow", "vec_set_capacity"},
+                 {"str_usable_for", "str_capacity"}, {"vec_free", "vec_free"}, {"str_free", "str_free"}})
+            if (Func* f = runtime_func(String("__ftl_") + from); f && !f->link && !f->user_def)
+                f->link = rt(String("__ftl_um_") + to);
+    } else if (user_malloc_ && runtime_func("__ftl_um_all"))
         for (auto [from, to] : {Pair<const char*, const char*>{"alloc", "alloc"}, {"node_take", "alloc"},
                  {"node_alloc", "alloc"}, {"node_free", "node_free"}, {"", "calloc"}, {"alloc_exc", "alloc_exc"},
                  {"alloc_aligned", "alloc_aligned"}, {"aligned", "aligned"}, {"vec_set_capacity", "vec_set_capacity"},
@@ -160,6 +177,28 @@ Program Parser::run() {
     if (!lex_options.native_object) wrap_main_for_statics();
     if (Func* f = runtime_func(HookId::rt_tls_init); f && !f->body)
         f->body = mk_stmt(StmtKind::Block, {});
+    // A specialization may first be used by an importer. Wait until
+    // unreferenced lazy initializers have been removed before emitting
+    // its guard or exporting its (per-thread) entry point.
+    auto guard_templates = [&](Func* f) {
+        auto& init = f->body->list();
+        erase_if(init, [&](const Stmt* s) {
+            if (s->kind == StmtKind::Empty) return true;
+            auto it = native_template_inits_.find(s);
+            return it != native_template_inits_.end() && it->second->undefined;
+        });
+        if (native_template_inits_.empty()) return;
+        Override into(global_init_, f);
+        for (Stmt*& s : init)
+            if (auto it = native_template_inits_.find(s); it != native_template_inits_.end()) {
+                Var* g = it->second;
+                if (g->tls) prog_.native_tls_names.push_back({"_ZTH" + native_data_encoding(g), true});
+                Stmt* once = native_inline_guard(g, s->loc);
+                once->body->list().push_back(s);
+                s = once;
+            }
+    };
+    if (lex_options.native_object && tls_lazy_) guard_templates(tls_lazy_);
     if (lex_options.native_object && tls_lazy_ && tls_lazy_->body->list().size() > 1) {
         // One guarded entry per translation unit. External accessors may
         // call any alias repeatedly, including during another initializer.
@@ -171,7 +210,7 @@ Program Parser::run() {
         tls_lazy_->body = block_of({first}, loc);
         if (!prog_.native_tls_names.empty()) {
             prog_.native_tls_init = tls_lazy_;
-            tls_lazy_->name = interner().intern(prog_.native_tls_names.front());
+            tls_lazy_->name = interner().intern(prog_.native_tls_names.front().first);
             tls_lazy_->extern_c = true;
         } else tls_lazy_->attrs |= FnAttr::Internal;
         UnorderedSet<Func*> checked;
@@ -264,9 +303,13 @@ Program Parser::run() {
             fatal(loc, "--native-object: potentially throwing contract predicates are unsupported (call to '{}')",
                   interner().name(target->name));
     checked_calls.clear();
-    for (auto [worker, address] : prog_.native_workers)
+    for (auto [worker, address] : prog_.native_workers) {
+        // A throwing dependency shared by several workers needs a
+        // termination boundary on every independent entry point.
+        checked_calls.clear();
         if (Func* target = native_unwind_target(worker, true, checked_calls))
             fatal(worker->loc, "--native-object: call to '{}' may escape OpenMP worker", interner().name(target->name));
+    }
     // Constant evaluation uses the ordinary contract hooks. Only runtime
     // checks in native objects should reference the host diagnostic path.
     for (auto [check, host] : native_contracts_) check->list().swap(host->list());
@@ -276,17 +319,7 @@ Program Parser::run() {
         global_init_func();
     if (lex_options.native_object && global_init_) {
         auto& init = global_init_->body->list();
-        erase_if(init, [](const Stmt* s) { return s->kind == StmtKind::Empty; });
-        // A template specialization can first be needed in an importer.
-        // Wrap the surviving lazy initializers after the use pass, so that
-        // unreferenced members produce neither guards nor side effects.
-        if (!native_template_inits_.empty())
-            for (Stmt*& s : init)
-                if (auto it = native_template_inits_.find(s); it != native_template_inits_.end()) {
-                    Stmt* once = native_inline_guard(it->second, s->loc);
-                    once->body->list().push_back(s);
-                    s = once;
-                }
+        guard_templates(global_init_);
         auto entry = [](StringView m) { return interner().intern("_ZGI" + itanium_module(m, true)); };
         Override in_init(fn_, global_init_);
         if (parse_setup.native_module_inits) {
@@ -342,8 +375,20 @@ Program Parser::run() {
     prog_.vec_grow[1] = hook(HookId::rt_vec_grow);
     if (view_on_) prog_.view = build_view();
     prog_.fn_ids = first_func_id + i64(func_by_id_.size()) - 1;
+    finish_native_vtables();
     if (parse_setup.native_cxx && cxx())
         for (Func* f : prog_.funcs) {
+            if (auto it = native_instance_funcs_.find(f); it != native_instance_funcs_.end()) {
+                if (!it->second) f->body = nullptr;
+                else if (!f->body) fatal(f->loc, "explicit instantiation requires a definition");
+                if (it->second) prog_.native_weak_instances.insert(f);
+                f->lazy = nullptr;
+                continue;
+            }
+            if (prog_.native_weak_instances.contains(f)) {
+                if (f->body) f->lazy = nullptr;
+                continue;
+            }
             if (!native_explicit_funcs_.empty() && native_explicit_funcs_.contains(f)
                 && !f->declared_inline && f->constexpr_kind < 2) {
                 String symbol = native_template_scope(f, f->loc);
@@ -1210,10 +1255,13 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             String label;
             while (j < t.size() && t[j].kind == Tok::StrLit) label += lx.strings[t[j++].str];
             bool is_label = j < t.size() && t[j].kind == Tok::RParen;
-            const Token& prev = t[w - 1];
+            // GNU function labels follow the exception specification.
+            usize decl_end = w;
+            if (cxx && decl_end > from + 1 && t[decl_end - 1].kind == Tok::KwNoexcept) --decl_end;
+            const Token& prev = t[decl_end - 1];
             usize open = from;
             if (is_label && prev.kind == Tok::RParen) {
-                open = w - 1;
+                open = decl_end - 1;
                 for (int d = 0; open > from; --open) {
                     if (t[open].kind == Tok::RParen) ++d;
                     if (t[open].kind == Tok::LParen && --d == 0) break;
