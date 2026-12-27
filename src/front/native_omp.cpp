@@ -57,9 +57,12 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
         ++i;
         bool loop = word("for");
         if (loop) ++i;
-        bool scheduled = false, cyclic = false, team = false, reduce = false;
-        bool maximum = false, minimum = false;
-        Token nt{}, var{};
+        bool scheduled = false, cyclic = false, team = false, dynamic = false;
+        i64 chunk = 1;
+        enum Op { Add, BitOr, Maximum, Minimum };
+        struct Reduction { Token var; Op op; String type, result; };
+        Vec<Reduction> reductions;
+        Token nt{};
         Vec<Token> condition;
         while (!marker(i, end)) {
             if (word("num_threads") && !team) {
@@ -82,33 +85,42 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
                 scheduled = true;
                 ++i;
                 take(Tok::LParen);
-                if (!word("static")) fatal(loc, "only static OpenMP scheduling is supported");
+                dynamic = word("dynamic");
+                if (!dynamic && !word("static")) fatal(loc, "unsupported OpenMP schedule");
                 ++i;
                 if (kind() == Tok::Comma) {
                     ++i;
-                    if (take(Tok::IntLit).ival != 1) fatal(loc, "only OpenMP static chunk size 1 is supported");
-                    cyclic = true;
+                    chunk = take(Tok::IntLit).ival;
+                    if (chunk < 1 || (!dynamic && chunk != 1)) fatal(loc, "unsupported OpenMP chunk size");
+                    cyclic = !dynamic;
                 }
-            } else if (word("reduction") && !reduce) {
-                reduce = true;
+            } else if (word("reduction")) {
                 ++i;
                 take(Tok::LParen);
-                maximum = word("max");
-                minimum = word("min");
-                if (maximum || minimum) ++i;
-                else take(Tok::Plus);
+                Op op = word("max") ? Maximum : word("min") ? Minimum : kind() == Tok::Pipe ? BitOr : Add;
+                if (op == Add) take(Tok::Plus);
+                else ++i;
                 take(Tok::Colon);
-                var = take(Tok::Ident);
+                for (;;) {
+                    Token var = take(Tok::Ident);
+                    if (any_of(reductions, [&](const Reduction& r) { return r.var.sym == var.sym; }))
+                        fatal(loc, "repeated OpenMP reduction variable");
+                    String id = std::to_string(reductions.size());
+                    reductions.push_back({var, op, "__ftl_red_type" + id, "__ftl_result" + id});
+                    if (kind() != Tok::Comma) break;
+                    ++i;
+                }
             } else fatal(loc, "unsupported or repeated OpenMP clause");
             take(Tok::RParen);
         }
         ++i;
         emit("{");
-        if (reduce) {
-            emit("using __ftl_sum_type = decltype(");
-            out.push_back(var);
-            emit("); auto* __ftl_result = &");
-            out.push_back(var);
+        if (dynamic) emit("unsigned long long __ftl_cursor = 0;");
+        for (const auto& r : reductions) {
+            emit("using " + r.type + " = decltype(");
+            out.push_back(r.var);
+            emit("); auto* " + r.result + " = &");
+            out.push_back(r.var);
             emit(";");
         }
         Token index{};
@@ -134,7 +146,11 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
             if (take(Tok::Ident).sym != index.sym) fatal(loc, "expected the OpenMP loop index");
             bool inclusive = kind() == Tok::Le;
             take(inclusive ? Tok::Le : Tok::Lt);
-            Token hi = scalar();
+            Vec<Token> hi{scalar()};
+            while (kind() == Tok::Dot || kind() == Tok::Arrow) {
+                hi.push_back(in[i++]);
+                hi.push_back(take(Tok::Ident));
+            }
             take(Tok::Semi);
             bool prefix = kind() == Tok::PlusPlus;
             if (prefix) ++i;
@@ -144,7 +160,7 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
             emit("const __ftl_index __ftl_lo{");
             out.push_back(lo);
             emit("}; const __ftl_index __ftl_hi{");
-            out.push_back(hi);
+            out.insert(out.end(), hi.begin(), hi.end());
             emit("}; const unsigned long long __ftl_n = __ftl_hi");
             emit(inclusive ? ">=" : ">");
             emit("__ftl_lo ? (unsigned long long)__ftl_hi - (unsigned long long)__ftl_lo");
@@ -160,16 +176,30 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
         else emit("0");
         if (!condition.empty()) emit(": 1");
         emit(", [&]() {");
-        if (reduce) {
-            emit("__ftl_sum_type");
-            out.push_back(var);
-            if (maximum) emit("= std::numeric_limits<__ftl_sum_type>::lowest();");
-            else if (minimum) emit("= std::numeric_limits<__ftl_sum_type>::max();");
+        for (const auto& r : reductions) {
+            emit(r.type);
+            out.push_back(r.var);
+            if (r.op == Maximum) emit("= std::numeric_limits<" + r.type + ">::lowest();");
+            else if (r.op == Minimum) emit("= std::numeric_limits<" + r.type + ">::max();");
             else emit("{};");
         }
         if (loop) {
-            emit("unsigned long long __ftl_tid = omp_get_thread_num(), __ftl_nt = omp_get_num_threads();");
-            if (cyclic) {
+            if (!dynamic) emit("unsigned long long __ftl_tid = omp_get_thread_num(), __ftl_nt = omp_get_num_threads();");
+            if (dynamic) {
+                // Reserve each disjoint chunk under the runtime lock. Execute
+                // user code after releasing it, including the final short chunk.
+                emit("const unsigned long long __ftl_chunk = " + std::to_string(chunk) + ";");
+                emit(R"(
+for (;;) {
+    GOMP_atomic_start();
+    unsigned long long __ftl_b = __ftl_cursor;
+    unsigned long long __ftl_e = __ftl_n - __ftl_b > __ftl_chunk ? __ftl_b + __ftl_chunk : __ftl_n;
+    __ftl_cursor = __ftl_e;
+    GOMP_atomic_end();
+    if (__ftl_b == __ftl_e) break;
+    for (unsigned long long __ftl_i = __ftl_b; __ftl_i < __ftl_e; ++__ftl_i) {
+)");
+            } else if (cyclic) {
                 emit(R"(
 for (unsigned long long __ftl_i = __ftl_tid; __ftl_i < __ftl_n;
      __ftl_i = __ftl_n - __ftl_i > __ftl_nt ? __ftl_i + __ftl_nt : __ftl_n) {
@@ -186,26 +216,31 @@ for (unsigned long long __ftl_i = __ftl_b; __ftl_i < __ftl_e; ++__ftl_i) {
             out.push_back(index);
             emit("= (__ftl_index)(__ftl_lo + __ftl_i);");
         }
-        if (kind() != Tok::LBrace) fatal(loc, "expected a braced OpenMP body");
+        bool braced = kind() == Tok::LBrace;
+        if (!braced && (!loop || kind() != Tok::Ident)) fatal(loc, "expected an OpenMP block or simple loop body");
         int depth = 0;
         do {
             if (kind() == Tok::Eof || marker(i, begin) || word("return") || word("goto") || word("break")
                 || word("throw") || word("co_return"))
                 fatal(loc, "unsupported control flow or nested directive in OpenMP block");
+            if (!braced && (kind() == Tok::LBrace || kind() == Tok::RBrace)) fatal(loc, "expected a simple OpenMP loop body");
             depth += kind() == Tok::LBrace ? 1 : kind() == Tok::RBrace ? -1 : 0;
             out.push_back(in[i++]);
-        } while (depth);
+        } while (braced ? depth != 0 : out.back().kind != Tok::Semi);
         if (loop) emit("}");
-        if (reduce) {
+        if (dynamic) emit("}");
+        if (!reductions.empty()) {
             emit("GOMP_atomic_start();");
-            if (maximum || minimum) {
-                emit("if (");
-                out.push_back(var);
-                emit(maximum ? "> *__ftl_result)" : "< *__ftl_result)");
-                emit("*__ftl_result =");
-            } else emit("*__ftl_result +=");
-            out.push_back(var);
-            emit("; GOMP_atomic_end();");
+            for (const auto& r : reductions) {
+                if (r.op == Maximum || r.op == Minimum) {
+                    emit("if (");
+                    out.push_back(r.var);
+                    emit((r.op == Maximum ? "> *" : "< *") + r.result + ") *" + r.result + " =");
+                } else emit("*" + r.result + (r.op == Add ? " +=" : " |="));
+                out.push_back(r.var);
+                emit(";");
+            }
+            emit("GOMP_atomic_end();");
         }
         emit("}); }");
     }

@@ -108,10 +108,13 @@ int main() {
 ```
 
 The supported forms are braced parallel blocks and parallel for loops with a
-declared int or size_t index, integer literal or variable bounds representable
-by the index type, < or <=, and unit increment. Use static or static,1 scheduling.
-The clauses include if, num_threads (a positive integer or variable), and a single
-scalar reduction using +, min or max. Other variables are shared by reference.
+declared int or size_t index, literal or variable bounds representable by the index
+type, < or <=, and unit increment. Simple member upper bounds and single assignment
+loop bodies are also accepted. Use static, static with chunk size 1, or dynamic
+with an optional positive integer chunk size. Dynamic scheduling uses a shared
+cursor protected by a runtime lock. Clauses include if, num_threads (a positive
+integer or variable), and scalar reductions using +, |, min or max. Other variables
+are shared by reference.
 Nested directives, worksharing inside an existing team, offload, exceptions and
 nonlocal jumps are outside this subset. Use only well-formed structured blocks.
 There is no OpenMP conformance claim. A direct printf call with supported scalar

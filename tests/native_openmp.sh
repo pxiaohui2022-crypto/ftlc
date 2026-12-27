@@ -39,7 +39,22 @@ int main() {
     for (int i=0; i<37; ++i) { mx=std::max(mx, -40.+i); }
     #pragma omp parallel for reduction(min:mn)
     for (int i=0; i<37; ++i) { mn=std::min(mn, 40.-i); }
-    return mx != -4 || mn != 4;
+    if (mx != -4 || mn != 4) return 2;
+    struct Range { std::size_t rows; } r{1031};
+    int hits[1031];
+    #pragma omp parallel for schedule(static) if(r.rows > 32)
+    for (std::size_t i=0; i<r.rows; ++i) hits[i] = 0;
+    double a=1, b=3;
+    int mask=0;
+    #pragma omp parallel for schedule(dynamic, 256) reduction(+:a,b) reduction(|:mask)
+    for (std::size_t i=0; i<r.rows; ++i) {
+        ++hits[i];
+        a += i;
+        b += 2*i;
+        mask |= 1 << (i%8);
+    }
+    for (int x : hits) if (x != 1) return 3;
+    return a != 530966 || b != 1061933 || mask != 255;
 }
 EOF
 g++ -fopenmp -O3 parallel.cpp -o ref
@@ -50,7 +65,7 @@ for o in -O0 -O3; do
     ./run >actual
     cmp expected actual
 done
-for bad in 'parallel for schedule(dynamic)' 'parallel num_threads(0)' 'parallel private(x)' \
+for bad in 'parallel for schedule(guided)' 'parallel num_threads(0)' 'parallel private(x)' \
            'parallel reduction(*:x)' 'barrier' 'parallel for schedule(static,2)'; do
     printf 'int main(){int x=0;\n#pragma omp %s\nfor(int i=0;i<2;++i){++x;} return x;}\n' "$bad" >bad.cpp
     if "$c" --native-link -fopenmp bad.cpp -o bad 2>err; then exit 1; fi
