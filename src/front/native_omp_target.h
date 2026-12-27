@@ -749,9 +749,11 @@ for (__ftl_omp_u64 __ftl_dk = __ftl_rank; __ftl_dk < __ftl_ds;
 )");
         }
     }
-    void close(bool team_scope) {
+    void close(bool team_scope,bool initial_group) {
         if (distribute) emit("}");
         if (team_scope) emit("});");
+        if (initial_group)
+            emit("GOMP_taskgroup_end(); __ftl_omp_group_root=__ftl_parent_group; __ftl_omp_group_free(&__ftl_group);");
         if (teams) emit(nested ? "}" : "});");
         if (mode == Region) {
             allocators->close_target();

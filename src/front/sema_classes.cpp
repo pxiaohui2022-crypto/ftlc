@@ -737,6 +737,9 @@ u16 Parser::declaration_attrs(Func* f, usize from, usize to) {
     if (a.msg && (a.fn & (FnAttr::NoDiscard | FnAttr::Deprecated))) attr_msg_[f] = &lx_.attr_texts[a.msg - 1];
     if (a.align) prog_.fn_align[f] = max(prog_.fn_align[f], a.align);
     if (a.nonnull) prog_.fn_nonnull[f] |= a.nonnull;
+    if (tu_main_lines_ && !f->cls && ((a.fn & TuFacts::mask) || a.nonnull))
+        tu_facts_.push_back({f, tu_count_, parse_setup.line_reads ? read_of_line(toks_[from].loc().line) : 0,
+            u16(a.fn & TuFacts::mask), a.nonnull});
     if (a.isa & isa_lowered) prog_.fn_low_isa[f] = a.isa & ~isa_lowered;
     else if (a.isa) prog_.fn_isa[f] |= a.isa;
     for (int k = 0; k < 2; ++k)
@@ -1332,7 +1335,7 @@ Expr* Parser::static_member(Type* cls, u32 name, SrcLoc loc) {
                 addr = toks_[k].kind != Tok::LParen && toks_[k].kind != Tok::LBrack && toks_[k].kind != Tok::LBrace;
             if (!addr) return folded_const(v, loc);
         }
-        Expr* e = v->tls_dyn || v->tls_undef ? use_var(v, loc) : var_ref(v, loc);
+        Expr* e = v->tls_dyn || v->tls_undef || omp_groupprivate_vars_.contains(v) ? use_var(v, loc) : var_ref(v, loc);
         if (in_contract()) contract_const(e);
         return e;
     }
@@ -9614,6 +9617,8 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
         g->ty = ty;
         g->data.assign(ty->size, 0);
     }
+    if (meta_info_ && ds.is_constexpr)
+        check_consteval_result(ty, paren && args.size() == 1 ? args[0] : init, loc);
     if (ty->kind == TypeKind::Array && ty->count < 0 && init) {
         ty = complete_array(ty, init);
         g->ty = ty;

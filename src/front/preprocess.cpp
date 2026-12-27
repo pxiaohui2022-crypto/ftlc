@@ -2857,6 +2857,9 @@ struct Preprocessor {
             if (line_number(ex) >= 0) st->delta = line_number(ex) - logical_line(loc.line) - 1;
             if (ex.size() >= 2 && ex[1].kind == Tok::StrLit) st->name = lx.strings[ex[1].str];
             lx.line_marks.push_back({loc.line, st->delta, st->name});
+            if (lx.import_header && marker && ex.size() >= 3 && ex[2].kind == Tok::IntLit
+                && (ex[2].ival == 1 || ex[2].ival == 2))
+                lx.module_include_markers.push_back({loc.line, ex[2].ival == 1});
         } else if (d == "endif") {
             if (open_ifs.empty() && strict_directives) fatal(loc, "#endif without #if");
             if (!open_ifs.empty()) open_ifs.pop_back();

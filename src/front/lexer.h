@@ -167,6 +167,10 @@ template <class F> void each_exc_unit_word(usize n, F f) {
     }
 }
 bool exc_library_word(u32 sym);
+inline u32 using_namespace(const Vec<Token>& t, usize from, usize to) {
+    bool u = from + 2 < to && t[from].kind == Tok::KwUsing && t[from + 1].kind == Tok::Ident;
+    return u && t[from + 2].kind == Tok::Colon ? t[from + 1].sym : 0;
+}
 void link_brackets(Token* t, usize n);
 [[gnu::noinline]] usize link_close(Token* t, usize n, usize k);
 extern thread_local bool bracket_links_frozen;
@@ -201,6 +205,7 @@ struct LexResult {
     Vec<String> includes;
     using LineMark = Ftl::LineMark;
     Vec<LineMark> line_marks;
+    Vec<Pair<u32, bool>> module_include_markers;
     Vec<SrcLoc> macro_at;
     struct AttrRec {
         u32 at = 0;

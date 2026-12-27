@@ -667,6 +667,23 @@ struct NativeModules {
         auto word = [&](usize k) -> StringView {
             return tok(k) == Tok::Ident ? interner().name(ts[k].sym) : StringView{};
         };
+        auto expanded = [&](usize k) {
+            return any_of(lx.macro_at, [&](SrcLoc at) { return ts[k].line == at.line && ts[k].col == at.col; });
+        };
+        auto included = [&](SrcLoc at) {
+            if (opt.pcm_input) return false;
+            const LineMapEntry* origin = line_map_find(lex_options.line_map, at.line);
+            if (origin && !origin->file.empty() && origin->file != diag_file()) return true;
+            // A preprocessed source records nested files with the GNU
+            // enter/leave flags. Plain #line remapping does not enter one.
+            usize depth = 0;
+            for (auto [line, enter] : lx.module_include_markers) {
+                if (line >= at.line) break;
+                if (enter) ++depth;
+                else if (depth) --depth;
+            }
+            return depth != 0;
+        };
         auto append = [&](String& s, usize a, usize b) {
             for (; a < b; ++a) {
                 if (ts[a].kind == Tok::EmbedLit || ts[a].kind == Tok::PluginLit)
@@ -713,12 +730,30 @@ struct NativeModules {
         auto declarations = [&](auto&& self, usize i, usize end, bool exported, bool top, bool unnamed) -> void {
             while (i < end && tok(i) != Tok::Eof) {
                 usize start = i;
+                // Retained pragmas have no terminating semicolon. Do not
+                // consume the following import as part of a declaration.
+                if (word(i) == "_Pragma" && tok(i+1) == Tok::LParen && tok(i+2) == Tok::StrLit && tok(i+3) == Tok::RParen) {
+                    i += 4;
+                    out.insert(out.end(), ts.begin()+start, ts.begin()+i);
+                    bool global = fragment && owner.empty();
+                    if (global || (!owner.empty() && (interface || partition) && !private_fragment)) {
+                        String text = prefix;
+                        append(text, start, i);
+                        fragments.push_back({exported, global, unnamed, false, text + suffix});
+                    }
+                    continue;
+                }
                 bool exp = word(i) == "export";
                 if (exp) ++i;
                 bool decl = word(i) == "module";
-                if (top && (decl || word(i) == "import") && tok(i+1) != Tok::LParen) {
+                // Module control-line keywords must already be present
+                // before macro expansion. An import's operand may expand.
+                if (top && (decl || word(i) == "import") && tok(i+1) != Tok::LParen
+                    && !expanded(i) && (!exp || !expanded(start))) {
                     SrcLoc loc = ts[start].loc();
                     if (opt.header_unit && decl) fatal(loc, "module declaration in a header unit");
+                    if ((decl || !owner.empty()) && included(loc))
+                        fatal(loc, "a module declaration or post-declaration import cannot appear in an included file");
                     ++i;
                     if (decl && tok(i) == Tok::Semi) {
                         if (exp || fragment || !owner.empty() || seen_decl) fatal(loc, "misplaced global module fragment");
@@ -749,6 +784,9 @@ struct NativeModules {
                         name += ":" + dotted(i);
                     }
                     usize attributes = i;
+                    if (decl)
+                        for (usize k = start + usize(exp) + 1; k < attributes; ++k)
+                            if (expanded(k)) fatal(ts[k].loc(), "module name or partition cannot contain a macro expansion");
                     while (tok(i) == Tok::LBrack && tok(i+1) == Tok::LBrack) i = close(i);
                     if ((!hu && !valid(name)) || tok(i) != Tok::Semi) fatal(loc, "unsupported named module directive");
                     ++i;

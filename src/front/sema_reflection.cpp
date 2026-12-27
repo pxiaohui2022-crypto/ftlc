@@ -121,6 +121,43 @@ void Parser::check_meta_pointer(Expr* init, SrcLoc loc) {
     }
 }
 
+// [expr.const] Check the complete source object, including when the
+// destination only sees a base, a scalar field, or an erased pointer.
+void Parser::check_consteval_result(Type* dest, Expr* init, SrcLoc loc) {
+    if (!meta_info_ || !init || in_runtime() || in_pattern_) return;
+    bool ref = dest->kind == TypeKind::Ref;
+    Type* t = ref ? dest->base : dest;
+    if (t->is_vector() && consteval_only_type(t)) {
+        if (ref && init->is_lvalue()) return;
+        // An empty vector can still own storage after clear() or reserve().
+        i64 capacity;
+        if (init->kind == ExprKind::InitList ? !init->cargs().empty()
+            : !constant_int(vec_word(materialize(init), HookId::vec_cap), &capacity) || capacity)
+            fatal(loc, "a constexpr reflection vector cannot retain allocated storage");
+        return;
+    }
+    if (init->kind == ExprKind::InitList && init->cargs().size() == 1 && (ref || t->is_ptr()))
+        init = init->cargs()[0];
+    if (!ref && (!t->is_ptr() || t->mem_of || !t->base || t->base->kind == TypeKind::Func)) return;
+    if (!ref && init->kind == ExprKind::AddrOf && init->a->kind == ExprKind::Var) {
+        Var* v = init->a->var;
+        if (!v->global && !v->nttp && !v->is_temp && !v->at_ptr)
+            fatal(loc, "pointer to an automatic object is not a constant expression");
+    }
+    if (consteval_only_type(dest)) return;
+    ConstVal address = const_value(init, ref ? ConstVal::Address : ConstVal::Value);
+    if (address.kind == ConstVal::Sym && address.var && consteval_only_type(address.var->ty))
+        fatal(loc, ref ? "reference into an object of consteval-only type"
+                       : "pointer into an object of consteval-only type");
+}
+
+void Parser::check_consteval_relocs(const Var* v, SrcLoc loc) {
+    if (!meta_info_ || v->relocs.empty() || in_runtime() || in_pattern_ || consteval_only_type(v->ty)) return;
+    for (const auto& r : v->relocs)
+        if (r.target && consteval_only_type(r.target->ty))
+            fatal(loc, "pointer or reference into an object of consteval-only type");
+}
+
 bool Parser::runtime_reflection(const Expr* e) const {
     if (!meta_info_ || !e || consteval_depth_ || (fn_ && fn_->constexpr_kind == 3) || unevaluated()) return false;
     // A library specialization over a consteval-only element is instantiated

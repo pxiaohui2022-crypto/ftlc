@@ -377,6 +377,9 @@ bool Parser::c_compatible(const Type* a, const Type* b, int depth) {
         if (tb->is_class() && fb->is_class() && tb->sd && fb->sd) {
             if (tb->sd != fb->sd) complete_lazy(fb);
             if (tb->sd != fb->sd && !is_base_of(tb, fb, nullptr)) how = "cannot convert '%s' to '%s'";
+        } else if (cxx() && (tb->is_owning() || fb->is_owning()) && fb->kind != TypeKind::Array && !same_type(tb, fb)) {
+            if (fb->is_class() && fb->sd) complete_lazy(fb);
+            if (!lib_base_of(tb, fb) && !(fb->is_class() && is_base_of(tb, fb, nullptr))) how = "cannot convert '%s' to '%s'";
         } else if (tb->is_arith() && fb->is_arith() && !tb->is_enum && !fb->is_enum && !same_type(tb, fb)
                    && !(tb->mem_of && fb->mem_of && similar_ptr(ptr(f->base), to))) {
             how = "cannot convert '%s' to '%s'";

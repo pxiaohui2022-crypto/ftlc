@@ -248,7 +248,7 @@ bool Parser::is_type_start(usize k) const {
             switch (t.sym) {
                 case S_union: case S___int128: case S___int128_t: case S___uint128_t: case S__Float32: case S__Float64:
                 case S__Float32x: case S__Float64x: case S__Float16: case S__Float128: case S___float128: case S___bf16:
-                case S_alignas: case S__Alignas: case S___ftl_cleanup:
+                case S___ftl_packed_field: case S_alignas: case S__Alignas: case S___ftl_cleanup:
                 case S___ftl_vector_size: case S___ftl_gvec_size: case S___ftl_mode: case S__Complex:
                 case S___complex__: case S___thread: case S___typeof: return true;
                 case S__Thread_local: case S__Atomic: case S__BitInt: case S___auto_type: case S__Noreturn: return !cxx();
@@ -5804,6 +5804,9 @@ bool Parser::import_std() {
     bool import = is_ident(sym_import_kw_);
     if (!import && !is_ident(sym_export_) && !is_ident(sym_module_)) return false;
     if (lookup(peek().sym)) return false;
+    if (parse_setup.native_module_at && any_of(lx_.macro_at, [&](SrcLoc at) {
+            return peek().line == at.line && peek().col == at.col;
+        })) return false;
     Tok k = peek(1).kind;
     if (import && k == Tok::Ident && peek(1).sym == S_std) {
         usize n = peek(2).kind == Tok::Dot && is_ident(sym_compat_, 3) ? 4 : 2;
@@ -5910,7 +5913,9 @@ bool Parser::omp_tls_declaration(u32 name, bool redecl) {
 }
 
 bool Parser::omp_threadprivate(StructDef* owner) {
-    if (!tok_named(pos_, "__ftl.omp.threadprivate")) return false;
+    bool nohost=tok_named(pos_,"__ftl.omp.groupprivate.nohost");
+    bool group=nohost || tok_named(pos_,"__ftl.omp.groupprivate");
+    if (!group && !tok_named(pos_, "__ftl.omp.threadprivate")) return false;
     next();
     int q = !owner && !depth() && cxx() ? skip_qualifiers() : qual_none;
     const Token& id = expect(Tok::Ident);
@@ -5921,6 +5926,24 @@ bool Parser::omp_threadprivate(StructDef* owner) {
     } else if (auto* e = lookup_q(q, id.sym); e && e->kind == EntryKind::Var && e->depth == depth()
                && (depth() || e->ns == (q < 0 ? cur_ns_ : u32(q)))) {
         v = static_cast<Var*>(e->p);
+    }
+    if (group) {
+        if (!v || !v->global || v->tls || v->ty->kind==TypeKind::Ref)
+            fatal(id.loc(),"OpenMP groupprivate requires static storage in the same scope");
+        if (!v->ty->size || (v->ty->kind==TypeKind::Array && v->ty->count<0)
+            || (v->ty->is_struct() && !v->ty->sd->complete && !v->ty->sd->lazy))
+            fatal(id.loc(),"OpenMP groupprivate requires a complete type");
+        if (v->has_init || v->const_init) fatal(id.loc(),"OpenMP groupprivate variable has an initializer");
+        if (v->referenced) fatal(id.loc(),"OpenMP groupprivate after first use");
+        if (cxx() && (!trivially_default_constructible(v->ty->elem()) || destroy_runs_code(v->ty)))
+            fatal(id.loc(),"nontrivial OpenMP groupprivate object is not supported");
+        if (omp_groupprivate_vars_.contains(v)) fatal(id.loc(),"duplicate OpenMP groupprivate variable");
+        if (omp_declare_target_.contains(v)) fatal(id.loc(),"conflicting OpenMP groupprivate and declare target");
+        if (!nohost) {
+            omp_groupprivate_vars_.insert(v);
+            omp_declare_target_.insert(v);
+        }
+        return true;
     }
     if (!v || !v->global || !v->tls || v->ty->kind == TypeKind::Ref)
         fatal(id.loc(), "OpenMP threadprivate requires a variable with static storage in the same scope");
@@ -7380,6 +7403,8 @@ Func* Parser::global_init_func() {
 }
 
 void Parser::static_member_definition(Var* g, SrcLoc dloc, bool lazy) {
+    if (omp_groupprivate_vars_.contains(g) && (is(Tok::Assign) || is(Tok::LBrace) || is(Tok::LParen)))
+        fatal(dloc,"OpenMP groupprivate variable has an initializer");
     bool was_ref = g->referenced;
     usize n_objs = static_objs_.size();
     Override defer(constinit_lazy_, lazy);
@@ -8010,6 +8035,8 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     if (meta_info_ && Types::unqual(ty) == meta_info_ && !ds.is_extern && !paren
         && (!init || (init->kind == ExprKind::InitList && init->args().empty())))
         init = int_lit(0, meta_info_, loc);
+    if (meta_info_ && ds.is_constexpr)
+        check_consteval_result(ty, paren && args.size() == 1 ? args[0] : init, loc);
     if (cxx() && !ds.is_typedef) check_abstract(ty, name, loc);
     const Entry* prev = own ? nullptr : lookup(name);
     if (prev && prev->rt && !in_runtime() && prev->kind == EntryKind::Var
@@ -8050,6 +8077,8 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         if (tu_main_lines_ && (!ds.is_extern || init || paren) && !ds.is_inline && !decl_internal_) tu_var_definition(g, loc, !init && !paren);
     }
     if (!omp_target_regions_.empty() && !in_runtime()) omp_target_variable(g, false, loc);
+    if ((init || paren) && omp_groupprivate_vars_.contains(g))
+        fatal(loc,"OpenMP groupprivate variable has an initializer");
     g->align = u16(max<u32>(g->align, ds.align));
     if (lx_.sections) [[unlikely]]
         add_section(g, var_attrs_->section);
@@ -8069,6 +8098,8 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         if (!decl_internal_ && ds.is_inline && !shared_inline && !g->is_const)
             fatal(loc, "--native-object: unsupported mutable inline global '{}'", interner().name(name));
         native_data_name(g, cur_ns_, decl_internal_ || (ds.is_inline && !shared_inline), loc);
+        if (g->tls && lex_options.native_omp && interner().name(name)=="__ftl_omp_group_root")
+            native_inline_storage(g,loc);
         // Keep initializers for constant evaluation. The defining module
         // owns storage even when the consumer takes a constant's address.
         if (!decl_internal_ && (!ds.is_inline || g->tls) && parse_setup.native_module_imported
@@ -8155,6 +8186,7 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         if (!c) fatal(loc, "cannot initialize the global '{}'", String(interner().name(g->name)));
         bool observable = full_dtor(ty) && ty->sd->dtor_observable;
         if (ds.is_constexpr && const_eval_into(g, c, g->data)) {
+            check_consteval_relocs(g, loc);
             g->has_init = true;
             g->const_agg = true;
             g->ro_image = const_object(ty, ds);
@@ -8242,10 +8274,6 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     if (ty->is_string() || ty->is_vector()) {
         if (!dynamic) fatal(loc, "a global std::string or std::vector is not supported in the runtime");
         if (ds.is_constexpr && meta_info_ && ty->is_vector() && consteval_only_type(ty) && init) {
-            i64 count = 0;
-            if (init->kind == ExprKind::InitList ? !init->cargs().empty() :
-                !constant_int(vec_size(materialize(init)), &count) || count)
-                fatal(loc, "a constexpr reflection vector cannot retain allocated storage");
             g->const_agg = g->has_init = true;
             return;
         }

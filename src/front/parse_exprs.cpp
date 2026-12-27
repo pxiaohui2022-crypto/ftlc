@@ -5446,7 +5446,7 @@ Expr* Parser::finish_named_cast(StringView name, Type* ty, Expr* v, SrcLoc loc) 
     if (name == "reinterpret_cast" && cxx() && ty->kind == TypeKind::Ref && v->is_lvalue()
         && (v->ty->is_class() || ty->base->is_class()) && !v->bit_width)
         return deref(cast(cast(addr_of(v), ptr(void_type)), ptr(qual(ty->base, ty->pcv))), loc);
-    if (name == "reinterpret_cast" && cxx() && ty->is_ptr() && v->ty->is_ptr() && !ty->mem_of && ty->base->is_class())
+    if (name == "reinterpret_cast" && cxx() && ty->is_ptr() && v->ty->is_ptr() && !ty->mem_of && ty->base->is_struct())
         return cast(cast(rvalue(v), ptr(void_type)), ty);
     return explicit_cast(v, ty);
 }
@@ -5669,8 +5669,10 @@ Expr* Parser::downcast(Expr* v, Type* ty, SrcLoc loc) {
     u32 off = 0;
     Type* d = ty->kind == TypeKind::Ref || ty->kind == TypeKind::Ptr ? ty->base : nullptr;
     Type* b = ty->kind == TypeKind::Ref ? v->ty : (v->ty->kind == TypeKind::Ptr ? v->ty->base : nullptr);
-    if (!d || !b || !d->is_struct() || !b->is_struct() || d->sd == b->sd || !is_base_of(b, d, &off)) return nullptr;
-    check_base_access(b, d, v->loc);
+    if (!d || !b || !d->is_struct() || !b->is_struct() || d->sd == b->sd
+        || !(is_base_of(b, d, &off) || lib_base_of(b, d, &off)))
+        return nullptr;
+    if (b->is_class()) check_base_access(b, d, v->loc);
     if (off || ty->rref) {
         if (ty->kind == TypeKind::Ref && v->is_lvalue()) {
             Expr* p = cast(

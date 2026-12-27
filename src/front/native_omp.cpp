@@ -16,6 +16,7 @@
 #include "front/native_omp_reduction.h"
 #include "front/native_omp_workred.h"
 #include "front/native_omp_conditional.h"
+#include "front/native_omp_group.h"
 
 template<class Emit> static void omp_prelude(Emit& emit, bool c, bool full) {
     if (c) omp_c_runtime(emit);
@@ -221,6 +222,14 @@ static void expand_omp(LexResult& lx, usize base) {
     else omp_prelude(emit, c, lex_options.native_omp);
     OmpReductions<decltype(emit)> reductions{in,out,end,emit,{}};
     if (c) reductions.c_runtime();
+    bool groups=false;
+    const u32 group_id=interner().intern("groupprivate");
+    for (usize k=first;k<in.size();++k) if (marker(k,begin) && marker(k+1,group_id)) {
+        if (lx.import_header) fatal(in[k].loc(),"OpenMP groupprivate in a module is not supported");
+        groups=true;
+        omp_group_runtime(emit,c);
+        break;
+    }
     enum Region { Outside, Parallel, Workshare, Sections, Single, Masked, OrderedLoop, Ordered, Critical, Task, Group,
                   Simd, Target, Teams, Concurrent, Scope, ReverseTarget };
     struct Context {
@@ -282,9 +291,10 @@ static void expand_omp(LexResult& lx, usize base) {
         if (parent.region == ReverseTarget)
             fatal(loc, "OpenMP construct in a reverse-offload target region");
         if (parent.region == Concurrent && !word("parallel") && !word("loop") && !word("simd")
-            && !word("unroll") && !word("tile"))
+            && !word("unroll") && !word("tile") && !word("fuse"))
             fatal(loc, "invalid OpenMP construct inside an order(concurrent) region");
-        if (parent.region == Simd && !word("tile") && !word("unroll") && !word("simd") && !word("loop") && !word("atomic") && !word("ordered"))
+        if (parent.region == Simd && !word("tile") && !word("unroll") && !word("fuse")
+            && !word("simd") && !word("loop") && !word("atomic") && !word("ordered"))
             fatal(loc, "invalid OpenMP construct inside a simd region");
         auto copy = [&](const Vec<Token>& source) { out.insert(out.end(),source.begin(),source.end()); };
         auto expression = [&]() {
@@ -405,7 +415,9 @@ static void expand_omp(LexResult& lx, usize base) {
             finish();
             return;
         }
-        if (accept("threadprivate")) {
+        bool group_var=accept("groupprivate");
+        if (group_var || accept("threadprivate")) {
+            Vec<usize> markers;
             take(Tok::LParen);
             for (;;) {
                 usize start = i;
@@ -415,9 +427,10 @@ static void expand_omp(LexResult& lx, usize base) {
                     ++i;
                     id = take(Tok::Ident);
                 }
-                lx.omp_threadprivate_names.insert(id.sym);
+                if (!group_var) lx.omp_threadprivate_names.insert(id.sym);
                 Token mark = id;
-                mark.sym = interner().intern("__ftl.omp.threadprivate");
+                mark.sym = interner().intern(group_var ? "__ftl.omp.groupprivate" : "__ftl.omp.threadprivate");
+                if (group_var) markers.push_back(out.size());
                 out.push_back(mark);
                 out.insert(out.end(), in.begin() + start, in.begin() + i);
                 emit(";");
@@ -425,6 +438,13 @@ static void expand_omp(LexResult& lx, usize base) {
                 ++i;
             }
             take(Tok::RParen);
+            if (group_var && accept("device_type")) {
+                take(Tok::LParen);
+                if (accept("nohost")) {
+                    for (usize p:markers) out[p].sym=interner().intern("__ftl.omp.groupprivate.nohost");
+                } else if (!accept("host") && !accept("any")) fatal(loc,"invalid OpenMP groupprivate device_type");
+                take(Tok::RParen);
+            }
             finish();
             return;
         }
@@ -522,6 +542,11 @@ static void expand_omp(LexResult& lx, usize base) {
         if (accept("allocate")) {
             if (!lex_options.native_omp) fatal(loc, "OpenMP allocate requires -fopenmp");
             allocation.directive();
+            return;
+        }
+        if (accept("fuse")) {
+            OmpLoopPlan<decltype(emit)> plan{in,out,i,loc,begin,end,emit};
+            plan.fuse(statement_end, [&]() { body(i,true,parent.region); });
             return;
         }
         if (word("unroll") || word("tile")) {
@@ -932,7 +957,23 @@ static void expand_omp(LexResult& lx, usize base) {
                     device.maps.push_back({{v.var},{},3});
             }
         }
+        if (groups) {
+            auto check_map=[&](const auto& m) {
+                if (const Token* v=m.base_name()) {
+                    omp_c_marker(out,v->loc(),"__ftl.omp.map.item");
+                    out.push_back(*v);
+                    emit(";");
+                }
+            };
+            for (const auto& m:device.maps) check_map(m);
+            for (const auto& g:device.iterated) for (const auto& m:g.items) check_map(m);
+        }
         if (device.begin()) { emit("}"); return; }
+        bool initial_group=groups && (target_region || device.teams);
+        if (initial_group)
+            emit("struct __ftl_omp_group __ftl_group={0};"
+                 "struct __ftl_omp_group* __ftl_parent_group=__ftl_omp_group_root;"
+                 "__ftl_omp_group_root=&__ftl_group; GOMP_taskgroup_start();");
         // A teams data environment is entered once per team, before
         // evaluating loop bounds and before any inner parallel region.
         bool team_scope = device.teams && !explicit_parallel && !sharing.empty() && sharing != "shared";
@@ -1055,6 +1096,7 @@ static void expand_omp(LexResult& lx, usize base) {
         conditional.prepare(parallel, workloop || sections);
         if (parallel) {
             bool by_val = sharing == "firstprivate";
+            if (groups) emit("struct __ftl_omp_group* __ftl_binding=__ftl_omp_group_root;");
             if (c) {
                 if (task_red.count) emit("unsigned __ftl_work_threads;");
                 omp_c_marker(out, loc, task_red.count ? (by_val ? "__ftl.omp.c.red.first" : "__ftl.omp.c.red")
@@ -1081,6 +1123,7 @@ static void expand_omp(LexResult& lx, usize base) {
             bool explicit_only = sharing == "none";
             if (!explicit_only) emit(by_val ? "=," : "&,");
             emit(sharing == "private" ? "__ftl_omp_parallel_private_marker" : "__ftl_omp_parallel_marker");
+            if (groups) emit(", __ftl_binding");
             if (task_red.count) emit(", __ftl_work_group");
             if (conditional.shared) emit(", __ftl_last_mem");
             allocation.capture();
@@ -1098,6 +1141,8 @@ static void expand_omp(LexResult& lx, usize base) {
                     if ((v.attr & Linear) && !plan.index(v.var.sym)) emit(", " + v.outside + "_base");
             }
             emit(c ? "] {" : by_val ? "]() mutable {" : "]() {");
+            if (groups) emit("struct __ftl_omp_group* __ftl_previous=__ftl_omp_group_root;"
+                             "__ftl_omp_group_root=__ftl_binding;");
             if (cancellable) emit("{");
             if (task_red.count) task_red.bind();
         } else if (single) {
@@ -1294,6 +1339,9 @@ static void expand_omp(LexResult& lx, usize base) {
         if (parallel) {
             if (cancellable) emit("}");
             if (!worker_exit.empty()) emit(worker_exit + ":;");
+            // Tasks may run on any worker during the final barrier. Keep the
+            // team's binding installed until all of them have completed.
+            if (groups) emit("if (__ftl_binding) GOMP_barrier_cancel(); __ftl_omp_group_root=__ftl_previous;");
             emit("});");
         } else {
             emit("}");
@@ -1307,7 +1355,7 @@ static void expand_omp(LexResult& lx, usize base) {
                 emit("if (0) {" + red_cancel + ": GOMP_workshare_task_reduction_unregister(1); goto "
                      + target(*parent.team_exit) + ";}");
         }
-        device.close(team_scope);
+        device.close(team_scope,initial_group);
         target_red.finish();
         emit("}");
     };

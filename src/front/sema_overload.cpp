@@ -316,7 +316,8 @@ bool Parser::mem_ptr_base(Type* base, Type* derived) {
 Expr* Parser::upcast(Expr* p, Type* to_base, bool glvalue) {
     Type* d = p->ty->base;
     u32 off = 0;
-    if (!d->is_class() || d->sd == to_base->sd || !is_base_of(to_base, d, &off)) return p;
+    if (!d->is_class() || d->sd == to_base->sd || !(is_base_of(to_base, d, &off) || lib_base_of(to_base, d, &off)))
+        return p;
     const StructDef* m = d->sd;
     while (m->bases.size() == 1) m = m->bases[0].ty->sd;
     if (m->bases.size() > 1 && base_subobjects(to_base, d) > 1) [[unlikely]] {

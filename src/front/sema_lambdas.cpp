@@ -71,6 +71,17 @@ void Parser::outer_auto_use(Var* v, SrcLoc loc) {
 }
 
 Expr* Parser::use_var(Var* v, SrcLoc loc) {
+    if (lex_options.native_omp && !omp_groupprivate_vars_.empty() && omp_groupprivate_vars_.contains(v)) {
+        Expr* object=var_ref(v,loc);
+        if (unevaluated()) return object;
+        const Entry* e=lookup(interner().intern("__ftl_omp_group_address"));
+        if (!e || e->kind!=EntryKind::Func) fatal(loc,"missing OpenMP groupprivate runtime");
+        Expr* key=cast(addr_of(object),ptr(void_type));
+        Expr* storage=call_func(static_cast<Func*>(e->p),
+                                {key,int_lit(v->ty->size,ulong_type,loc),
+                                 int_lit(max<u32>(v->align,v->ty->align),ulong_type,loc)},loc);
+        return deref(cast(storage,ptr(object->ty)),loc);
+    }
     if (v->tls && lex_options.native_omp && !lx_.omp_threadprivate_names.empty()
         && !omp_threadprivate_vars_.contains(v)) omp_early_uses_.insert(v);
     if (v->tls && lex_options.native_omp && !unevaluated())
@@ -695,6 +706,8 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
     usize enclosing = lambdas_.size();
     lambdas_.push_back(L);
     for (auto& [ev, r] : L->explicit_caps) {
+        if (L->omp != LambdaCtx::Omp::None && omp_groupprivate_vars_.contains(ev))
+            fatal(loc,"groupprivate variable in OpenMP mapping or data-sharing clause");
         if (ev->tls && L->omp != LambdaCtx::Omp::None)
             fatal(loc, "threadprivate variable '{}' in OpenMP data-sharing clause", interner().name(ev->name));
         if ((!ev->global || (!r && L->omp != LambdaCtx::Omp::None)) && (!ev->bf || captures_bitfield(ev)))

@@ -8,11 +8,6 @@
 
 namespace Ftl {
 
-static u32 using_namespace(const Vec<Token>& t, usize from, usize to) {
-    bool u = from + 2 < to && t[from].kind == Tok::KwUsing && t[from + 1].kind == Tok::Ident;
-    return u && t[from + 2].kind == Tok::Colon ? t[from + 1].sym : 0;
-}
-
 static bool has_plugin_attribute(const Vec<Token>& t, usize from, usize to) {
     if (u32 ns = using_namespace(t, from, to)) return Plugin::find(interner().name(ns));
     for (usize k = from, d = 0; k + 1 < to; ++k) {

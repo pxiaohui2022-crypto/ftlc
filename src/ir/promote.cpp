@@ -226,11 +226,21 @@ class Promoter {
                 if (is_back_edge(h, p)) last = max(last, p->rpo);
             if (last >= 0) loops.push_back({h, last});
         }
+        auto is_mem = [](const Inst* i) {
+            return i->op == Op::Store || i->op == Op::Call || i->op == Op::Syscall || i->op == Op::MemCopy
+                || i->op == Op::VMem;
+        };
+        auto in_loop_of = [](const Block* h, const Block* b) {
+            while (b->rpo > h->rpo && b->idom && b->idom != b) b = b->idom;
+            return b == h;
+        };
+        Vec<u8> touches(loops.empty() ? 0 : f_.blocks.size(), 0);
         for (const Loop& l : loops) {
             bool acc = false, calls = false;
             for (i32 k = l.h->rpo; k <= l.last && !calls; ++k) {
                 const Block* b = f_.blocks[k];
-                if (!dominates(l.h, b)) continue;
+                if (!touches[k]) touches[k] = std::ranges::any_of(b->insts, is_mem) ? 2 : 1;
+                if (touches[k] == 1 || !in_loop_of(l.h, b)) continue;
                 for (const Inst* i : b->insts) {
                     calls |= i->op == Op::Call || i->op == Op::Syscall || i->op == Op::MemCopy || i->op == Op::VMem;
                     if (acc || i->op != Op::Store || (i->ops[0]->block && i->ops[0]->block->rpo >= l.h->rpo))

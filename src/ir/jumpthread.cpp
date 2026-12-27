@@ -190,6 +190,7 @@ bool masked_test(const Inst* c, const Inst*& x, u64& m, u64& k, bool& eq) {
 }
 
 constexpr usize max_decision = 8, max_work = 6;
+constexpr usize max_threaded_preds = 512;
 bool copies_within(usize n, usize insts) { return (n - 1) * insts <= max_work * n; }
 
 bool known_on_edges(const Inst* v) {
@@ -529,7 +530,9 @@ bool thread_decided_branches(Function& f, bool copy_joins) {
     bool masked = !joins.empty() && copy_joins_into_deciding_preds(f, joins);
     folded |= masked;
     auto is_decision_block = [&](const Block* b) {
-        if (b->preds.size() < 2 || b->insts.size() > max_decision + 1 || b == f.blocks[0]) return false;
+        if (b->preds.size() < 2 || b->preds.size() > max_threaded_preds || b->insts.size() > max_decision + 1
+            || b == f.blocks[0])
+            return false;
         const Inst* t = b->terminator();
         if (!t || (t->op != Op::CondBr && t->op != Op::Switch) || b->succs.size() < 2
             || b->succs[0] == b->succs[1]) return false;

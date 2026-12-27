@@ -6120,8 +6120,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
         } else if (ones && (i->ty == Ty::V512 || d >= ZMM16)) {
             a_.evex_rr(3, 1, 0x25, d, d, d, i->ty == Ty::V512 ? 2 : i->ty == Ty::V256), a_.byte(0xFF);
         } else if (ones) {
-            if (v) a_.vex_rr(1, 1, 0x76, d, d, d, i->ty == Ty::V256);
+            const bool l = i->ty == Ty::V256;
+            if (v) a_.vex_rr(1, 1, 0x76, d, d, d, l && avx2_);
             else a_.sse_rr(0x66, 0x76, d, d);
+            if (l && !avx2_) a_.vex_rr(3, 1, 0x18, d, d, d, true), a_.byte(1);
         } else {
             with_mem(mr, [&](const Mem& m) {
                 if (i->ty == Ty::V512) a_.vmovdqu64_rm(d, m);
@@ -6188,7 +6190,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
             Inst* x = i->ops[0];
             u64 bits = x->op == Op::FConst ? std::bit_cast<u64>(x->fimm) : 1;
             if (bits == 0) {
-                op3(0xEF, d, d, d);
+                if (l) a_.vex_rr(1, 1, 0xEF, d, d, d, false);
+                else op3(0xEF, d, d, d);
                 return finish(i, d);
             }
             // VBROADCAST reads a scalar directly from memory (AVX) or an
@@ -6224,6 +6227,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     with_mem(mr, [&](const Mem& m) {
                         a_.evex_rm(2, 1, pp ? 0x19 : 0x18, d, 0, m, 2, pp, pp ? 8 : 4);
                     });
+                } else if (l && !avx2_) {
+                    // AVX1 has a memory broadcast but no register VBROADCAST.
+                    // This path includes nonzero constants and rematerialized scalars.
+                    move_to(d, x);
+                    if (pp) a_.vex_rr(1, 1, 0x14, d, d, d, false);
+                    else a_.vex_rr(1, 0, 0xC6, d, d, d, false), a_.byte(0);
+                    upper_copy(d);
                 } else if (l || z) {
                     wide(2, 1, lane == Ty::F64 ? 0x19 : 0x18, 0, get_xmm(x, d));
                 } else {

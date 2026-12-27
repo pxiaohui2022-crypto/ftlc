@@ -3,6 +3,7 @@
 // Ordinary file-scope scalars are firstprivate in a target region, but a
 // declared target variable refers to shared storage on the initial device.
 void Parser::omp_target_variable(Var* v, bool link, SrcLoc loc) {
+    if (omp_groupprivate_vars_.contains(v)) fatal(loc,"conflicting OpenMP groupprivate and declare target");
     if (!v->global || v->tls || omp_threadprivate_vars_.contains(v))
         fatal(loc, "OpenMP declare target requires a variable with static storage duration");
     if (omp_declare_target_.contains(v) && omp_target_link_.contains(v) != link)

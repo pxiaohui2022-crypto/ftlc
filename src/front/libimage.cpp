@@ -2258,12 +2258,15 @@ struct Filter {
             f.recs.resize(first + nrec);
             LibraryLoad::Rec* recs = f.recs.data() + first;
             u32* head = f.head.data();
+            const u8* ent = np.ent;
+            const u16 pi = u16(f.parts.size() - 1);
             for (u32 k = 0; k < nrec; ++k) {
-                u32 key = recs[k].key = u32_at(np.ent + 12 * usize(k));
-                recs[k].part = u16(f.parts.size() - 1);
+                LibraryLoad::Rec& rc = recs[k];
+                u32 key = rc.key = u32_at(ent + 12 * usize(k));
+                rc.part = pi;
                 u32 index = u32(first + k);
                 if (key < nsym) {
-                    recs[k].next = head[key];
+                    rc.next = head[key];
                     head[key] = index + 1;
                 } else {
                     f.conds.push_back(index);
@@ -2294,8 +2297,16 @@ struct Filter {
             u32 nd = s.read_u32();
             if (!s.need(usize(nd) * 4)) nd = 0;
             if (nd && f.is_demand.empty()) f.is_demand.assign(f.nsym, 0);
-            for (u32 q = 0; q < nd; ++q)
-                if (u32 k = s.read_u32(); k < f.nsym && !f.is_demand[k]) f.is_demand[k] = 1, f.demand.push_back(k);
+            if (nd) {
+                const u8* keys = s.p;
+                s.p += usize(nd) * 4;
+                u8* is_demand = f.is_demand.data();
+                const u32 nsym = f.nsym;
+                f.demand.reserve(f.demand.size() + nd);
+                for (u32 q = 0; q < nd; ++q)
+                    if (u32 k = u32_at(keys + 4 * usize(q)); k < nsym && !is_demand[k])
+                        is_demand[k] = 1, f.demand.push_back(k);
+            }
             u32 ni = s.read_u32();
             if (!s.need(usize(ni) * 4)) ni = 0;
             for (u32 q = 0; q < ni; ++q)
@@ -2422,6 +2433,7 @@ struct Filter {
         const u32 nsym = f.nsym;
         usize count = 0, room = 0;
         const u8* demand = f.is_demand.empty() ? nullptr : f.is_demand.data();
+        const u32 ndemand = demand ? nsym : 0;
         Vec<Pair<u32, u32>> keep;
         Vec<u32> keep_end(f.parts.size(), 0);
         for (usize pi = 0; pi < f.parts.size() && ok; ++pi) {
@@ -2439,15 +2451,19 @@ struct Filter {
                 keep.push_back({ci, h.at(ci)});
             };
             u32 ai = 0;
-            for (u32 k = 0; k < part.nrec && s.ok; ++k) {
-                if (!recs[k].loaded) {
-                    if (u32 key = recs[k].key; demand && key < nsym && demand[key])
-                        if (u32 ci = u32_at(part.ent + 12 * usize(k) + 8); ci < nchunk) room += h.ntok(ci);
+            const u32 nrec = s.ok ? part.nrec : 0;
+            const u8* ent = part.ent;
+            for (u32 k = 0; k < nrec; ++k) {
+                const LibraryLoad::Rec& rc = recs[k];
+                if (!rc.loaded) {
+                    if (u32 key = rc.key; key < ndemand && demand[key])
+                        if (u32 ci = u32_at(ent + 12 * usize(k) + 8); ci < nchunk) room += h.ntok(ci);
                     continue;
                 }
-                for (; ai < part.nalways && u32_at(part.always + 4 * ai) < recs[k].chunk; ++ai)
+                for (; ai < part.nalways && u32_at(part.always + 4 * ai) < rc.chunk; ++ai)
                     take(u32_at(part.always + 4 * ai));
-                take(recs[k].chunk);
+                take(rc.chunk);
+                if (!s.ok) break;
             }
             for (; ai < part.nalways && s.ok; ++ai) take(u32_at(part.always + 4 * ai));
             keep_end[pi] = u32(keep.size());
@@ -2558,8 +2574,10 @@ bool library_left_out(const void* load, u32 sym) {
 void library_demand_keys(void* load, Vec<u32>& out) {
 
     LibraryLoad& f = *static_cast<LibraryLoad*>(load);
+    const u8* need = f.need.data();
+    out.reserve(out.size() + f.demand.size());
     for (u32 k : f.demand)
-        if (!(f.need[k] & 1)) out.push_back(k);
+        if (!(need[k] & 1)) out.push_back(k);
 }
 
 void mark_in_place(LibraryLoad& f, bool on) {

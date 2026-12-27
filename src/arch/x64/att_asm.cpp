@@ -708,6 +708,7 @@ struct Assembler {
             in.remove_prefix(comma + 1);
             ++part;
         }
+        if (o.rip && part) fail("a rip-relative address cannot have an index register");
         if (o.index == 4 && !o.cls) fail("rsp cannot be an index register");
         return o;
     }

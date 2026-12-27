@@ -1201,9 +1201,10 @@ Expr* Parser::cast_full(Expr* e, Type* to, bool expl) {
     if (cxx() && to->is_string() && e->ty->kind == TypeKind::Ptr
         && e->ty->base->kind == TypeKind::Char)
         return assign(var_ref(owned_temp(string_type, e->loc), e->loc), e);
-    if (e->ty->kind == TypeKind::Ptr && to->kind == TypeKind::Ptr && e->ty->base->is_struct()
-        && to->base->is_class() && is_base_of(to->base, e->ty->base, nullptr)) {
-        check_base_access(to->base, e->ty->base, e->loc);
+    if (u32 lib_off = 0; e->ty->kind == TypeKind::Ptr && to->kind == TypeKind::Ptr && e->ty->base->is_struct()
+        && (to->base->is_class() ? is_base_of(to->base, e->ty->base, nullptr)
+                                 : lib_base_of(to->base, e->ty->base, &lib_off))) {
+        if (to->base->is_class()) check_base_access(to->base, e->ty->base, e->loc);
         Expr* r = upcast(e, to->base);
         return same_type(r->ty, to) ? r : un(ExprKind::Cast, to, r);
     }

@@ -1949,9 +1949,9 @@ Expr* Parser::binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
             && lt->base->sd != rt->base->sd && !lt->mem_of && !rt->mem_of) {
             if (is_base_of(rt->base, lt->base, nullptr)) l = upcast(l, rt->base);
             else if (is_base_of(lt->base, rt->base, nullptr)) r = upcast(r, lt->base);
-            u32 off = 1;
-            if (base_or_lib_base(rt->base, lt->base) && find_field(lt->base, S___base, &off) && off == 0) l = cast(l, rt);
-            else if (base_or_lib_base(lt->base, rt->base) && find_field(rt->base, S___base, &off) && off == 0) r = cast(r, lt);
+            u32 off;
+            if (lib_base_of(rt->base, lt->base, &off)) l = upcast(l, rt->base);
+            else if (lib_base_of(lt->base, rt->base, &off)) r = upcast(r, lt->base);
         }
         if (lt->is_ptr() && rt->is_ptr() && distinct_pointees(operand_type(l), operand_type(r))) {
             if (sfinae_fails()) return int_lit(0, int_type, loc);

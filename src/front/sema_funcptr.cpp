@@ -609,6 +609,7 @@ Expr* Parser::member_pointer_at(SrcLoc loc) {
                 }
             }
         }
+        if (fd->bit_width && !sfinae_fails()) fatal(loc, "cannot take the address of a bit-field");
         u8 cv = u8((fd->is_const ? Type::cv_const : 0) | (fd->is_volatile ? Type::cv_volatile : 0));
         Type* mty = cv && cxx() ? Types::qual(fd->ty, cv) : fd->ty;
         return int_lit(off + 1, member_ptr_type(cls, mty), loc);

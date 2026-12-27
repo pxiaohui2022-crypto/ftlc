@@ -17,6 +17,42 @@ bool transform_at() const {
     StringView s = interner().name(in[i+1].sym);
     return s == "tile" || s == "unroll";
 }
+Transform parse_transform(bool standalone) {
+    Transform tr;
+    tr.unroll = word("unroll");
+    ++i;
+    if (tr.unroll) {
+        bool partial = word("partial");
+        tr.full = word("full");
+        if (!partial && !standalone)
+            fatal(loc, "associated OpenMP unroll needs a partial clause");
+        if (partial || tr.full) ++i;
+        tr.sizes.emplace_back();
+        if (partial && kind() == Tok::LParen) {
+            ++i;
+            tr.sizes[0] = read(Tok::RParen);
+            check_expr(tr.sizes[0], false);
+        }
+        tr.hint = tr.full ? 255 : tr.sizes[0].empty() ? 4 : 0;
+        if (tr.sizes[0].size() == 1 && tr.sizes[0][0].kind == Tok::IntLit)
+            tr.hint = u8(min(u64(255), u64(tr.sizes[0][0].ival)));
+    } else {
+        if (!word("sizes")) fatal(loc, "expected sizes on OpenMP tile");
+        ++i;
+        take(Tok::LParen);
+        auto args = read(Tok::RParen);
+        int depth = 0;
+        usize start = 0;
+        for (usize k = 0; k <= args.size(); ++k) {
+            if (k == args.size() || (!depth && args[k].kind == Tok::Comma)) {
+                tr.sizes.emplace_back(args.begin()+start, args.begin()+k);
+                check_expr(tr.sizes.back(), false);
+                start = k+1;
+            } else depth += nesting(args[k].kind);
+        }
+    }
+    return tr;
+}
 usize read_transforms(usize first, usize needed) {
     if (!transforms.empty() || ordered)
         fatal(loc, "unsupported ordered or interleaved OpenMP loop transformation");
@@ -24,39 +60,7 @@ usize read_transforms(usize first, usize needed) {
     bool standalone = transform_only;
     do {
         if (!standalone) ++i;
-        Transform tr;
-        tr.unroll = word("unroll");
-        ++i;
-        if (tr.unroll) {
-            bool partial = word("partial");
-            tr.full = word("full");
-            if (!partial && !standalone)
-                fatal(loc, "associated OpenMP unroll needs a partial clause");
-            if (partial || tr.full) ++i;
-            tr.sizes.emplace_back();
-            if (partial && kind() == Tok::LParen) {
-                ++i;
-                tr.sizes[0] = read(Tok::RParen);
-                check_expr(tr.sizes[0], false);
-            }
-            tr.hint = tr.full ? 255 : tr.sizes[0].empty() ? 4 : 0;
-            if (tr.sizes[0].size() == 1 && tr.sizes[0][0].kind == Tok::IntLit)
-                tr.hint = u8(min(u64(255), u64(tr.sizes[0][0].ival)));
-        } else {
-            if (!word("sizes")) fatal(loc, "expected sizes on OpenMP tile");
-            ++i;
-            take(Tok::LParen);
-            auto args = read(Tok::RParen);
-            int depth = 0;
-            usize start = 0;
-            for (usize k = 0; k <= args.size(); ++k) {
-                if (k == args.size() || (!depth && args[k].kind == Tok::Comma)) {
-                    tr.sizes.emplace_back(args.begin()+start, args.begin()+k);
-                    check_expr(tr.sizes.back(), false);
-                    start = k+1;
-                } else depth += nesting(args[k].kind);
-            }
-        }
+        Transform tr = parse_transform(standalone);
         if (kind() != Tok::Ident || in[i].sym != end)
             fatal(loc, "unexpected OpenMP loop transformation clause");
         ++i;
@@ -92,6 +96,25 @@ void transform_constant(const String& name, const Vec<Token>& expr, bool positiv
         emit((lex_options.cxx ? "static_assert(" : "_Static_assert(") + name
              + " > 0, \"OpenMP tile or unroll size must be positive\");");
 }
+void check_fixed_bounds(const Dimension& d, const String& label) {
+    // A runtime base cancels in bounds such as [p, p + 8).
+    // Only the offsets and step must then be constant.
+    auto low = d.lower, high = d.upper;
+    unwrap(low);
+    unwrap(high);
+    auto based = [](const Vec<Token>& e) {
+        return !e.empty() && e[0].kind == Tok::Ident
+            && (e.size() == 1 || e[1].kind == Tok::Plus || e[1].kind == Tok::Minus);
+    };
+    bool common = based(low) && based(high) && low[0].sym == high[0].sym;
+    auto validate = [&](const String& postfix, const Vec<Token>& e) {
+        if (!common) transform_constant(label + postfix, e, false);
+        else if (e.size() > 1) transform_constant(label + postfix, Vec<Token>(e.begin()+1,e.end()), false);
+    };
+    validate("_lo",low);
+    validate("_hi",high);
+    if (!d.stride.empty()) transform_constant(label + "_step", d.stride, false);
+}
 void transform_bounds() {
     // Each outer tile groups iterations of the next, already-transformed
     // level. Quotient plus remainder avoids overflow for a large final tile.
@@ -101,24 +124,7 @@ void transform_bounds() {
             usize k = transform_first + j;
             String label = transform_name(l,k), width = label + "_w", n = transform_count(l+1,k);
             if (tr.full) {
-                const auto& d = dims[k];
-                // A runtime base cancels in bounds such as [p, p + 8).
-                // Only the offsets and step must then be constant.
-                auto low = d.lower, high = d.upper;
-                unwrap(low);
-                unwrap(high);
-                auto based = [](const Vec<Token>& e) {
-                    return !e.empty() && e[0].kind == Tok::Ident
-                        && (e.size() == 1 || e[1].kind == Tok::Plus || e[1].kind == Tok::Minus);
-                };
-                bool common = based(low) && based(high) && low[0].sym == high[0].sym;
-                auto validate = [&](const String& postfix, const Vec<Token>& e) {
-                    if (!common) transform_constant(label + postfix, e, false);
-                    else if (e.size() > 1) transform_constant(label + postfix, Vec<Token>(e.begin()+1,e.end()), false);
-                };
-                validate("_lo",low);
-                validate("_hi",high);
-                if (!d.stride.empty()) transform_constant(label + "_step", d.stride, false);
+                if (!dims[k].lower.empty()) check_fixed_bounds(dims[k],label);
                 emit("const __ftl_omp_u64 " + width + " = " + n + " ? " + n + " : 1;");
             } else if (tr.sizes[j].empty()) emit("const __ftl_omp_u64 " + width + " = 4;");
             else {

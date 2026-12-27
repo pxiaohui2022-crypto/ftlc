@@ -2111,6 +2111,7 @@ Stmt* Parser::local_decl() {
                 declared_type(ds, ty, dcv, init, none, np, auto_first, name, dloc, true, false);
             }
             ty = complete_array(ty, init);
+            if (meta_info_ && ds.is_constexpr) check_consteval_result(ty, init, dloc);
             if (cxx()) check_abstract(ty, name, dloc);
             g->ty = ty;
             native_inline_local(g, name, dloc);
@@ -2390,6 +2391,11 @@ void Parser::declared_type(const DeclSpec& ds, Type*& ty, u8& dcv, Expr*& init, 
                 if (d->kind != TypeKind::Ptr || x->kind != TypeKind::Ptr || d->mem_of || x->mem_of || x->nullp
                     || x->base->kind == TypeKind::Func)
                     return x;
+                // In auto ** the intermediate pointer is part of the
+                // pattern. Its own qualifiers cannot be deduced into auto.
+                if (d->base->kind == TypeKind::Ptr && x->base->kind == TypeKind::Ptr
+                    && ((x->pcv | x->base->cv) & (Type::cv_const | Type::cv_volatile) & ~(d->pcv | d->base->cv)))
+                    fatal(dloc, "unable to deduce pointer type without discarding qualifiers from '{}'", Types::display(x));
                 Type* b = self(self, d->base, x->base);
                 u8 add = (d->base->cv | d->pcv) & (Type::cv_const | Type::cv_volatile) & ~(x->base->cv | x->pcv);
                 return b == x->base && !add ? x : ptr(Types::qual(b, b->cv | x->pcv | add));
@@ -2511,6 +2517,8 @@ void Parser::finish_local(const LocalDeclarator& ld) {
     placeholder_declarator(ty, dloc);
     if (ds.is_auto || ty->kind == TypeKind::Dep)
         declared_type(ds, ty, dcv, init, args, paren, ld.auto_first, name, dloc, init_last != 0, init_parens);
+    if (meta_info_ && ds.is_constexpr)
+        check_consteval_result(ty, paren && args.size() == 1 ? args[0] : init, dloc);
     if (meta_options_type_ && Types::unqual(ty) == meta_options_type_ && !init && !paren)
         init = int_lit(0, meta_options_type_, dloc);
     if (meta_info_ && Types::unqual(ty) == meta_info_ && !paren && !ds.is_extern
@@ -2558,6 +2566,17 @@ void Parser::finish_local(const LocalDeclarator& ld) {
         group->list().push_back(d);
         return v;
     };
+    if (meta_info_ && ds.is_constexpr && ty->is_vector() && consteval_only_type(ty)
+        && !in_runtime() && !in_pattern_ && !paren) {
+        // check_consteval_result established that no allocation survives.
+        // Keep a usable value for later constant expressions and do not
+        // lower the query or its transient vector into the runtime body.
+        Var* v = declared();
+        v->is_const = v->const_agg = true;
+        v->data.assign(ty->size, 0);
+        temps_.resize(tmark);
+        return;
+    }
     if (ty->kind == TypeKind::Ref) {
         bool il_ref = cxx() && is_init_list(Types::unqual(ty->base));
         if (il_ref) last_il_array_ = nullptr;
@@ -2711,6 +2730,7 @@ void Parser::finish_local(const LocalDeclarator& ld) {
         }
         if (ds.is_constexpr && d->expr) {
             if (const_eval_into(v, d->expr, v->data)) {
+                check_consteval_relocs(v, dloc);
                 v->const_agg = true;
                 v->is_const = true;
                 if (!ty->sd->polymorphic && ty->sd->vbases.empty() && (!full_dtor(ty) || v->relocs.empty())) {
@@ -4332,7 +4352,7 @@ Stmt* Parser::statement_inner() {
             bind->expr = assign(var_node(local, storage, loc), cast(address, storage));
             return bind;
         }
-        if (op == "__ftl.omp.item" || op == "__ftl.omp.copyin" || op == "__ftl.omp.copyprivate"
+        if (op == "__ftl.omp.item" || op == "__ftl.omp.copyin" || op == "__ftl.omp.copyprivate" || op == "__ftl.omp.map.item"
             || op == "__ftl.omp.workshared" || op == "__ftl.omp.referenced") {
             next();
             const Token& id = expect(Tok::Ident);
@@ -4340,6 +4360,9 @@ Stmt* Parser::statement_inner() {
             expect(Tok::Semi);
             if (e && e->kind == EntryKind::Var) {
                 auto* v = static_cast<Var*>(e->p);
+                if (omp_groupprivate_vars_.contains(v))
+                    fatal(loc,"groupprivate variable in OpenMP mapping or data-sharing clause");
+                if (op == "__ftl.omp.map.item") return mk_stmt(StmtKind::Empty,loc);
                 if (op == "__ftl.omp.copyin") {
                     if (!v->tls) fatal(loc, "OpenMP copyin requires a threadprivate variable");
                 } else if (op == "__ftl.omp.copyprivate") {

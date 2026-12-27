@@ -50,6 +50,7 @@ template<class Emit> struct OmpLoopPlan {
     Vec<Dimension> dims;
 #include "front/native_omp_nest.h"
 #include "front/native_omp_transform.h"
+#include "front/native_omp_fuse.h"
 
     Tok kind() const { return i < in.size() ? in[i].kind : Tok::Eof; }
     bool word(StringView name) const {
@@ -250,7 +251,7 @@ template<class Emit> struct OmpLoopPlan {
         } else take(Tok::RParen);
         return true;
     }
-    void parse_dimension() {
+    void parse_dimension(usize first_axis = 0) {
         take(Tok::KwFor);
         take(Tok::LParen);
         Dimension d{};
@@ -329,7 +330,7 @@ template<class Emit> struct OmpLoopPlan {
             if (d.unequal) d.stride.clear();
         }
         check_affine_step(d);
-        String id = std::to_string(dims.size());
+        String id = std::to_string(first_axis + dims.size());
         d.type = "__ftl_index" + id;
         d.lo = "__ftl_lo" + id;
         d.hi = "__ftl_hi" + id;

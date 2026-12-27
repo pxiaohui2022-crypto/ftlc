@@ -2271,6 +2271,13 @@ struct ConstEval {
         if (contains(s->body, target) || contains(s->else_stmt(), target) || contains(s->init, target)) return true;
         return any_of(s->clist(), [&](Stmt* c) { return contains(c, target); });
     }
+    void jumped_past(Stmt* s) {
+        if (s->kind == StmtKind::Block && !s->is_default)
+            for (Stmt* c : s->clist()) jumped_past(c);
+        if (Var* v = s->kind == StmtKind::Decl ? s->var : nullptr; v && !v->global && !v->at_ptr && !v->in_return_slot
+            && !elided(v) && (!s->expr || s->expr->kind == ExprKind::Int) && s->clist().empty())
+            if (u32 b = decl_block(v); ok) uninit_check(b, s);
+    }
     Flow exec_items(Stmt* s) {
         for (Stmt* c : s->clist()) {
             Flow f = exec(c);
@@ -2285,7 +2292,7 @@ struct ConstEval {
                 seek = nullptr;
                 return Next;
             }
-            if (!contains(s, seek)) return Next;
+            if (!contains(s, seek)) return jumped_past(s), Next;
             if (s->kind == StmtKind::If) return exec(contains(s->body, seek) ? s->body : s->else_stmt());
             if (s->kind != StmtKind::Block && s->kind != StmtKind::While && s->kind != StmtKind::For
                 && s->kind != StmtKind::DoWhile)
