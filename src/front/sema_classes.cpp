@@ -8469,21 +8469,29 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
     bool has_this = method && !f->is_static;
     bool sret = !method && f->ty->base->is_struct();
     if (f->hidden != (has_this || sret ? 1 : 0) || f->va || f->ty->variadic || f->ty->kind != TypeKind::Func) return {};
-    auto scalar = [&](Type* t) {
-        if (t->kind == TypeKind::Ptr && !t->mem_of && native_callback_type(t->base)) return true;
-        if (t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref) {
-            if (t->mem_of || t->copy_in || t->nullp) return false;
-            t = t->base;
-        }
-        if (!t->is_enum) return t->kind <= TypeKind::Double;
+    auto external_enum = [&](Type* t) {
+        while (t->kind == TypeKind::Ptr && t->base) t = t->base;
+        if (!t->is_enum) return true;
         const EnumDef* d = enum_def(Types::unqual(t));
         if (!d || d->anon || d->local || d->lib || d->c || d->key.empty() || !t->is_integer() || t->size > 8)
             return false;
-        if (d->cls && (!d->cls->sd || d->cls->sd->tmpl || d->cls->sd->outer || d->cls->sd->local_class))
+        if (d->cls && (!d->cls->sd || d->cls->sd->tmpl || d->cls->sd->outer || d->cls->sd->local_class
+                       || interner().name(d->cls->sd->name) == "__anon_struct"))
             return false;
         for (u32 n = d->ns; n && !module_root(n); n = nss_[n].parent)
             if (!nss_[n].sym || interner().name(nss_[n].sym) == "std") return false;
         return true;
+    };
+    auto scalar = [&](Type* t) {
+        if (t->kind == TypeKind::Ptr && !t->mem_of && native_callback_type(t->base)) {
+            Type* sig = t->base;
+            return external_enum(sig->base) && std::all_of(sig->params.begin(), sig->params.end(), external_enum);
+        }
+        if (t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref) {
+            if (t->mem_of || t->copy_in || t->nullp) return false;
+            t = t->base;
+        }
+        return t->kind <= TypeKind::Double && external_enum(t);
     };
     StringView name = interner().name(method ? f->method : f->name);
     if (!method) {

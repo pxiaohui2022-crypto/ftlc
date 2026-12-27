@@ -18,6 +18,7 @@ int convert(Offset);
 int convert(Code);
 int convert(Legacy);
 int convert(Key::Kind);
+int invoke(int (*cb)(Offset), Offset);
 Shade choose(int);
 Offset smallest();
 int combine(Shade, Shade, const Offset&, const Offset*);
@@ -31,6 +32,7 @@ int convert(Offset s) { return int(s); }
 int convert(Code s) { return int(s); }
 int convert(Legacy s) { return int(s); }
 int convert(Key::Kind s) { return int(s); }
+int invoke(int (*cb)(Offset), Offset s) { return cb(s); }
 Shade choose(int x) { return x ? Shade::light : Shade::dark; }
 Offset smallest() { return Offset::low; }
 int combine(Shade a, Shade b, const Offset& c, const Offset* d) {
@@ -40,10 +42,12 @@ int combine(Shade a, Shade b, const Offset& c, const Offset* d) {
 EOF
 cat >use.cpp <<'EOF'
 #include "plain.hpp"
+int as_int(art::palette::Offset x) { return int(x); }
 int main() {
     using namespace art::palette;
     Offset n = smallest();
     if (int(n) != -93 || convert(n) != -93 || convert(choose(1)) != 231) return 1;
+    if (invoke(as_int, n) != -93) return 3;
     if (convert(Code::glyph) != 456 || convert(wide) != 65000 || convert(Key::Kind::one) != 1) return 2;
     return combine(Shade::dark, Shade::light, n, &n) != 45;
 }
@@ -103,6 +107,8 @@ reject() {
     grep -q 'unsupported .*\(definition\|signature\)' err
 }
 reject 'using E = enum : unsigned char { a }; int value(E e) { return int(e); }'
+reject 'using E = enum : unsigned char { a }; void f(int (*cb)(E)) {}'
+reject 'struct { enum class E : short { a }; } obj; int f(decltype(obj)::E e) { return int(e); }'
 reject 'namespace { enum class E { a }; } int value(E e) { return int(e); }'
 reject 'int f() { enum class E : short { a }; extern int value(E); return value(E::a); }'
 echo 'native enum ABI tests passed'
