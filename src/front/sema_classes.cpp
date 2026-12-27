@@ -1982,7 +1982,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                 if (!e || e->depth != d) continue;
                 if ((e->kind != EntryKind::Var
                      || (static_cast<Var*>(e->p)->const_init && !static_cast<Var*>(e->p)->global))
-                    && e->kind != EntryKind::Func && e->kind != EntryKind::Namespace) {
+                    && e->kind != EntryKind::Func) {
                     sd->local_names.push_back({sym, u8(e->kind), e->p, e->value});
                 } else if (e->kind == EntryKind::Var) {
                     Var* v = static_cast<Var*>(e->p);
