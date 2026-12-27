@@ -3394,9 +3394,19 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         // without an explicit <cstring> include. Import the host C definitions
         // instead of pulling FTLC's standalone assembly into a PIC object.
         for (Func* f : prog.funcs) {
-            if (!f->runtime || !f->body || f->in_class || f->tmpl_inst) continue;
+            if (!f->runtime || f->in_class || f->tmpl_inst) continue;
             StringView name = interner().name(f->name);
-            if (name == "memset" || name == "memcpy" || name == "memmove" || name == "memcmp"
+            if (!f->body) {
+                if (!f->user_def && !f->ns && !f->method
+                    && (name == "mallinfo2" || name == "malloc_trim")) f->extern_c = true;
+                continue;
+            }
+            // Objects and DSOs must use the host allocation family in both
+            // directions. Never pair the standalone heap with glibc free.
+            bool heap = f->c_runtime && !f->user_def && !f->ns && !f->method
+                && (name == "malloc" || name == "calloc" || name == "realloc" || name == "free"
+                    || name == "aligned_alloc" || name == "posix_memalign" || name == "malloc_usable_size");
+            if (heap || name == "memset" || name == "memcpy" || name == "memmove" || name == "memcmp"
                 || name == "qsort" || name == "bsearch" || native_math(f, name)) {
                 f->body = nullptr;
                 f->extern_c = true;

@@ -1,6 +1,17 @@
 // MIT License, see LICENSE
 // Copyright (c) 2026 Rysana, Inc.
 
+//@section-cr malloc.h
+#if defined(__linux__)
+// glibc's large-allocation interface returns ten size_t counters by value.
+struct mallinfo2 {
+  unsigned long arena, ordblks, smblks, hblks, hblkhd;
+  unsigned long usmblks, fsmblks, uordblks, fordblks, keepcost;
+};
+struct mallinfo2 mallinfo2(void);
+int malloc_trim(unsigned long pad);
+#endif
+
 //@section-cr sys/utsname.h sys/sysinfo.h err.h error.h pwd.h grp.h glob.h ftw.h termios.h
 struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
 #if defined(__aarch64__)
