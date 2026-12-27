@@ -398,6 +398,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-c\tcompile only: one .o file per source file\n"
      "-S\twrite an assembly listing (.s)\n"
      "--native-object\twrite an x86-64 Linux ELF object for C ABI kernels\n"
+     "--native-link\tcompile C ABI sources with FTLC and link native inputs using system cc (first option)\n"
      "-g\tadd debug information (-O0 unless -O is given)\n"
      "-E\tpreprocess only, to standard output\n"
      "-P\twith -E: no line markers\n"
@@ -1056,7 +1057,7 @@ Options parse_args(int argc, char** argv) {
             if (StringView p = StringView(a).substr(a.starts_with("-fno-") ? 5 : 2);
                 p == "pic" || p == "PIC" || p == "pie" || p == "PIE") {
                 o.pic = a[2] == 'n' ? 0 : p[1] == 'I' ? 2 : 1, o.pie = p[2] == 'e' || p[2] == 'E' ? o.pic : 0;
-                if (o.pic) note_no_effect(a + " has no effect: FTLC's executables load at a fixed address");
+                if (o.pic && !o.native_object) note_no_effect(a + " has no effect: FTLC's executables load at a fixed address");
             }
             if (a == "-fopenmp-simd" || a == "-fno-openmp-simd") continue;
             if (a == "-fopenmp" || a == "-fopenacc" || a.starts_with("-fopenmp-"))
@@ -3207,7 +3208,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 || t->kind == TypeKind::Float || t->kind == TypeKind::Double
                 || (t->kind == TypeKind::Ptr && t->base->kind != TypeKind::Func);
         };
-        if ((cxx && !f->extern_c) || f->ty->variadic || f->va || f->hidden
+        if ((cxx && !f->extern_c && f != prog.main) || f->ty->variadic || f->va || f->hidden
             || (f->ty->base->kind != TypeKind::Void && !scalar(f->ty->base))
             || !std::all_of(f->ty->params.begin(), f->ty->params.end(), [&](const Type* t) {
                 return scalar(t) || (t->is_integer() && t->size < 4);
@@ -3215,11 +3216,18 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             fatal("--native-object: unsupported C ABI signature for '{}'", interner().name(f->name));
     };
     if (opt.native_object) {
-        if (prog.main) fatal("--native-object: compile main with the host compiler");
+        if (prog.main) {
+            Type* t = prog.main->ty;
+            if (t->base->kind != TypeKind::Int || (!t->params.empty() &&
+                (t->params.size() != 2 || t->params[0]->kind != TypeKind::Int ||
+                 t->params[1]->kind != TypeKind::Ptr || t->params[1]->base->kind != TypeKind::Ptr ||
+                 t->params[1]->base->base->size != 1)))
+                fatal("--native-object: expected int main() or int main(int, char**)");
+        }
         prog.roots.clear();
         for (Func* f : prog.funcs)
             if (f->body && !f->runtime && !f->lazy && !f->dispatcher && !f->implicit
-                && !(f->attrs & FnAttr::Internal) && (!cxx || f->extern_c)) {
+                && !(f->attrs & FnAttr::Internal) && (!cxx || f->extern_c || f == prog.main)) {
                 native_signature(f);
                 prog.roots.push_back(f);
             }
@@ -3608,10 +3616,96 @@ static void catch_crashes(const Vec<const char*>& inputs) {
 #endif
 }
 
+// Compile each translation unit in its own FTLC process. Reserve its original
+// argument position so archive search and --as-needed retain their ordering.
+int native_link(int argc, char** argv) {
+    using namespace Ftl;
+#if defined(__linux__) && defined(__x86_64__)
+    if constexpr (!target_is_x64 || !target_os_linux) fatal("--native-link requires x86-64 Linux");
+    Vec<String> compile_args{argv[0], "--native-object"}, link_args{"cc"};
+    Vec<usize> sources;
+    bool compile_only = false, output_set = false, inputs = false, dep = false;
+    String output;
+    for (int i = 2; i < argc; ++i) {
+        StringView a(argv[i]);
+        auto value = [&]() -> String {
+            if (++i == argc) option_error("missing argument after '%s'", argv[i-1]);
+            return argv[i];
+        };
+        if (a.starts_with("-o")) {
+            output = a == "-o" ? value() : String(a.substr(2));
+            if (output.empty()) fatal("--native-link: empty output path");
+            output_set = true;
+        } else if (a == "-c") {
+            compile_only = true;
+        } else if (a == "-l" || a == "-L" || a == "-Xlinker") {
+            link_args.emplace_back(a);
+            link_args.push_back(value());
+        } else if (a == "-shared" || a == "-pie" || a == "-no-pie" || a == "-rdynamic"
+                   || a.starts_with("-l") || a.starts_with("-L") || a.starts_with("-Wl,")
+                   || a.starts_with("-fuse-ld=")) {
+            link_args.emplace_back(a);
+        } else if (a == "-E" || a == "-S" || a == "-fsyntax-only" || a == "--native-link"
+                   || a == "--native-object" || a == "-" || a == "--" || a == "-x") {
+            option_error("--native-link: unsupported option '%s'", argv[i]);
+        } else if (a.starts_with("-")) {
+            if (a == "-pthread") link_args.emplace_back(a);
+            if (a == "-MD" || a == "-MMD" || a == "-MF") dep = true;
+            compile_args.emplace_back(a);
+            if (takes_value(a)) compile_args.push_back(value());
+        } else {
+            StringView file = a.substr(a.rfind('/') + 1);
+            usize ver = file.rfind(".so.");
+            bool versioned = ver != StringView::npos && ver + 4 < file.size()
+                && file.find_first_not_of("0123456789.", ver + 4) == StringView::npos;
+            if (!is_object_path(a) && !a.ends_with(".so") && !versioned) {
+                sources.push_back(link_args.size());
+            } else inputs = true;
+            link_args.emplace_back(a);
+        }
+    }
+    if (sources.empty() && !inputs) fatal("--native-link: missing input");
+    if (compile_only && (sources.size() != 1 || inputs || link_args.size() != 2 + usize(contains(link_args, "-pthread"))))
+        fatal("--native-link -c requires a single source without linker inputs");
+    if (dep && !compile_only) fatal("--native-link: use -c for dependency generation");
+    if (sources.empty() && compile_args.size() > 2)
+        fatal("--native-link: compile options require a source input");
+    auto build = [&](usize slot, const String& dest) {
+        Vec<String> cmd = compile_args;
+        cmd.push_back(link_args[slot]);
+        if (!dest.empty()) cmd.push_back("-o"), cmd.push_back(dest);
+        return Run::exit_status(Run::spawn(cmd, -1, -1, -1, 0, "/proc/self/exe"));
+    };
+    if (compile_only) return build(sources[0], output);
+    String dir = temp_root() + "/ftlc-link-XXXXXX";
+    if (!mkdtemp(dir.data())) fatal("--native-link: cannot create temporary directory: {}", std::strerror(errno));
+    int status = 0;
+    Vec<String> objects;
+    for (usize slot : sources) {
+        objects.push_back(dir + "/" + std::to_string(slot) + ".o");
+        status = build(slot, objects.back());
+        if (status) break;
+        link_args[slot] = objects.back();
+    }
+    if (!status) {
+        if (output_set) link_args.push_back("-o"), link_args.push_back(output);
+        status = Run::exit_status(Run::spawn(link_args, -1, -1, -1, 0));
+        if (status == 127) diag_driver_message(true, "--native-link: could not run system cc");
+    }
+    for (const String& path : objects) unlink(path.c_str());
+    rmdir(dir.c_str());
+    return status;
+#else
+    static_cast<void>(argc), static_cast<void>(argv);
+    fatal("--native-link requires an x86-64 Linux host");
+#endif
+}
+
 int main_on_large_stack(int argc, char** argv) {
     using namespace Ftl;
     auto [rsp_argc, rsp_argv] = expand_response_files(argc, argv);
     argc = rsp_argc, argv = rsp_argv;
+    if (argc >= 2 && StringView(argv[1]) == "--native-link") return native_link(argc, argv);
     if (argc >= 2 && std::strcmp(argv[1], "help") == 0) help(argc > 2 ? argv[2] : nullptr);
     if (argc >= 2 && std::strcmp(argv[1], "run") == 0) return Run::main(argc, argv, 2, false);
     if (argc >= 2 && std::strcmp(argv[1], "upgrade") == 0)

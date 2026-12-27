@@ -62,7 +62,21 @@ ftlc --native-object -O3 kernel.cpp -o kernel.o
 cc -shared -Wl,-z,defs,-z,text kernel.o -o libkernel.so
 ```
 
-The host compiler supplies `main`, OpenMP directive handling, startup and library selection.
+Alternatively, place `--native-link` first to compile each C ABI source with FTLC and
+invoke the system `cc` driver for startup files and linking. This mode accepts a simple
+`int main()` or `int main(int, char**)` with the same runtime restrictions as the kernels.
+Use a native object built with `--native-object` or `--native-link -c`, never an ordinary
+FTLC source wrapper. Link inputs retain their order. No C++ standard library is added.
+
+```sh
+ftlc --native-link -shared -O3 kernel.cpp -Wl,-z,defs -o libkernel.so
+echo 'extern "C" double twice(double); int main() { return twice(21.) != 42.; }' > check.cpp
+ftlc --native-link check.cpp -L. -lkernel -Wl,-rpath,'$ORIGIN' -o check
+./check
+```
+
+This mode also accepts prebuilt libraries via `-L`, `-l`, .a or .so paths and linker
+options via `-Wl,` or `-Xlinker`. Supply an ABI-compatible toolchain on PATH.
 Compile the parallel region in the host file. Its workers can call these kernels, and the kernels
 can make direct calls to C functions in prebuilt libraries. Supply any required headers with `-I`.
 Run `sh tests/native_object.sh ./build/stage1` for shared library and archive examples.
