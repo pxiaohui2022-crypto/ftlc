@@ -220,6 +220,56 @@ reports named module interfaces, partitions and imports from the preprocessed
 input. Use one input per scan. This does not build or load module interfaces,
 resolve header units or enable compilation of named modules.
 
+## Compiling named modules
+
+On x86-64 Linux, `-fmodules` without `-E` uses native C++ objects. Build
+the provider first. Run each command in the same working directory.
+
+```sh
+printf '%s\n' 'export module math;' 'export int twice(int n) { return 2*n; }' >math.cppm
+printf '%s\n' 'import math;' 'int main() { return twice(21) != 42; }' >main.cpp
+ftlc -std=c++26 -fmodules -c math.cppm -o math.o
+ftlc -std=c++26 -fmodules -c main.cpp -o main.o
+ftlc -std=c++26 -fmodules math.o main.o -o main
+./main
+```
+
+The provider writes `.ftlc-modules/math.fmi` and a relocatable ELF object.
+The interface contains preprocessed declarations and retained inline and
+template bodies. It does not import the provider's macros. Each compiler
+uses its own interface format. To link FTLC and GCC objects, compile the
+interface separately with each compiler, and link one provider object.
+
+Use `-fmodules-cache-path=DIR` for a separate directory per build configuration,
+`-fmodule-output=FILE` for a provider and `-fmodule-file=NAME=FILE` for a consumer.
+Use matching language, reflection, contract and target settings. Rebuild
+dependents after a change to an imported interface. An explicit `-MD -MF`
+dependency file lists the interfaces read during compilation.
+
+The experimental subset includes primary interfaces, partitions, implementation
+units and re-exports. It is limited by the native C++ ABI above. Header units,
+dynamic initialization, full two-phase lookup, arbitrary declarations from a
+global module fragment, cross-module overload resolution and the GCC module
+mapper are outside this subset. Run `sh tests/native_modules.sh ./ftlc g++-16`,
+`CXX=g++-16 sh tests/native_modules_abi.sh ./ftlc` and
+`sh tests/native_module_cache.sh ./ftlc` for independent examples.
+
+## C++26 reflection and expansion statements
+
+Use `-std=c++26 -freflection` and `#include <meta>` for the experimental
+reflection subset. Use fully qualified `std::meta` names. Expressions such
+as `^^Record` can be queried in constant evaluation. The supported queries
+include member and base enumeration, offsets, identifiers, enum values and
+selected class template arguments. Splice a type with `typename [:info:]`
+or access a field with `object.[:field:]`. Layout results describe FTLC's
+types, including its own standard library.
+
+Expansion statements support arrays, pairs, tuples, selected constant lists
+and reflection sequences. General iterator ranges, arbitrary tuple-like
+customizations, annotations and code injection are outside this subset.
+See `tests/expansion_statement.sh`, `tests/reflection.sh`,
+`tests/reflection_consteval.sh` and `tests/reflection_templates.sh`.
+
 ## Language and target
 
 ```sh
