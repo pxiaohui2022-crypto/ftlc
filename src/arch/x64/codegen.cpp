@@ -4875,6 +4875,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     static inline const Vec<Function*> no_table_;
     bool tail_call(const Inst* c) const {
         if (!opt_ || c->op != Op::Call || !c->callee || has_stack_args(c)) return false;
+        if (c->callee->native_return_bytes) return false;
         const Vec<Inst*>& in = c->block->insts;
         usize n = in.size();
         const Inst* hi = n >= 3 && in[n - 2]->op == Op::CallHi && in[n - 2]->ops[0] == c ? in[n - 2] : nullptr;
@@ -7504,6 +7505,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     if (native_object_ && i->callee->undefined && i->callee->name == "printf")
                         a_.mov_ri(RAX, fi, false);
                     out_.calls.push_back({a_.call(), i->callee});
+                    // A SysV callee only defines the low byte(s). FTLC uses
+                    // promoted integers internally, including in comparisons.
+                    switch (i->callee->native_return_bytes) {
+                        case -1: a_.movsx8(RAX, RAX, false); break;
+                        case -2: a_.movsx16(RAX, RAX, false); break;
+                        case 1: a_.movzx8(RAX, RAX); break;
+                        case 2: a_.movzx16(RAX, RAX); break;
+                    }
                 }
                 if (stack_bytes) a_.alu_ri(Alu::Add, RSP, stack_bytes, true);
                 load_pinned_masks();

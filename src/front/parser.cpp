@@ -244,6 +244,17 @@ Program Parser::run() {
     prog_.vec_grow[1] = hook(HookId::rt_vec_grow);
     if (view_on_) prog_.view = build_view();
     prog_.fn_ids = first_func_id + i64(func_by_id_.size()) - 1;
+    if (parse_setup.native_cxx && cxx())
+        for (Func* f : prog_.funcs) {
+            if (f == global_init_ || f->extern_c || f == prog_.main || f->runtime || f->implicit || f->tmpl_inst
+                || f->dispatcher || f->declared_inline || f->is_static || (f->attrs & FnAttr::Internal))
+                continue;
+            if (f->ns && ns_prefix(f->ns).find("(anonymous") != String::npos) continue;
+            String n = f->in_class || f->method ? String{} : native_cxx_name(f);
+            if (n.empty() && f->body && !f->lazy)
+                fatal("-fnative-cxx: unsupported exported C++ definition '{}'", interner().name(f->name));
+            if (!n.empty()) prog_.native_cxx_names.emplace(f, std::move(n));
+        }
     return std::move(prog_);
 }
 

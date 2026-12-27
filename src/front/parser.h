@@ -20,6 +20,7 @@ struct ParseSetup {
     const Vec<u8>* unit_langs = nullptr;
     usize c_lib_begin = 0, c_lib_end = 0;
     bool main_optional = false;
+    bool native_cxx = false;
 };
 extern ParseSetup parse_setup;
 

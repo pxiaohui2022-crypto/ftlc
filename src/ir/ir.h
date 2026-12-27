@@ -450,6 +450,7 @@ struct Function {
     bool fnptr_thunk = false;
     bool fnptr_unchecked = false;
     bool undefined = false;
+    i8 native_return_bytes = 0; // Signedness of the width selects sign/zero extension.
     bool undefined_called = false;
     bool may_rem = false;
     bool may_div = false;

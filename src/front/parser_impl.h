@@ -751,6 +751,7 @@ class Parser {
     Func* dyn_typeid_ = nullptr;
     String mangle(Type* t);
     String mangle_plain(Type* t);
+    String native_cxx_name(Func* f);
     UnorderedMap<String, Var*> typeids_;
     UnorderedMap<String, u32> typeid_names_;
     UnorderedMap<StructDef*, Var*> class_typeids_;

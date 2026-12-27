@@ -81,12 +81,32 @@ The kernels can make direct calls to C functions in prebuilt libraries. Supply a
 Run `sh tests/native_object.sh ./build/stage1` for shared library and archive examples.
 
 The supported boundary is fixed-arity functions with integer, float, double and data pointer arguments,
-returning void, a 32- or 64-bit integer, a float, a double or a data pointer. Keep storage ownership,
+returning void, an integer up to 64 bits, a float, a double or a data pointer. Keep storage ownership,
 callbacks, exceptions, TLS and runtime initialization on the host. Do not pass C++ library objects
 or FTLC function IDs across this interface. Only position-independent code with direct calls and
 simple read-only data is supported. Unsupported relocations, including absolute jump tables, fail
 at emission. This mode has no startup CPU check, so choose a compatible target ISA.
 Ordinary `-c` retains the original FTLC unit format. Link native objects with the host toolchain.
+
+### Experimental C++ free functions
+
+On Linux x86-64, add `-fnative-cxx` after the native mode option to import
+and export ordinary non-inline free functions with Itanium C++ linkage.
+Names can include namespaces and overloads. Signatures can use built-in
+integers up to 64 bits, float, double, void, and single-level pointers
+or references to those scalar types. Keep the same declarations in both
+translation units and use the host C++ driver when linking its runtime.
+
+```sh
+ftlc --native-link -fnative-cxx -O3 -c math.cpp -o math.o
+g++ -O3 main.cpp math.o -o run
+sh tests/native_cxx.sh ./ftlc
+```
+
+Keep C++ objects, templates, methods, function pointers, variadic functions,
+global constructors, TLS and exceptions off this boundary. Do not let an
+exception unwind through a native frame. This subset does not offer a
+compatible C++ standard library or the full Itanium ABI.
 
 ### Experimental C++ OpenMP subset
 

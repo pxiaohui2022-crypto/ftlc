@@ -504,7 +504,8 @@ class Lowerer {
         if (opts.native_object)
             for (Func* f : prog.roots) {
                 Function* fn = LowerShared::node_of(f).irf;
-                mod.host_exports.push_back({fn, fn->name});
+                auto it = prog.native_cxx_names.find(f);
+                mod.host_exports.push_back({fn, it == prog.native_cxx_names.end() ? fn->name : it->second});
             }
         if (prog.exc_active) mod.exc_flag = prog.exc_active->id;
         mod.fn_ids = prog.fn_ids;

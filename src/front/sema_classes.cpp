@@ -8366,6 +8366,56 @@ struct ItaniumSubst {
 };
 }
 
+String Parser::native_cxx_name(Func* f) {
+    // Restrict the boundary to ordinary functions, with no object layout,
+    // hidden parameters, template argument encoding or exception transport.
+    if (f->hidden || f->va || f->ty->variadic || f->ty->kind != TypeKind::Func) return {};
+    auto simple = [](Type* t) {
+        if (t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref) {
+            if (t->mem_of || t->copy_in || t->nullp) return false;
+            t = t->base;
+        }
+        return !t->is_enum && t->kind <= TypeKind::Double;
+    };
+    if (!simple(f->ty->base)) return {};
+    StringView name = interner().name(f->name);
+    String prefix = ns_prefix(f->ns);
+    if (name.starts_with(prefix)) name.remove_prefix(prefix.size());
+    auto ident = [](StringView s) {
+        return !s.empty() && s.find_first_not_of("_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") == StringView::npos;
+    };
+    if (!ident(name)) return {};
+    String result = "_Z";
+    Vec<StringView> scopes;
+    for (u32 n = f->ns; n; n = nss_[n].parent) {
+        if (!nss_[n].sym) return {};
+        StringView id = interner().name(nss_[n].sym);
+        if (!ident(id) || id == "std") return {};
+        scopes.push_back(id);
+    }
+    if (!scopes.empty()) result += 'N';
+    for (usize k = scopes.size(); k; --k) {
+        result += std::to_string(scopes[k-1].size());
+        result += scopes[k-1];
+    }
+    result += std::to_string(name.size());
+    result += name;
+    if (!scopes.empty()) result += 'E';
+    if (f->ty->params.empty()) return result + "v";
+    String plain;
+    for (Type* p : f->ty->params) {
+        if (!simple(p)) return {};
+        plain += mangle_plain(p->cv ? p->unq : p);
+    }
+    // Each enclosing namespace consumes a substitution slot before
+    // repeated parameter types (e.g. multiple output references).
+    ItaniumSubst s{plain, {}, false};
+    s.table.resize(scopes.size());
+    usize i = 0;
+    while (i < plain.size() && !s.bad) result += s.type(i);
+    return s.bad || i != plain.size() ? String{} : result;
+}
+
 String Parser::mangle(Type* t) {
     String plain = mangle_plain(t);
     ItaniumSubst s{plain, {}, false};

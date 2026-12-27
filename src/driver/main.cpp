@@ -266,6 +266,7 @@ struct Options {
     bool dump_macros = false;
     bool assembly = false;
     bool native_object = false;
+    bool native_cxx = false;
     bool native_omp = false;
     bool output_set = false;
     bool deps = false;
@@ -399,6 +400,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-c\tcompile only: one .o file per source file\n"
      "-S\twrite an assembly listing (.s)\n"
      "--native-object\twrite an x86-64 Linux ELF object for C ABI kernels\n"
+     "  -fnative-cxx\taccept simple Itanium C++ free-function interfaces in native mode\n"
      "--native-link\tcompile C ABI sources with FTLC and link native inputs using system cc (first option)\n"
      "  -fopenmp\tenable a subset of C++ parallel and parallel for in the native modes\n"
      "-g\tadd debug information (-O0 unless -O is given)\n"
@@ -924,6 +926,7 @@ Options parse_args(int argc, char** argv) {
         else if (a == "-dM") o.dump_macros = true;
         else if (a == "-S") o.assembly = true;
         else if (a == "--native-object") o.native_object = true;
+        else if (a == "-fnative-cxx" && o.native_object) o.native_cxx = true;
         else if (a == "-fsyntax-only") o.syntax_only = true;
         else if (a.starts_with("-j") && (a.size() > 2 || i + 1 < argc)) {
             const char* n = a.size() > 2 ? a.c_str() + 2 : argv[++i];
@@ -3150,6 +3153,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         emitters = Plugin::with_hook(lx.plugins_used, true);
     Plugin::whole_program = !object;
     parse_setup.main_optional = opt.assembly || object || opt.reactor || opt.native_object;
+    parse_setup.native_cxx = opt.native_cxx;
     Program prog = parse(lx, user_start, cxx);
     if (opt.test_crash == 1) raise(SIGSEGV);
     if (opt.test_crash == 2) Ftl::fatal("internal: a check failed (--test-crash=internal)");
@@ -3215,11 +3219,13 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 || t->kind == TypeKind::Float || t->kind == TypeKind::Double
                 || (t->kind == TypeKind::Ptr && t->base->kind != TypeKind::Func);
         };
-        if ((cxx && !f->extern_c && f != prog.main) || f->ty->variadic || f->va || f->hidden
-            || (f->ty->base->kind != TypeKind::Void && !scalar(f->ty->base))
-            || !std::all_of(f->ty->params.begin(), f->ty->params.end(), [&](const Type* t) {
-                return scalar(t) || (t->is_integer() && t->size < 4);
-            }))
+        bool cpp = prog.native_cxx_names.contains(f);
+        auto argument = [&](const Type* t) {
+            return scalar(t) || (cpp && t->kind == TypeKind::Ref) || (t->is_integer() && t->size < 4);
+        };
+        if ((cxx && !f->extern_c && f != prog.main && !cpp) || f->ty->variadic || f->va || f->hidden
+            || (f->ty->base->kind != TypeKind::Void && !argument(f->ty->base))
+            || !std::all_of(f->ty->params.begin(), f->ty->params.end(), argument))
             fatal("--native-object: unsupported C ABI signature for '{}'", interner().name(f->name));
     };
     if (opt.native_object) {
@@ -3245,11 +3251,14 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         prog.roots.clear();
         for (Func* f : prog.funcs)
             if (f->body && !f->runtime && !f->lazy && !f->dispatcher && !f->implicit
-                && !(f->attrs & FnAttr::Internal) && (!cxx || f->extern_c || f == prog.main)) {
+                && !(f->attrs & FnAttr::Internal) && (!cxx || f->extern_c || f == prog.main || prog.native_cxx_names.contains(f))) {
                 native_signature(f);
                 prog.roots.push_back(f);
             }
-        if (prog.roots.empty()) fatal("--native-object: no C-linkage functions to export");
+        if (prog.roots.empty()) {
+            if (opt.native_cxx) fatal("-fnative-cxx: no supported functions to export");
+            fatal("--native-object: no C-linkage functions to export");
+        }
     } else if (!prog.main) {
         if (!opt.assembly && !opt.reactor) fatal("undefined reference to 'main'");
         for (Func* f : prog.funcs)
@@ -3288,7 +3297,13 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     lo.native_object = opt.native_object;
     IR::Module mod = IR::lower(prog, lo);
     if (opt.native_object) {
-        for (const auto& u : undefined_uses) native_signature(u.fn);
+        for (const auto& u : undefined_uses) {
+            native_signature(u.fn);
+            const Type* ret = u.fn->ty->base;
+            if (ret->is_integer() && ret->size < 4)
+                u.irf->native_return_bytes = ret->bit_unsigned() ? i8(ret->size) : -i8(ret->size);
+            if (auto it = prog.native_cxx_names.find(u.fn); it != prog.native_cxx_names.end()) u.irf->name = it->second;
+        }
         for (const auto* f : mod.funcs) {
             // These helpers use only arithmetic and local data. Keep their
             // definitions private to each object.
