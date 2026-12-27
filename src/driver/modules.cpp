@@ -9,7 +9,7 @@ struct NativeModules {
     const Options& opt;
     Vec<String>& deps;
     String owner;
-    struct Fragment { bool visible; String text; };
+    struct Fragment { bool visible, global; String text; };
     Vec<Fragment> fragments;
     bool interface = false, partition = false, private_fragment = false;
     struct Edge { String name, fingerprint; bool exported; };
@@ -22,6 +22,7 @@ struct NativeModules {
     UnorderedMap<String, Vec<u32>> imports, exports;
     static u32 private_scope(const String& name) { return interner().intern("<module:" + name + ">"); }
     UnorderedMap<u32, String> imported_lines;
+    UnorderedSet<u32> global_lines;
     u32 last_line = 0, first_owned = 0;
     static inline NativeModules* current = nullptr;
 
@@ -42,6 +43,7 @@ struct NativeModules {
             return current->imported_lines.contains(at.line);
         };
         parse_setup.native_module_at = [](SrcLoc at) -> StringView {
+            if (current->global_lines.contains(at.line)) return {};
             auto it = current->imported_lines.find(at.line);
             if (it != current->imported_lines.end()) return it->second;
             if (current->first_owned && at.line >= current->first_owned) return current->owner;
@@ -112,7 +114,7 @@ struct NativeModules {
         for (const Edge& edge : edges)
             put_field(data, edge.exported ? "export" : "import", edge.name + " " + edge.fingerprint);
         for (const Fragment& part : fragments)
-            put_field(data, part.visible ? "api" : "internal", part.text);
+            put_field(data, part.global ? "global" : part.visible ? "api" : "internal", part.text);
         put_field(data, "end", std::to_string(fnv1a(data)));
         String file = output_path();
         if (int e = write_file_atomically(file, data, true))
@@ -188,19 +190,23 @@ struct NativeModules {
         // in template definitions. Only an implementation sees them directly.
         String local = "#" + name;
         if (fresh && !same_module) imports[name].push_back(private_scope(local));
-        while (in.starts_with("api ") || in.starts_with("internal ")) {
+        String gmf = "!" + name;
+        while (in.starts_with("api ") || in.starts_with("internal ") || in.starts_with("global ")) {
             bool api = in.starts_with("api ");
-            StringView part = field(api ? "api" : "internal");
+            bool global = in.starts_with("global ");
+            StringView part = field(global ? "global" : api ? "api" : "internal");
             if (!fresh || part.empty()) continue;
+            if (global) imports[name].push_back(private_scope(gmf));
             usize before = out.size();
             lex_source(part.data(), part.data()+part.size(), {last_line+1, 1}, lx, out);
             for (usize i = before; i < out.size(); ++i) {
                 last_line = max(last_line, out[i].line);
                 imported_lines.try_emplace(out[i].line, name);
+                if (global) global_lines.insert(out[i].line);
             }
             lx.pasted_name = true;
-            if (before != out.size() && (api ? !expose : !same_module))
-                sections.push_back({api ? name : local, before, out.size()});
+            if (before != out.size() && (global || (api ? !expose : !same_module)))
+                sections.push_back({global ? gmf : api ? name : local, before, out.size()});
         }
         usize size = data.size() - in.size();
         if (field("end") != std::to_string(fnv1a(StringView(data).substr(0, size))) || !in.empty()) bad();
@@ -281,6 +287,11 @@ struct NativeModules {
                         interface = exp;
                         partition = name.find(':') != String::npos;
                         first_owned = ts[i-1].line;
+                        // Includes can use logical lines beyond first_owned.
+                        // Attachment follows token order, not file numbering.
+                        if (fragment)
+                            for (usize k = base; k < start; ++k)
+                                if (ts[k].line > first_owned) global_lines.insert(ts[k].line);
                         if (!exp && !partition) load(name, lx, out, true, false, loc);
                     } else {
                         if (exp && (!interface || private_fragment)) fatal(loc, "export import outside an interface");
@@ -312,7 +323,8 @@ struct NativeModules {
                 bool qualified = false;
                 bool keep = tok(i) == Tok::KwTemplate, function = false, assigned = false;
                 bool visible = exported || exp;
-                bool record = !owner.empty() && (interface || partition) && !private_fragment;
+                bool global = fragment && owner.empty();
+                bool record = global || (!owner.empty() && (interface || partition) && !private_fragment);
                 bool block = false;
                 while (i < end && tok(i) != Tok::Eof) {
                     Tok k = tok(i);
@@ -350,8 +362,8 @@ struct NativeModules {
                 if (!record || tok(begin) == Tok::KwStatic || word(begin) == "static_assert") continue;
                 // Qualified definitions already have a declaration.
                 if (body && !keep && qualified) continue;
-                if (fragments.empty() || fragments.back().visible != visible)
-                    fragments.push_back({visible, {}});
+                if (fragments.empty() || fragments.back().visible != visible || fragments.back().global != global)
+                    fragments.push_back({visible, global, {}});
                 String& dest = fragments.back().text;
                 dest += prefix;
                 if (body && !keep) {

@@ -1510,6 +1510,32 @@ Type* Parser::struct_spec() {
     if (!cxx() && !anon && !runtime_tags_.empty() && in_runtime())
         if (auto it = runtime_tags_.find(key); it != runtime_tags_.end()) rt_slot = &it->second;
     Type*& slot = rt_slot ? *rt_slot : anon && !td_anon ? anon_slot : tags_[key];
+    // A definition from a global module fragment and the same definition
+    // in an included header denote one type. Its hidden lookup scope does
+    // not establish a different C++ entity.
+    if (parse_setup.native_module_dependency && !slot && !anon && !nest && !class_body_depth_ && !depth()
+        && !in_runtime() && is(Tok::LBrace) && parse_setup.native_module_at(loc).empty() && name < table_.size()) {
+        for (const Entry& e : table_[name]) {
+            if (e.kind != EntryKind::Type || e.depth || e.member || e.rt || e.ns == cur_ns_
+                || !same_module_scope(e.ns, cur_ns_)) continue;
+            Type* t = static_cast<Type*>(e.p);
+            if (!t->is_struct() || t->sd->tmpl || t->sd->name != name || !t->sd->complete) continue;
+            usize at = t->sd->def_pos;
+            if (at < 2 || !parse_setup.native_module_at(toks_[at].loc()).empty()) continue;
+            if (toks_[at].kind != Tok::LBrace || toks_[at-1].kind != Tok::Ident || toks_[pos_-1].kind != Tok::Ident
+                || toks_[at-1].sym != name || toks_[pos_-1].sym != name
+                || toks_[closer(at)+1].kind != Tok::Semi || toks_[closer(pos_)+1].kind != Tok::Semi
+                || tu_first_difference(at-2, pos_-2) != SIZE_MAX)
+                fatal(loc, "conflicting global module definitions of '{}'", interner().name(name));
+            slot = t;
+            break;
+        }
+        if (slot) {
+            declare(name, EntryKind::Type, slot, 0, loc);
+            skip_class_body();
+            return slot;
+        }
+    }
     if (!cxx() && slot && !anon && !rt_slot && depth() == 0 && !nested_outer_ && slot->is_struct()
         && slot->sd->complete && slot->sd->def_pos && slot->sd->def_pos < user_start_ && !in_runtime()
         && (is(Tok::LBrace) || (is(Tok::Semi) && unit_defines_tag(name)))) {

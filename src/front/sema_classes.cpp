@@ -8117,6 +8117,7 @@ String Parser::mangle_plain(Type* t) {
             int depth = 0;
             bool in_std = false;
             for (u32 ns = t->sd->ns; ns; ns = nss_[ns].parent) {
+                if (module_root(ns)) break;
                 StringView sn = interner().name(nss_[ns].sym);
                 in_std = !nss_[ns].parent && sn == "std";
                 r = (in_std ? String("St") : std::to_string(sn.size()) + String(sn)) + r;
