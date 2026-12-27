@@ -142,10 +142,11 @@ EOF
 
 cat >by_value.cpp <<'EOF'
 #include <string>
-std::string echo(std::string s) { return s; }
+struct Custom { std::string s; ~Custom() {} };
+void reject(Custom) {}
 EOF
 if "$c" --native-link -fnative-cxx -fgnu-string-abi -c by_value.cpp -o bad.o 2>err; then exit 1; fi
-grep -q "unsupported exported C++ definition 'echo'" err
+grep -q "unsupported exported C++ definition 'reject'" err
 echo 'export module text; export int f(){return 1;}' >text.cpp
 echo 'import text; int main(){return f()!=1;}' >import.cpp
 "$c" --native-link -fmodules -fgnu-string-abi -c text.cpp -o text.o

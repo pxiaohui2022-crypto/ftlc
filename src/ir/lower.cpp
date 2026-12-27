@@ -264,7 +264,7 @@ void native_aggregate_abi(const Func* src, Function& f) {
     u64 stack_bound = 8 * f.params.size();
     for (usize k = f.reg_ret ? 1 : 0; k < f.params.size(); ++k) {
         Type* p = src->ty->params[k];
-        if (!p->copy_in || native_owned_vector_type(p->base)) {
+        if (!p->copy_in || native_owned_type(p->base)) {
             ++(p->is_float() ? xi : gi);
             ++param;
             continue;

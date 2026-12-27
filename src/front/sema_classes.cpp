@@ -8517,23 +8517,24 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
         }
         return t->align == align;
     };
-    auto string_ref = [](const Type* t) {
-        return (t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref) && !t->copy_in && !t->mem_of
-            && !t->nullp && t->base && t->base->is_struct() && t->base->sd && t->base->sd->gnu_string;
+    auto string_arg = [](const Type* t) {
+        if ((t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref) && !t->mem_of && !t->nullp)
+            t = t->base;
+        return t && t->is_struct() && t->sd && t->sd->gnu_string;
     };
     auto simple = [&](Type* t) {
-        if (string_ref(t)) return true;
+        if (string_arg(t)) return true;
         if (scalar(t)) return true;
         if ((t->kind != TypeKind::Ptr && t->kind != TypeKind::Ref) || t->mem_of || t->copy_in || t->nullp) return false;
         Type* p = t->base;
-        if (parse_setup.gnu_vector_abi && native_owned_vector_type(p)) return true;
+        if (native_owned_type(p)) return true;
         if (p->is_struct() && p->sd && (p->sd->std_array || p->sd->std_span)) return native_aggregate_type(p);
         return plain_class(p);
     };
     bool special = f->is_ctor || f->method == S_dtor;
     if (special ? !has_this || f->ty->base->kind != TypeKind::Void : !ident(name)) return {};
     auto by_value = [](Type* p) {
-        return native_aggregate_type(p) || (parse_setup.gnu_vector_abi && native_owned_vector_type(p));
+        return native_aggregate_type(p) || native_owned_type(p);
     };
     // A non-template function's return type is not part of a local name.
     if (!local_scope && (sret ? !by_value(f->ty->base) : !simple(f->ty->base))) return {};
@@ -8576,7 +8577,10 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
     else {
         result += std::to_string(name.size());
         result += name;
-        if (string_ref(f->ty->base) && none_of(f->ty->params, string_ref)) result += "B5cxx11";
+        // The hidden return slot does not make the cxx11 tag visible.
+        if (string_arg(f->ty->base)
+            && std::none_of(f->ty->params.begin() + f->hidden, f->ty->params.end(), string_arg))
+            result += "B5cxx11";
     }
     if (!scopes.empty()) result += 'E';
     if (f->ty->params.size() == f->hidden) result += 'v';
@@ -9670,8 +9674,8 @@ bool trivially_copyable(Type* t) { return trivial_copy(t); }
 
 // The Itanium caller owns the temporary for an indirectly passed
 // non-trivial value. Do not flatten it as an ordinary SysV stack object.
-bool native_owned_vector_type(Type* t) {
-    if (native_vector_element(t)) return true;
+bool native_owned_type(Type* t) {
+    if (native_vector_element(t) || (t->is_struct() && t->sd && t->sd->gnu_string)) return true;
     if (!t->is_struct() || !t->sd || t->align != 8) return false;
     const StructDef& sd = *t->sd;
     if (!sd.complete || !sd.user_class || sd.tmpl || sd.outer || sd.local_class || sd.is_union
@@ -9686,7 +9690,7 @@ bool native_owned_vector_type(Type* t) {
         Type* p = field.ty;
         if (field.align || field.packed_align || field.bit_width || field.no_unique || field.in_union
             || field.anon_of || field.is_volatile || !p || !p->size || p->align > 8) return false;
-        if (native_vector_element(p)) owns = true;
+        if (native_vector_element(p) || (p->is_struct() && p->sd && p->sd->gnu_string)) owns = true;
         else if (!p->is_arith() || p->atomic || p->is_enum || p->bitw || p->size > 8) return false;
         off = (off + p->align - 1) & -u64(p->align);
         if (field.offset != off) return false;

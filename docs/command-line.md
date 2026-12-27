@@ -150,7 +150,7 @@ can be parameters or return values. Non-inline constructors (including copy
 and move) and destructors, including out-of-class `= default` definitions,
 use the Itanium complete-object symbols C1/D1.
 Definitions also export the equivalent base-object symbols C2/D2. Classes
-with non-trivial destructors must not cross this boundary by value. Bit-fields,
+with user-defined destructors must not cross this boundary by value. Bit-fields,
 custom packing, over-aligned layouts and `abi_tag` attributes are outside
 this subset.
 
@@ -175,6 +175,7 @@ The host must use `_GLIBCXX_USE_CXX11_ABI=1`. The native linker adds
 ftlc --native-link -fnative-cxx -fgnu-string-abi -O3 -c text.cpp -o text.o
 g++ main.cpp text.o -o run
 sh tests/native_gnu_string.sh ./ftlc
+sh tests/native_gnu_string_value.sh ./ftlc
 ```
 
 The supported type uses `char`, `std::char_traits<char>` and
@@ -184,9 +185,13 @@ copying, moving, growth and destruction call libstdc++. The subset
 includes data access, indexing, size, capacity, reserve, resize, assign,
 append, push_back, clear, swap and shrink_to_fit. C++ functions may
 exchange pointers and references to strings and simple records containing
-strings. Passing or returning these objects by value, other string
-specializations and exception propagation through native FTLC frames
-are outside this interface. The standalone runtime retains its own ABI.
+strings. C++ free functions can also pass and return strings by value,
+including naturally aligned records of strings and supported arithmetic
+fields with implicit constructors and destructors. The caller constructs
+and destroys the argument temporary and supplies storage for the result.
+Other string specializations and exception propagation through native
+FTLC frames are outside this interface. The standalone runtime retains
+its own ABI.
 
 Free functions can pass and return the same trivial structs by value.
 Classes with non-trivial or deleted copy/move constructors, explicit
