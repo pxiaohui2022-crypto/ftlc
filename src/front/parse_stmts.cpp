@@ -1480,7 +1480,9 @@ const Vec<u32>* Parser::static_binding(usize at) {
     return &(sb_rewritten_[u32(at)] = std::move(names));
 }
 
-void Parser::bind_names(Var* obj, const Vec<u32>& names, Vec<Stmt*>& out, SrcLoc loc, bool global) {
+void Parser::bind_names(Var* obj, const Vec<u32>& listed, Vec<Stmt*>& out, SrcLoc loc, bool global, int pack_at) {
+    Vec<u32> expanded;
+    const Vec<u32>& names = pack_at < 0 ? listed : expanded;
     auto add_local = [&](u32 name, Type* ty, SrcLoc at) {
         if (!global) return Parser::add_local(name, ty, at);
         String gn(interner().name(name));
@@ -1495,6 +1497,7 @@ void Parser::bind_names(Var* obj, const Vec<u32>& names, Vec<Stmt*>& out, SrcLoc
     bool named_const = by_ref ? (obj->ty->pcv & Type::cv_const) : (obj->cv & Var::obj_const);
     u8 ecv = cxx() && (obj_const(o) || named_const) ? Type::cv_const : 0;
     if (o->ty->is_struct() && tuple_like(o->ty, ecv)) {
+        if (pack_at >= 0) fatal(loc, "structured binding packs with user-defined tuple_size are not supported");
         auto has_member_get = [&](auto& self, const StructDef* sd) -> bool {
             return any_of(sd->member_templates, [&](TemplateDef* m) {
                 const Token& first = toks_[m->pos];
@@ -1616,6 +1619,24 @@ void Parser::bind_names(Var* obj, const Vec<u32>& names, Vec<Stmt*>& out, SrcLoc
     if (o->ty->kind == TypeKind::Array) elems = o->ty->count;
     else if (o->ty->is_class())
         elems = count_if(o->ty->sd->fields, [](const Field& f) { return f.name != 0; });
+    if (pack_at >= 0) {
+        if (elems < 0) fatal(loc, "cannot decompose '{}'", Types::display(o->ty));
+        i64 fixed = i64(listed.size()) - 1;
+        if (fixed > elems) fatal(loc, "structured binding needs at least {} elements, but has {}", fixed, elems);
+        // Use the same scoped names as function packs, including the marker for an empty pack.
+        u32 sym = listed[pack_at];
+        if (interner().name(sym) != "_") {
+            const Entry* prev = lookup(sym);
+            const Entry* marker = lookup(pack_elem_sym(sym, -1));
+            if ((prev && prev->depth == depth()) || (marker && marker->depth == depth())
+                || count_if(listed, [&](u32 n) { return n == sym; }) > 1)
+                fatal(loc, "redeclaration of '{}'", interner().name(sym));
+        }
+        declare_pack(sym);
+        for (int i = 0; i < pack_at; ++i) expanded.push_back(listed[i]);
+        for (int i = 0; i < elems - fixed; ++i) expanded.push_back(pack_elem_sym(sym, i));
+        for (usize i = pack_at + 1; i < listed.size(); ++i) expanded.push_back(listed[i]);
+    }
     auto poison_names = [&] { for (u32 n : names) poison_.push_back({n, diag_errors() + 1, poison_inst()}); };
     if (cxx() && elems >= 0 && i64(names.size()) != elems && !in_runtime()) {
         poison_names();
@@ -1679,11 +1700,18 @@ void Parser::bind_anon_union(Var* v, SrcLoc loc) {
     }
 }
 
-Vec<u32> Parser::binding_names() {
+Vec<u32> Parser::binding_names(int* pack_at) {
     expect(Tok::LBrack);
     Vec<u32> names;
-    do names.push_back(expect(Tok::Ident).sym);
-    while (accept(Tok::Comma));
+    do {
+        if (pack_at && lex_options.cxx26 && is(Tok::Ellipsis)) {
+            if (!in_template_code()) fatal(peek().loc(), "structured binding pack outside a template");
+            if (*pack_at >= 0) fatal(peek().loc(), "multiple packs in structured binding");
+            *pack_at = int(names.size());
+            next();
+        }
+        names.push_back(expect(Tok::Ident).sym);
+    } while (accept(Tok::Comma));
     expect(Tok::RBrack);
     return names;
 }
@@ -1788,7 +1816,8 @@ Stmt* Parser::local_decl() {
         && (is(Tok::LBrack) || ((is(Tok::Amp) || is(Tok::AmpAmp)) && peek(1).kind == Tok::LBrack))) {
         bool rref_decl = is(Tok::AmpAmp);
         bool by_ref = accept(Tok::Amp) || accept(Tok::AmpAmp);
-        Vec<u32> names = binding_names();
+        int pack_at = -1;
+        Vec<u32> names = binding_names(&pack_at);
         usize tmark = temps_.size();
         Expr* init;
         bool copy_init = accept(Tok::Assign);
@@ -1822,7 +1851,7 @@ Stmt* Parser::local_decl() {
         group->list().push_back(d);
         if (Expr* t = flush_temps(tmark)) group->list().push_back(expr_stmt(t, loc));
         if (!by_ref) register_live(hidden);
-        bind_names(hidden, names, group->list(), loc);
+        bind_names(hidden, names, group->list(), loc, false, pack_at);
         expect(Tok::Semi);
         return group;
     }

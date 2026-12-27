@@ -11017,8 +11017,10 @@ void Parser::declare_packs(const Vec<u32>& packs) {
 }
 
 bool Parser::is_param_pack(u32 sym) {
-    if (!pack_names_.contains(sym) || !lookup(pack_elem_sym(sym, -1))) return false;
-    if (const Entry* e = lookup(sym); e && e->depth > 0) return false;
+    if (!pack_names_.contains(sym)) return false;
+    const Entry* marker = lookup(pack_elem_sym(sym, -1));
+    if (!marker) return false;
+    if (const Entry* e = lookup(sym); e && e->depth > 0 && e->depth >= marker->depth) return false;
     return true;
 }
 

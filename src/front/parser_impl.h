@@ -5911,13 +5911,13 @@ class Parser {
     Vec<LazyBusy> lazy_busy_;
     Vec<u32> pending_bindings_;
     Vec<Pair<const Stmt*, Vec<u32>>> range_bindings_;
-    void bind_names(Var* obj, const Vec<u32>& names, Vec<Stmt*>& out, SrcLoc loc, bool global = false);
+    void bind_names(Var* obj, const Vec<u32>& names, Vec<Stmt*>& out, SrcLoc loc, bool global = false, int pack_at = -1);
     UnorderedMap<u32, Vec<u32>> sb_rewritten_;
     const Vec<u32>* static_binding(usize at);
     Expr* sb_array_copy(Var* hidden, Expr* init, bool copy_init, SrcLoc loc);
     void extend_temp(Expr* x, usize tmark);
     Expr* temp_root(Expr* x, usize tmark);
-    Vec<u32> binding_names();
+    Vec<u32> binding_names(int* pack_at = nullptr);
     bool is_init_list(Type* t);
     Expr* make_init_list(Type* il_ty, Expr* list, SrcLoc loc);
     Expr* list_init(Type* cls, Expr* obj, Expr* list, SrcLoc loc, InitKind k = InitKind::List);
