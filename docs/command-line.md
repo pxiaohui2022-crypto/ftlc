@@ -157,8 +157,10 @@ bounds (including zero-argument accessors) and single assignment
 loop bodies are also accepted. Use `collapse(2)` with two directly nested
 rectangular loops using distinct indices. Their combined trip count must
 fit in an unsigned 64-bit integer. Use static, static with chunk size 1, or dynamic
-with an optional positive integer chunk size. Dynamic scheduling assigns work
-using a per-loop atomic counter. Clauses include if, num_threads (a positive
+with an optional positive integer chunk size. Dynamic scheduling uses disjoint
+ranges of chunks with work stealing for teams of 2 to 32 workers and at least
+one chunk per worker pair. Larger teams and short loops share a single counter.
+A team of one runs the loop directly. Clauses include if, num_threads (a positive
 integer or variable), and scalar reductions using +, |, min or max. Other variables
 are shared by reference.
 At the top level of a parallel block, for (static or static,1), single (executed
@@ -168,6 +170,10 @@ nonlocal jumps are outside this subset. Use only well-formed structured blocks.
 There is no OpenMP conformance claim. A direct printf call with supported scalar
 arguments can use the host libc. Other variadic and FTLC runtime calls remain restricted.
 Run `sh tests/native_openmp.sh ./linkcc` for an executable comparison with GCC.
+
+In native mode, link with `-lm` for host scalar math calls. The supported
+signatures use all float or all double arguments and a result of the same
+type. See `tests/native_math.sh` for examples and special-value checks.
 
 ## Named module dependency scans
 

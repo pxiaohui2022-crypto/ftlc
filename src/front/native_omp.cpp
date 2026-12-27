@@ -128,9 +128,14 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
         }
         ++i;
         emit("{");
-        // Keep the contended word off the cache lines read by every
-        // worker for its captures, regardless of caller stack alignment.
-        if (dynamic) emit("unsigned long long __ftl_queue[17]; __ftl_queue[8] = 0;");
+        // Separate counters from each other and from captures, independent
+        // of stack alignment. Bound scratch space, never the team size.
+        if (dynamic) emit(R"(
+enum { __ftl_slots = 32 };
+unsigned long long __ftl_queue[8 * (__ftl_slots + 1) + 1];
+for (int __ftl_s = 1; __ftl_s <= __ftl_slots; ++__ftl_s)
+    __ftl_queue[8 * __ftl_s] = 0;
+)");
         for (const auto& r : reductions) {
             emit("using " + r.type + " = decltype(");
             out.push_back(r.var);
@@ -226,33 +231,44 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
             else emit("{};");
         }
         if (loop) {
-            if (!dynamic) emit("unsigned long long __ftl_tid = omp_get_thread_num(), __ftl_nt = omp_get_num_threads();");
+            emit("unsigned long long __ftl_tid = omp_get_thread_num(), __ftl_nt = omp_get_num_threads();");
             if (dynamic) {
-                // The shared counter allocates unique chunk numbers. No data
-                // is published by the counter itself, so relaxed ordering is
-                // sufficient. Claim numbers rather than offsets to allow
-                // large chunks without wrapping the final increment. Each
-                // worker can overrun the count by one unsuccessful claim.
-                // Use a saturating CAS when even those claims could wrap.
+                // Plain dynamic allows nonmonotonic assignment. Split chunk
+                // numbers into disjoint ranges. Each worker starts locally,
+                // then steals one chunk at a time until every range is empty.
+                // Avoid a quadratic scan for short loops or oversized teams.
+                // A serialized team owns every chunk in order and can run
+                // the original contiguous loop without claiming tickets.
+                // Only ticket uniqueness needs synchronization. At most one
+                // failed fetch-add per worker per range can overshoot its
+                // limit. If even that could wrap, use a saturating CAS.
                 emit("const unsigned long long __ftl_chunk = " + std::to_string(chunk) + ";");
                 emit(R"(
-unsigned long long* __ftl_counter = &__ftl_queue[8];
 const unsigned long long __ftl_count = __ftl_n / __ftl_chunk + (__ftl_n % __ftl_chunk != 0);
+const unsigned long long __ftl_parts = __ftl_nt <= __ftl_slots && __ftl_count >= __ftl_nt * __ftl_nt ? __ftl_nt : 1;
+const unsigned long long __ftl_width = __ftl_count / __ftl_parts, __ftl_extra = __ftl_count % __ftl_parts;
+unsigned long long __ftl_owner = __ftl_parts == 1 ? 0 : __ftl_tid;
+for (unsigned long long __ftl_pass = 0; __ftl_pass < __ftl_parts; ++__ftl_pass) {
+unsigned long long* __ftl_counter = &__ftl_queue[8 * (__ftl_owner + 1)];
+const unsigned long long __ftl_base = __ftl_owner * __ftl_width + (__ftl_owner < __ftl_extra ? __ftl_owner : __ftl_extra);
+const unsigned long long __ftl_limit = __ftl_width + (__ftl_owner < __ftl_extra);
 for (;;) {
+    unsigned long long __ftl_b = 0, __ftl_e = __ftl_n;
+    if (__ftl_nt != 1) {
     unsigned long long __ftl_ticket;
-    if (__ftl_count <= ~0ULL - 0xffffffffULL) {
+    if (__ftl_limit <= ~0ULL - 0xffffffffULL) {
         __ftl_ticket = __atomic_fetch_add(__ftl_counter, 1ULL, 0);
     } else {
         do {
             __ftl_ticket = __atomic_load_n(__ftl_counter, 0);
-        } while (__ftl_ticket < __ftl_count &&
+        } while (__ftl_ticket < __ftl_limit &&
                  !__atomic_compare_exchange_n(__ftl_counter, &__ftl_ticket, __ftl_ticket + 1, false, 0, 0));
     }
-    if (__ftl_ticket >= __ftl_count) break;
-)");
-                if (chunk > 1) emit(R"(
-    unsigned long long __ftl_b = __ftl_ticket * __ftl_chunk;
-    unsigned long long __ftl_e = __ftl_n - __ftl_b > __ftl_chunk ? __ftl_b + __ftl_chunk : __ftl_n;
+    if (__ftl_ticket >= __ftl_limit) break;
+    __ftl_ticket += __ftl_base;
+    __ftl_b = __ftl_ticket * __ftl_chunk;
+    __ftl_e = __ftl_n - __ftl_b > __ftl_chunk ? __ftl_b + __ftl_chunk : __ftl_n;
+    }
 )");
             } else if (cyclic) {
                 emit(R"(
@@ -269,17 +285,12 @@ unsigned long long __ftl_e = __ftl_b + __ftl_q + (__ftl_tid < __ftl_r);
             if (collapse) {
                 // Schedule the row-major iteration space. Empty dimensions
                 // yield no tickets, so no division by zero is evaluated.
-                if (dynamic && chunk == 1) emit("{ unsigned long long __ftl_i = __ftl_ticket;");
-                else if (!cyclic) emit("for (unsigned long long __ftl_i = __ftl_b; __ftl_i < __ftl_e; ++__ftl_i) {");
+                if (!cyclic) emit("for (unsigned long long __ftl_i = __ftl_b; __ftl_i < __ftl_e; ++__ftl_i) {");
                 emit("__ftl_index");
                 out.push_back(index);
                 emit("= (__ftl_index)(__ftl_lo + __ftl_i / __ftl_cols); __ftl_inner");
                 out.push_back(inner);
                 emit("= (__ftl_inner)(__ftl_inner_lo + __ftl_i % __ftl_cols);");
-            } else if (dynamic && chunk == 1) {
-                emit("{ __ftl_index");
-                out.push_back(index);
-                emit("= (__ftl_index)(__ftl_lo + __ftl_ticket);");
             } else if (!cyclic && !inclusive) {
                 // Exclusive contiguous bounds fit the declared index. Keep
                 // the induction in that type so SIMD sees a unit stride.
@@ -349,7 +360,7 @@ unsigned long long __ftl_e = __ftl_b + __ftl_q + (__ftl_tid < __ftl_r);
             out.push_back(in[i++]);
         } while (braced ? depth != 0 : out.back().kind != Tok::Semi);
         if (loop) emit("}");
-        if (dynamic) emit("}");
+        if (dynamic) emit("if (__ftl_nt == 1) break; } if (++__ftl_owner == __ftl_parts) __ftl_owner = 0; }");
         if (!reductions.empty()) {
             emit("GOMP_atomic_start();");
             for (const auto& r : reductions) {
