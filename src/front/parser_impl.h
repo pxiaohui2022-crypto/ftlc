@@ -5348,7 +5348,7 @@ class Parser {
     };
     UnorderedMap<const Type*, EnumDef> enums_;
     // Reflection identities are stable only within this semantic context.
-    enum class MetaKind { Type, Member, Base, Enumerator };
+    enum class MetaKind { Type, Member, Base, Enumerator, Namespace };
     struct MetaEntity {
         MetaKind kind;
         Type* owner;
@@ -5356,7 +5356,7 @@ class Parser {
     };
     Type *meta_info_ = nullptr, *meta_range_ = nullptr, *meta_access_ = nullptr;
     Vec<MetaEntity> meta_entities_;
-    Vec<u32> meta_aliases_;
+    Vec<Pair<u32, u32>> meta_aliases_;
     Vec<Vec<Expr*>> meta_ranges_;
     Vec<AccessClasses> meta_contexts_;
     usize reflection_queries_ = 0;
@@ -5370,6 +5370,8 @@ class Parser {
     MetaEntity reflected(Expr* e);
     Expr* reflection_operand();
     Expr* reflection_call();
+    Expr* reflection_query(StringView name, Expr* arg, Expr* aux, Type* result, SrcLoc loc);
+    Expr* evaluate_reflection(StringView name, i64 id, i64 aux, Type* result, SrcLoc loc);
     Expr* reflection_subscript(Expr* e);
     MetaEntity reflection_splice();
     Type* reflection_offset_type();

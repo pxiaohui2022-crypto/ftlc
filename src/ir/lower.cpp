@@ -3282,6 +3282,7 @@ class Lowerer {
                 cur_->insts.push_back(c);
                 return c;
             }
+            case ExprKind::Reflection: fatal(e->loc, "a reflection query must be evaluated at compile time");
             case ExprKind::Sqrt: return emit(Op::FSqrt, Ty::F64, {value(e->a)});
             case ExprKind::FRound: {
                 Inst* r = emit(Op::FRound, Ty::F64, {value(e->a)});

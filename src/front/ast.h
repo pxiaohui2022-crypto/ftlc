@@ -499,6 +499,7 @@ enum class ExprKind : u8 {
     Desig,
     StmtExpr,
     Ovf,
+    Reflection,
 };
 struct Stmt;
 inline const Vec<Expr*> no_exprs;

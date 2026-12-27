@@ -2650,6 +2650,7 @@ bool Parser::has_effects(Expr* e) {
         case ExprKind::Member:
         case ExprKind::Sqrt:
         case ExprKind::FRound: return has_effects(e->a);
+        case ExprKind::Reflection: return has_effects(e->a) || (e->b && has_effects(e->b));
         case ExprKind::Comma:
         case ExprKind::Ovf: return has_effects(e->a) || has_effects(e->b);
         default: return true;

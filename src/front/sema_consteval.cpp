@@ -1114,6 +1114,24 @@ struct ConstEval {
                 store(a, e->ty, nv);
                 return e->kind == ExprKind::PreInc ? nv : old;
             }
+            case ExprKind::Reflection: {
+                i64 id = eval(e->a), aux = e->b ? eval(e->b) : 0;
+                if (!ok) return 0;
+                Expr* result = p->evaluate_reflection(interner().name(u32(e->ival)), id, aux, e->ty, e->loc);
+                if (!e->ty->is_aggregate()) return result->ival;
+                // Materialize string_view and member_offset in the same object
+                // store as other constant-evaluated aggregates.
+                i64 obj = ptr_of(new_block(e->ty->size), 0);
+                if (!ok) return 0;
+                const auto& fields = e->ty->sd->fields;
+                if (fields.size() != 2) return hard_fail(), 0;
+                bool text = result->kind == ExprKind::Str;
+                i64 a = text ? str_addr(result->ival) : result->ival / 8;
+                i64 b = text ? i64(result->ty->count - 1) : result->ival % 8;
+                store(obj + fields[0].offset, fields[0].ty, a);
+                store(obj + fields[1].offset, fields[1].ty, b);
+                return obj;
+            }
             case ExprKind::Sqrt: return bits(std::sqrt(dbl(eval(e->a))));
             case ExprKind::Fma: {
                 f64 x = dbl(eval(e->args()[0])), y = dbl(eval(e->args()[1]));

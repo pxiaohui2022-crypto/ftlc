@@ -36,7 +36,7 @@ i64 Parser::alias_identity(u32 sym) {
     if (!lex_options.reflection || !cxx() || in_runtime()) return 0;
     // Type entries normally hold the canonical type alone. A negative value
     // records a distinct C++ alias declaration without changing type equality.
-    meta_aliases_.push_back(sym);
+    meta_aliases_.push_back({sym, cur_ns_});
     return -i64(meta_aliases_.size());
 }
 
@@ -64,31 +64,46 @@ Expr* Parser::reflection_operand() {
     ++reflection_queries_;
     SrcLoc loc = next().loc();
     expect(Tok::Caret);
-    if (is(Tok::Ident) && peek(1).kind == Tok::ColonColon && peek(2).kind == Tok::Ident) {
-        if (Type* t = typedef_named(peek().sym)) {
-            u32 name = peek(2).sym;
+    if (is(Tok::ColonColon) && peek(1).kind != Tok::Ident) {
+        next();
+        return reflect_entity({MetaKind::Namespace, void_type, 0}, loc);
+    }
+    if (is_ident(S_std) && peek(1).kind != Tok::ColonColon) {
+        next();
+        return reflect_entity({MetaKind::Namespace, void_type, usize(qual_std)}, loc);
+    }
+    usize last = 0;
+    int ns = qual_chain(0, &last);
+    const Entry* entry = peek(last).kind == Tok::Ident ? lookup_q(ns, peek(last).sym) : nullptr;
+    if (entry && entry->kind == EntryKind::Namespace) {
+        pos_ += last + 1;
+        return reflect_entity({MetaKind::Namespace, void_type, usize(entry->value)}, loc);
+    }
+    if (entry && entry->kind == EntryKind::Type && peek(last + 1).kind == Tok::ColonColon
+        && peek(last + 2).kind == Tok::Ident) {
+        if (Type* t = static_cast<Type*>(entry->p)) {
+            u32 name = peek(last + 2).sym;
             complete_grown(t);
             if (t->is_struct() && t->sd)
                 for (usize i = 0; i < t->sd->fields.size(); ++i)
                     if (t->sd->fields[i].name == name) {
                         check_member_access(t, name, loc);
-                        pos_ += 3;
+                        pos_ += last + 3;
                         return reflect_entity({MetaKind::Member, t, i}, loc);
                     }
             if (const auto* values = enum_scope(t))
                 for (usize i = 0; i < values->size(); ++i)
                     if ((*values)[i].first == name) {
-                        pos_ += 3;
+                        pos_ += last + 3;
                         return reflect_entity({MetaKind::Enumerator, t, i}, loc);
                     }
         }
     }
     if (!is_type_start(0)) fatal(loc, "expected a type or supported member after '^^'");
     usize start = pos_;
-    const Entry* entry = is(Tok::Ident) ? lookup(peek().sym) : nullptr;
     i64 alias = entry && entry->kind == EntryKind::Type ? entry->value : 0;
     Type* type = type_name();
-    usize index = pos_ == start + 1 && alias < 0 && alias >= -i64(meta_aliases_.size()) ? usize(-alias) : 0;
+    usize index = pos_ == start + last + 1 && alias < 0 && alias >= -i64(meta_aliases_.size()) ? usize(-alias) : 0;
     return reflect_entity({MetaKind::Type, type, index}, loc);
 }
 
@@ -132,21 +147,19 @@ bool Parser::reflection_elements(Expr* range, Vec<Expr*>& elements) {
 
 Expr* Parser::reflection_subscript(Expr* e) {
     ++reflection_queries_;
-    Vec<Expr*> elements;
-    reflection_elements(e, elements);
     SrcLoc loc = peek().loc();
     if (accept(Tok::LBrack)) {
-        i64 index = const_int(assignment());
+        Expr* index = assignment();
         expect(Tok::RBrack);
-        if (index < 0 || u64(index) >= elements.size()) fatal(loc, "reflection index out of bounds");
-        return elements[usize(index)];
+        if (!index->ty->is_integer() || scoped_enum(index->ty)) fatal(loc, "expected an integer index");
+        return reflection_query("[]", e, index, meta_info_, loc);
     }
     expect(Tok::Dot);
     StringView method = interner().name(expect(Tok::Ident).sym);
     expect(Tok::LParen);
     expect(Tok::RParen);
-    if (method == "size") return int_lit(i64(elements.size()), ulong_type, loc);
-    if (method == "empty") return int_lit(elements.empty(), bool_type, loc);
+    if (method == "size" || method == "empty")
+        return reflection_query(method, e, nullptr, method == "size" ? ulong_type : bool_type, loc);
     fatal(loc, "unsupported reflection sequence operation '{}'", method);
 }
 
@@ -188,18 +201,72 @@ Expr* Parser::reflection_call() {
         if (Types::unqual(arg->ty) != meta_range_) fatal(loc, "expected a reflection sequence");
         return arg;
     }
-    MetaEntity m = reflected(arg);
+    if (Types::unqual(arg->ty) != meta_info_) fatal(loc, "expected std::meta::info");
+    Expr* ctx = nullptr;
+    if (name == "nonstatic_data_members_of" || name == "bases_of") {
+        expect(Tok::Comma);
+        ctx = assignment();
+        if (Types::unqual(ctx->ty) != meta_access_) fatal(loc, "expected std::meta::access_context");
+    }
+    expect(Tok::RParen);
+    Type* result = nullptr;
+    if (ctx || name == "enumerators_of") result = meta_range_;
+    else if (name == "parent_of" || name == "type_of" || name == "dealias") result = meta_info_;
+    else if (name == "size_of" || name == "bit_size_of" || name == "alignment_of") result = ulong_type;
+    else if (name == "identifier_of") {
+        u32 sym = interner().intern("string_view");
+        need_decl(sym);
+        result = typedef_named(sym);
+        if (!result || !is_str_view(result)) fatal(loc, "std::string_view is unavailable");
+    } else if (name == "offset_of") result = reflection_offset_type();
+    else if (extract) result = extract;
+    else if (name == "is_type" || name == "is_type_alias" || name == "is_nonstatic_data_member"
+             || name == "is_base" || name == "is_enumerator" || name == "is_bit_field" || name == "has_identifier"
+             || name == "has_parent" || name == "is_namespace") result = bool_type;
+    else fatal(loc, "unsupported std::meta query '{}'", name);
+    return reflection_query(name, arg, ctx, result, loc);
+}
+
+Expr* Parser::reflection_query(StringView name, Expr* arg, Expr* aux, Type* result, SrcLoc loc) {
+    i64 id, other = 0;
+    if (!constant_int(arg, &id) || (aux && !constant_int(aux, &other))) {
+        if (!fn_ || fn_->constexpr_kind != 3)
+            fatal(loc, "a reflection query requires constant arguments or an immediate function");
+        Expr* e = mk(ExprKind::Reflection, result, loc);
+        e->ival = interner().intern(name);
+        e->a = arg;
+        e->b = aux;
+        return e;
+    }
+    Expr* value = evaluate_reflection(name, id, other, result, loc);
+    if (!result->is_aggregate()) return value;
+    Vec<Expr*> args;
+    if (name == "identifier_of") args.push_back(value);
+    else {
+        args.push_back(int_lit(value->ival / 8, long_type, loc));
+        args.push_back(int_lit(value->ival % 8, long_type, loc));
+    }
+    return finish_class_cast(result, args, nullptr, false, loc);
+}
+
+Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* result, SrcLoc loc) {
+    if (name == "size" || name == "empty" || name == "[]") {
+        if (id <= 0 || u64(id) > meta_ranges_.size()) fatal(loc, "expected a reflection sequence");
+        const auto& elements = meta_ranges_[usize(id - 1)];
+        if (name == "size") return int_lit(i64(elements.size()), ulong_type, loc);
+        if (name == "empty") return int_lit(elements.empty(), bool_type, loc);
+        if (access < 0 || u64(access) >= elements.size()) fatal(loc, "reflection index out of bounds");
+        return elements[usize(access)];
+    }
+    if (id <= 0 || u64(id) > meta_entities_.size()) fatal(loc, "expected a valid reflection");
+    MetaEntity m = meta_entities_[usize(id - 1)];
     Type* t = m.kind == MetaKind::Type ? Types::unqual(m.owner) : m.owner;
     bool members = name == "nonstatic_data_members_of", bases = name == "bases_of";
     if (members || bases || name == "enumerators_of") {
         if (m.kind != MetaKind::Type) fatal(loc, "'{}' requires a reflection of a type", name);
         Vec<Expr*> elements;
         if (members || bases) {
-            expect(Tok::Comma);
-            Expr* ctx = assignment();
-            i64 access;
-            if (Types::unqual(ctx->ty) != meta_access_ || !constant_int(ctx, &access) || access < 1
-                || u64(access) > meta_contexts_.size() + 2)
+            if (access < 1 || u64(access) > meta_contexts_.size() + 2)
                 fatal(loc, "expected a constant std::meta::access_context");
             complete_grown(t);
             if (!t->is_struct() || !t->sd || !t->sd->complete) fatal(loc, "'{}' requires a complete class", name);
@@ -226,11 +293,9 @@ Expr* Parser::reflection_call() {
             for (usize i = 0; i < values->size(); ++i)
                 elements.push_back(reflect_entity({MetaKind::Enumerator, t, i}, loc));
         }
-        expect(Tok::RParen);
         meta_ranges_.push_back(std::move(elements));
         return int_lit(i64(meta_ranges_.size()), meta_range_, loc);
     }
-    expect(Tok::RParen);
     const Field* f = m.kind == MetaKind::Member ? &t->sd->fields[m.index] : nullptr;
     const BaseSpec* b = m.kind == MetaKind::Base ? &t->sd->bases[m.index] : nullptr;
     const auto* enumerator = m.kind == MetaKind::Enumerator ? &(*enum_scope(t))[m.index] : nullptr;
@@ -242,25 +307,41 @@ Expr* Parser::reflection_call() {
         return reflect_entity(m, loc);
     }
     if (name == "is_base") return pred(b);
-    if (name == "parent_of" && (f || enumerator || b)) return reflect_entity({MetaKind::Type, t}, loc);
+    if (name == "is_namespace") return pred(m.kind == MetaKind::Namespace);
+    if (name == "parent_of" || name == "has_parent") {
+        bool has = name == "has_parent";
+        if (f || enumerator || b) return has ? pred(true) : reflect_entity({MetaKind::Type, t}, loc);
+        usize ns = 0;
+        if (m.kind == MetaKind::Namespace && m.index) {
+            if (m.index != usize(qual_std)) ns = nss_[m.index].parent;
+        } else if (m.kind == MetaKind::Type && m.index) ns = meta_aliases_[m.index - 1].second;
+        else if (t->is_struct() && t->sd) {
+            if (t->sd->outer) return has ? pred(true) : reflect_entity({MetaKind::Type, t->sd->outer}, loc);
+            ns = t->sd->ns;
+            if (!ns && !t->sd->user_class) ns = usize(qual_std);
+        } else if (const auto* def = enum_def(t)) {
+            if (def->cls) return has ? pred(true) : reflect_entity({MetaKind::Type, def->cls}, loc);
+            ns = def->ns;
+        } else {
+            if (has) return pred(false);
+            fatal(loc, "this reflection has no parent");
+        }
+        return has ? pred(true) : reflect_entity({MetaKind::Namespace, void_type, ns}, loc);
+    }
     if (name == "is_nonstatic_data_member") return pred(f);
     if (name == "is_enumerator") return pred(enumerator);
     if (name == "is_bit_field") return pred(f && f->bit_width);
     if (name == "identifier_of" || name == "has_identifier") {
         String id;
-        if (m.kind == MetaKind::Type && m.index) id = interner().name(meta_aliases_[m.index - 1]);
+        if (m.kind == MetaKind::Namespace && m.index) id = interner().name(m.index == usize(qual_std) ? S_std : nss_[m.index].sym);
+        else if (m.kind == MetaKind::Type && m.index) id = interner().name(meta_aliases_[m.index - 1].first);
         else if (f && f->name) id = interner().name(f->name);
         else if (enumerator) id = interner().name(enumerator->first);
         else if (!b && t->is_struct() && t->sd && t->sd->name) id = last_name(interner().name(t->sd->name));
         else if (!b && t->is_enum && enum_def(t) && !enum_def(t)->anon) id = last_name(enum_def(t)->key);
         if (name == "has_identifier") return pred(!id.empty());
         if (id.empty()) fatal(loc, "this reflection has no identifier");
-        u32 sym = interner().intern("string_view");
-        need_decl(sym);
-        Type* view = typedef_named(sym);
-        if (!view || !is_str_view(view)) fatal(loc, "std::string_view is unavailable");
-        Vec<Expr*> args{str_literal(id, loc)};
-        return finish_class_cast(view, args, nullptr, false, loc);
+        return str_literal(id, loc);
     }
     if (name == "type_of") {
         if (!f && !b && !enumerator) fatal(loc, "'type_of' requires a typed declaration");
@@ -273,8 +354,7 @@ Expr* Parser::reflection_call() {
         if (!f && !b) fatal(loc, "'offset_of' requires a member or base");
         if (b && b->is_virtual) fatal(loc, "a virtual base has no fixed offset");
         i64 bits = f ? i64(f->offset) * 8 + f->bit_offset : i64(b->offset) * 8;
-        Vec<Expr*> args{int_lit(bits / 8, long_type, loc), int_lit(bits % 8, long_type, loc)};
-        return finish_class_cast(reflection_offset_type(), args, nullptr, false, loc);
+        return int_lit(bits, long_type, loc);
     }
     if (name == "bit_size_of" || name == "size_of" || name == "alignment_of") {
         Type* type = f ? f->ty : b ? b->ty : t;
@@ -284,8 +364,8 @@ Expr* Parser::reflection_call() {
         if (f && f->bit_width) fatal(loc, "bit-field has no byte size or alignment");
         return int_lit(name == "size_of" ? type->size : type->align, ulong_type, loc);
     }
-    if (extract) {
-        if (!enumerator || !same_type(extract, t)) fatal(loc, "enumerator extraction requires its enumeration type");
+    if (name == "extract") {
+        if (!enumerator || !same_type(result, t)) fatal(loc, "enumerator extraction requires its enumeration type");
         return int_lit(enumerator->second, t, loc);
     }
     fatal(loc, "unsupported std::meta query '{}'", name);
