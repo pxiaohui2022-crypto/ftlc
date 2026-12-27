@@ -2356,6 +2356,9 @@ void Parser::finish_local(const LocalDeclarator& ld) {
     placeholder_declarator(ty, dloc);
     if (ds.is_auto || ty->kind == TypeKind::Dep)
         declared_type(ds, ty, dcv, init, args, paren, ld.auto_first, name, dloc, init_last != 0, init_parens);
+    if (meta_info_ && !in_runtime() && (!ds.is_constexpr || ds.is_constinit) && !consteval_depth_
+        && (!fn_ || fn_->constexpr_kind != 3) && consteval_only_type(ty))
+        fatal(dloc, "variable with a consteval-only type must be declared 'constexpr'");
     if (ty->is_struct() && ty->sd && !ty->sd->complete && !ty->sd->lazy
         && !in_runtime()) [[unlikely]]
         diag_kind(DiagKind::IncompleteType, {{DiagEntity::Type, ty}}),

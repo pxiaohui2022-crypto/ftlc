@@ -32,6 +32,33 @@ void Parser::init_reflection() {
     meta_access_ = tag("std::meta::access_context");
 }
 
+bool Parser::consteval_only_type(Type* type) const {
+    if (!meta_info_) return false;
+    // Pointers can lead back to a containing class. Visit each canonical type
+    // once, including bases and function signatures, without recursing.
+    SmallVec<Type*, 8> pending;
+    UnorderedSet<Type*> seen;
+    pending.push_back(type);
+    while (!pending.empty()) {
+        Type* t = pending.back();
+        pending.pop_back();
+        if (!t) continue;
+        t = Types::unqual(t);
+        if (reflection_type(t)) return true;
+        if (t->is_arith() || !seen.insert(t).second) continue;
+        if (t->is_ptr() || t->kind == TypeKind::Ref || t->kind == TypeKind::Array || t->kind == TypeKind::Func
+            || t->is_vector())
+            pending.push_back(t->base);
+        if (t->kind == TypeKind::Func)
+            for (Type* p : t->params) pending.push_back(p);
+        if (t->is_struct() && t->sd) {
+            for (const Field& f : t->sd->fields) pending.push_back(f.ty);
+            for (const BaseSpec& b : t->sd->bases) pending.push_back(b.ty);
+        }
+    }
+    return false;
+}
+
 i64 Parser::alias_identity(u32 sym) {
     if (!lex_options.reflection || !cxx() || in_runtime()) return 0;
     // Type entries normally hold the canonical type alone. A negative value

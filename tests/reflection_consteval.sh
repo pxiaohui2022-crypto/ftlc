@@ -44,20 +44,35 @@ static_assert(check(record, 1));
 static_assert(!check(record, 0));
 static_assert(!check(^^Empty, 0));
 static_assert(extract(^^sample::nested::Code::low) == sample::nested::Code::low);
-int main() { return !check(record, 1); }
-EOF
-cat >bad.cpp <<'EOF'
-#include <meta>
-consteval auto parent(std::meta::info x) { return std::meta::parent_of(x); }
-constexpr auto invalid = parent(^^::);
+struct Node { Node* next; int value; };
+Node head{nullptr, 0};
+struct Wrapped { std::meta::info type; };
+constexpr Wrapped wrapped{^^Empty};
+static_assert(wrapped.type == ^^Empty);
+int main() { return head.value || !check(record, 1); }
 EOF
 for compiler in "$c" ${REFLECTION_CXX:+"$REFLECTION_CXX"}; do
     "$compiler" -std=c++26 -freflection -O3 -Werror queries.cpp -o run
     ./run
-    if "$compiler" -std=c++26 -freflection -fsyntax-only bad.cpp >err 2>&1; then
-        echo "accepted parent_of the global namespace" >&2
-        exit 1
-    fi
-    grep -q 'error:' err || { cat err >&2; exit 1; }
 done
+reject() {
+    printf '%s\n' '#include <meta>' "$1" >bad.cpp
+    for compiler in "$c" ${REFLECTION_CXX:+"$REFLECTION_CXX"}; do
+        if "$compiler" -std=c++26 -freflection -fsyntax-only bad.cpp >err 2>&1; then
+            echo "accepted invalid declaration: $1" >&2
+            exit 1
+        fi
+        grep -q 'error:' err || { cat err >&2; exit 1; }
+    done
+}
+reject 'consteval auto parent(std::meta::info x) { return std::meta::parent_of(x); }
+constexpr auto invalid = parent(^^::);'
+reject 'auto m = ^^int;'
+reject 'int main() { const auto m = ^^int; }'
+reject 'std::meta::info* m;'
+reject 'std::meta::info m[2];'
+reject 'struct X { std::meta::info m; }; struct Y : X {}; Y y;'
+reject 'std::meta::info f();'
+reject 'int f(const std::meta::info&);'
+reject 'constexpr auto f(std::meta::info m) { return m; }'
 echo 'consteval reflection tests passed'

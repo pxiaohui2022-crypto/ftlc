@@ -6418,6 +6418,8 @@ void Parser::top_level() {
             if (!cxx() && ds.is_static) c_static_fns_.insert(f);
             if (cxx() && !in_runtime())
                 f->constexpr_kind = max<u8>(f->constexpr_kind, ds.is_consteval ? 3 : ds.is_constexpr ? 2 : 1);
+            if (meta_info_ && !in_runtime() && !ds.is_consteval && consteval_only_type(ty))
+                fatal(dloc, "function with a consteval-only type must be declared 'consteval'");
             declaration_attrs(f, ds.from);
             bool weak_here = weak_in_unit(f);
             if (spec_pending_) {
@@ -7383,6 +7385,8 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         declared_type(ds, ty, dcv, init, args, paren, ds.auto_first, name, loc, init_last, init_parens);
     }
     ty = complete_array(ty, init);
+    if (meta_info_ && !in_runtime() && (!ds.is_constexpr || ds.is_constinit) && consteval_only_type(ty))
+        fatal(loc, "variable with a consteval-only type must be declared 'constexpr'");
     if (cxx() && !ds.is_typedef) check_abstract(ty, name, loc);
     const Entry* prev = own ? nullptr : lookup(name);
     if (prev && prev->rt && !in_runtime() && prev->kind == EntryKind::Var

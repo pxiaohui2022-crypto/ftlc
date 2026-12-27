@@ -5374,6 +5374,7 @@ class Parser {
     bool reflection_type(const Type* t) const {
         return meta_info_ && (t == meta_info_ || t == meta_access_ || t == meta_range_);
     }
+    bool consteval_only_type(Type* type) const;
     StringView meta_name(usize k) const;
     Expr* reflect_entity(MetaEntity item, SrcLoc loc);
     MetaEntity reflected(Expr* e);
