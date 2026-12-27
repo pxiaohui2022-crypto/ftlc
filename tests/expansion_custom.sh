@@ -81,6 +81,10 @@ for compiler in "$c" ${REFLECTION_CXX:+"$REFLECTION_CXX"}; do
     for opt in -O0 -O3; do
         "$compiler" -std=c++26 "$opt" -Werror ok.cpp -o run
         ./run
+        if [ "$compiler" = "$c" ]; then
+            "$compiler" --native-link -std=c++26 "$opt" -Werror ok.cpp -o native
+            ./native
+        fi
     done
 done
 reject() {

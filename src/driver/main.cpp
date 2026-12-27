@@ -3517,7 +3517,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             bool local_helper = f->name == "isfinite" || f->name == "isinf" || f->name == "isnan"
                              || f->name == "isnormal" || f->name == "signbit"
                              || f->name == "__builtin_clzl" || f->name == "__builtin_clzll"
-                             || f->name == "__builtin_is_constant_evaluated";
+                             || f->name == "__builtin_is_constant_evaluated" || f->name == "is_constant_evaluated";
             if ((f->is_runtime && !f->tmpl_inst && !f->in_class && !local_helper)
                 || f->fnptr_thunk || f->dispatch_arg >= 0 || f->naked_asm)
                 fatal("--native-object: unsupported runtime or indirect call '{}'", f->name);
