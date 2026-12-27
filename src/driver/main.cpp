@@ -3231,13 +3231,45 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             fatal("--native-object: unsupported C ABI signature for '{}'", interner().name(f->name));
     };
     if (opt.native_object) {
+        // Match the scalar C libm ABI. The <cmath> float overload has the
+        // unsuffixed C++ name but must import the suffixed C symbol.
+        auto native_math = [&](const Func* f, StringView name) {
+            const Type* t = f->ty;
+            if (f->user_def || f->ns || f->method || f->hidden || f->va
+                || t->variadic || t->noproto) return false;
+            const Type* ret = t->base;
+            if (ret->kind == TypeKind::Float && ret->size == 4) {
+                if (f->c_runtime) {
+                    if (!name.ends_with('f')) return false;
+                    name.remove_suffix(1);
+                }
+            } else if (!f->c_runtime || ret->kind != TypeKind::Double || ret->size != 8) return false;
+            auto same = [&](const Type* p) {
+                return p->kind == ret->kind && p->size == ret->size && !p->alt && !p->bitw;
+            };
+            if (!same(ret) || !std::all_of(t->params.begin(), t->params.end(), same)) return false;
+            static constexpr StringView unary[] = {
+                "acos", "asin", "atan", "cos", "sin", "tan", "acosh", "asinh", "atanh", "cosh", "sinh",
+                "tanh", "exp", "exp2", "expm1", "log", "log10", "log1p", "log2", "logb", "cbrt", "erf",
+                "erfc", "tgamma", "lgamma", "ceil", "floor", "nearbyint", "rint", "round", "trunc"
+            };
+            static constexpr StringView binary[] = {
+                "atan2", "pow", "hypot", "copysign", "fmod", "remainder", "fdim", "fmin", "fmax", "nextafter"
+            };
+            usize arity = t->params.size();
+            if (!((arity == 1 && contains(unary, name)) || (arity == 2 && contains(binary, name))
+                  || (arity == 3 && name == "fma"))) return false;
+            if (!f->c_runtime) prog.native_cxx_names.emplace(f, String(name) + "f");
+            return true;
+        };
         // Aggregate initialization and copies may introduce these calls even
         // without an explicit <cstring> include. Import the host C definitions
         // instead of pulling FTLC's standalone assembly into a PIC object.
         for (Func* f : prog.funcs) {
             if (!f->runtime || !f->body || f->in_class || f->tmpl_inst) continue;
             StringView name = interner().name(f->name);
-            if (name == "memset" || name == "memcpy" || name == "memmove" || name == "memcmp" || name == "qsort" || name == "bsearch") {
+            if (name == "memset" || name == "memcpy" || name == "memmove" || name == "memcmp"
+                || name == "qsort" || name == "bsearch" || native_math(f, name)) {
                 f->body = nullptr;
                 f->extern_c = true;
             }
