@@ -547,22 +547,24 @@ struct array {
   typedef const T* const_iterator;
   typedef __ftl_rev<T> reverse_iterator;
   typedef __ftl_rev<const T> const_reverse_iterator;
-  T __a[N];
-  T& operator[](long i) { return __a[i]; }
-  const T& operator[](long i) const { return __a[i]; }
+  // Tuple size and structured bindings read the bound of __a. Keep it
+  // zero without inheriting T's alignment or special-member restrictions.
+  conditional_t<N == 0, unsigned char, T> __a[N];
+  T& operator[](long i) { if constexpr (N == 0) __builtin_unreachable(); else return __a[i]; }
+  const T& operator[](long i) const { if constexpr (N == 0) __builtin_unreachable(); else return __a[i]; }
   T& at(long i) {
     if ((unsigned long)i >= N) __ftl_oor_fail("array::at: __n", "", " (which is ", (unsigned long)i, ") >= _Nm (which is ", N);
-    return __a[i];
+    return (*this)[i];
   }
   const T& at(long i) const { return const_cast<array*>(this)->at(i); }
   unsigned long size() const { return N; }
   bool empty() const { return N == 0; }
-  T* begin() { return &__a[0]; }
-  T* end() { return &__a[0] + N; }
-  const T* begin() const { return &__a[0]; }
-  const T* end() const { return &__a[0] + N; }
-  const T* cbegin() const { return &__a[0]; }
-  const T* cend() const { return &__a[0] + N; }
+  T* begin() { return data(); }
+  T* end() { return data() + N; }
+  const T* begin() const { return data(); }
+  const T* end() const { return data() + N; }
+  const T* cbegin() const { return begin(); }
+  const T* cend() const { return end(); }
   unsigned long max_size() const { return N; }
   void swap(array& o) noexcept(N == 0 || is_nothrow_swappable_v<T>) {
     for (unsigned long i = 0; i < N; i++) __ftl_adl_swap(__a[i], o.__a[i]);
@@ -570,21 +572,21 @@ struct array {
   friend void swap(array& x, array& y) noexcept(N == 0 || is_nothrow_swappable_v<T>) requires(N > 0 && is_swappable_v<T> && !__ftl_movable_v<T>) {
     x.swap(y);
   }
-  T* data() { return &__a[0]; }
-  T& front() { return __a[0]; }
-  T& back() { return __a[N - 1]; }
-  const T* data() const { return &__a[0]; }
-  const T& front() const { return __a[0]; }
-  const T& back() const { return __a[N - 1]; }
+  T* data() { if constexpr (N == 0) return nullptr; else return &__a[0]; }
+  T& front() { return (*this)[0]; }
+  T& back() { return (*this)[N - 1]; }
+  const T* data() const { if constexpr (N == 0) return nullptr; else return &__a[0]; }
+  const T& front() const { return (*this)[0]; }
+  const T& back() const { return (*this)[N - 1]; }
   void fill(const T& v) {
-    for (unsigned long i = 0; i < N; i++) __a[i] = v;
+    if constexpr (N > 0) for (unsigned long i = 0; i < N; i++) __a[i] = v;
   }
-  __ftl_rev<T> rbegin() { return __ftl_make_rev(&__a[0] + N); }
-  __ftl_rev<T> rend() { return __ftl_make_rev(&__a[0]); }
-  __ftl_rev<const T> rbegin() const { return __ftl_make_rev(&__a[0] + N); }
-  __ftl_rev<const T> rend() const { return __ftl_make_rev(&__a[0]); }
-  __ftl_rev<const T> crbegin() const { return __ftl_make_rev(&__a[0] + N); }
-  __ftl_rev<const T> crend() const { return __ftl_make_rev(&__a[0]); }
+  __ftl_rev<T> rbegin() { return __ftl_make_rev(end()); }
+  __ftl_rev<T> rend() { return __ftl_make_rev(begin()); }
+  __ftl_rev<const T> rbegin() const { return __ftl_make_rev(end()); }
+  __ftl_rev<const T> rend() const { return __ftl_make_rev(begin()); }
+  __ftl_rev<const T> crbegin() const { return rbegin(); }
+  __ftl_rev<const T> crend() const { return rend(); }
   bool operator==(const array& o) const {
     if constexpr (__ftl_bits_eq<T> && N > 1 && (N >= 8 || N * sizeof(T) <= 16))
       if (!__builtin_is_constant_evaluated())

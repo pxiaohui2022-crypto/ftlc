@@ -218,6 +218,14 @@ template <class It, class C> void stable_sort(const __ftl_par_policy&, It f, It 
 template <class It> void stable_sort(const __ftl_par_policy& p, It f, It l) { stable_sort(p, f, l, less<>()); }
 
 //@section mdspan
+// There is no valid index for static extents or the strides of a scalar.
+// Distinct tags let both empty subobjects share an address.
+template <class I, bool Strides> struct __ftl_md_empty {
+  I& operator[](unsigned long) { __builtin_unreachable(); }
+  const I& operator[](unsigned long) const { __builtin_unreachable(); }
+};
+template <class I, unsigned long N, bool Strides>
+using __ftl_md_storage = conditional_t<N == 0, __ftl_md_empty<I, Strides>, I[N ? N : 1]>;
 template <class I, unsigned long... E> class extents {
   static constexpr unsigned long __st[sizeof...(E) + 1] = {E..., 0};
   static constexpr unsigned long __dyn_index(unsigned long r) {
@@ -226,7 +234,7 @@ template <class I, unsigned long... E> class extents {
     return n;
   }
   static constexpr unsigned long __ndyn() { return __dyn_index(sizeof...(E)); }
-  I __d[__ndyn() ? __ndyn() : 1] = {};
+  __ftl_no_unique_address __ftl_md_storage<I, __ndyn(), false> __d{};
 
  public:
   using index_type = I;
@@ -300,7 +308,7 @@ template <class M, class L, class X> concept __ftl_map_from = !is_same_v<typenam
 template <class M, class L, class X> constexpr bool __ftl_map_explicit =
     is_same_v<typename M::layout_type, layout_stride> && !is_same_v<L, layout_stride> ? X::rank() > 0 : !is_convertible_v<typename M::extents_type, X>;
 #define __FTL_EXHAUSTIVE_MAPPING(L)                                                                                    \
-    X __e;                                                                                                             \
+    __ftl_no_unique_address X __e;                                                                                     \
    public:                                                                                                             \
     using extents_type = X;                                                                                            \
     using index_type = typename X::index_type;                                                                         \
@@ -352,8 +360,8 @@ struct layout_left {
 };
 struct layout_stride {
   template <class X> class mapping {
-    X __e;
-    array<typename X::index_type, X::rank() ? X::rank() : 1> __s{};
+    __ftl_no_unique_address X __e;
+    __ftl_no_unique_address __ftl_md_storage<typename X::index_type, X::rank(), true> __s{};
 
    public:
     using extents_type = X;
@@ -433,8 +441,8 @@ template <class T, class X, class L = layout_right, class A = default_accessor<T
 
  private:
   data_handle_type __p = nullptr;
-  mapping_type __m;
-  A __a;
+  __ftl_no_unique_address mapping_type __m;
+  __ftl_no_unique_address A __a;
 
  public:
   static constexpr rank_type rank() noexcept { return X::rank(); }
