@@ -394,6 +394,16 @@ class Lowerer {
             gl.tls = g->tls;
             gl.lazy_guard = g->lazy_guard;
             gl.readonly = g->ro_image && !g->tls && !g->lazy_guard && !has_mutable(g->ty);
+            if (opts.native_object) {
+                auto it = prog.native_data.find(g);
+                if (it != prog.native_data.end() && !it->second.empty()) {
+                    gl.name = it->second;
+                    gl.native_public = true;
+                    gl.native_import = g->undefined;
+                    // Other objects can change the definition or preempt it.
+                    gl.readonly = false;
+                }
+            }
             mod.lazy_guards |= g->lazy_guard;
             for (auto& r : g->relocs) {
                 if (r.target && r.target->weak_undef) [[unlikely]] {
@@ -2514,7 +2524,8 @@ class Lowerer {
             case ExprKind::Var:
                 if (e->var->weak_undef) [[unlikely]]
                     return iconst(0, ptr_ty);
-                if (e->var->undefined && !names_statics(e->var->ty)) [[unlikely]]
+                if (e->var->undefined && !names_statics(e->var->ty)
+                    && !(opts_.native_object && sh_.mod.globals.at(e->var->id).native_public)) [[unlikely]]
                     refs_.undefined.push_back(e->var);
                 return e->var->global ? var_addr(e->var) : var_slot(e->var);
             case ExprKind::Deref: return value(e->a);

@@ -1894,8 +1894,12 @@ Stmt* Parser::local_decl() {
                         && (!cxx() || gname != name || table_[gname][i].ns == cur_ns_))
                         g = static_cast<Var*>(table_[gname][i].p);
             bool cst = cxx() ? decl_const(ty, ds) : c_const;
-            if (!g)
-                g = outer_var(gname, gname != name ? 0u : cur_ns_, ty, ds.is_tls, cst, dloc, false, gname == name);
+            if (!g) {
+                u32 ns = gname != name ? 0u : cur_ns_;
+                bool native = lex_options.native_object && !in_runtime();
+                g = outer_var(gname, ns, ty, ds.is_tls, cst, dloc, native, gname == name);
+                if (native) native_data_name(g, ns, false, dloc);
+            }
             {
                 Type *a = Types::unqual(g->ty), *b = Types::unqual(ty);
                 if (a->kind == TypeKind::Array && b->kind == TypeKind::Array && (a->count < 0 || b->count < 0))

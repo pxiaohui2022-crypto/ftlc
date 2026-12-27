@@ -59,7 +59,7 @@ reject 'extern "C" void f(int *x) {
 #pragma omp parallel for
     for (int j = 0; j < 3; ++j) x[j]++;
 }' 'OpenMP directives'
-reject 'int n; extern "C" int f() { return ++n; }' 'unsupported global'
+reject 'thread_local int n; extern "C" int f() { return ++n; }' 'TLS'
 cat > classify.cpp <<'EOF'
 #include <cmath>
 extern "C" int classify(double x) {

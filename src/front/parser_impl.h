@@ -5692,6 +5692,7 @@ class Parser {
     UnorderedSet<const Var*> constinit_vars_;
     bool constant_init(Expr* e);
     void global_var(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc);
+    void native_data_name(Var* g, u32 ns, bool internal, SrcLoc loc);
     void global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc);
     Expr* qualified_member(Type* cls, SrcLoc loc);
     Expr* no_qualified_member(Type* cls, SrcLoc loc);

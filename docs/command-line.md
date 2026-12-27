@@ -83,8 +83,12 @@ Run `sh tests/native_object.sh ./build/stage1` for shared library and archive ex
 The supported boundary is fixed-arity functions with integer, float, double and data pointer arguments,
 returning void, an integer up to 64 bits, a float, a double or a data pointer. Keep storage ownership,
 callbacks, exceptions, TLS and runtime initialization on the host. Do not pass C++ library objects
-or FTLC function IDs across this interface. Only position-independent code with direct calls and
-simple read-only data is supported. Unsupported relocations, including absolute jump tables, fail
+or FTLC function IDs across this interface. Ordinary static storage with constant initializers,
+zero-initialized arrays and data pointers is supported. Public data symbols use the GOT for
+inter-object reads and writes. Use matching layouts and declarations in all translation units.
+Avoid weak definitions, aliases, mutable inline variables and dynamic initialization.
+Run `sh tests/native_data.sh ./build/stage1` for C and C++ examples.
+Unsupported relocations, including absolute jump tables, fail
 at emission. This mode has no startup CPU check, so choose a compatible target ISA.
 Ordinary `-c` retains the original FTLC unit format. Link native objects with the host toolchain.
 

@@ -7032,6 +7032,28 @@ Expr* Parser::static_ref_temps(usize rb, usize tm, Func* f, SrcLoc loc) {
     return seq;
 }
 
+void Parser::native_data_name(Var* g, u32 ns, bool internal, SrcLoc loc) {
+    // An extern redeclaration inherits any earlier internal linkage.
+    auto [it, fresh] = prog_.native_data.try_emplace(g);
+    if (!fresh || internal) return;
+    if (g->tls || g->weak_undef) fatal(loc, "--native-object: unsupported weak or TLS global");
+    String name(interner().name(g->name));
+    if (ns && !user_extern_c_) {
+        Vec<StringView> scopes;
+        for (u32 n = ns; n; n = nss_[n].parent) {
+            if (!nss_[n].sym) return;
+            scopes.push_back(interner().name(nss_[n].sym));
+        }
+        String prefix = "_ZN";
+        for (usize k = scopes.size(); k; --k) {
+            prefix += std::to_string(scopes[k-1].size());
+            prefix += scopes[k-1];
+        }
+        name = prefix + std::to_string(name.size()) + name + "E";
+    }
+    it->second = std::move(name);
+}
+
 void Parser::global_var(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     if (tu_main_lines_ && ds.is_extern && cxx()) [[unlikely]]
         if (u32 r = parse_setup.line_reads ? read_of_line(loc.line) : 0) extern_reads_[u64{cur_ns_} << 32 | name].push_back(r);
@@ -7176,6 +7198,7 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
                 declare(name, EntryKind::Var, v, 0, loc);
         }
     if (u32 to = var_attrs_ && var_attrs_->alias ? var_attrs_->alias - 1 : name; to != name && !in_runtime()) {
+        if (lex_options.native_object) fatal(loc, "--native-object: unsupported variable alias");
         const Entry* te = lookup(to);
         StringView n = interner().name(name), tn = interner().name(to);
         if (!te)
@@ -7367,6 +7390,13 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     else if (fresh && !in_runtime()) (weak_definition() || pragma_weak(name) ? g->weak_undef : g->undefined) = true;
     else if (g->undefined && weak_definition()) g->undefined = false, g->weak_undef = true;
     if (weak_definition() || pragma_weak(name)) made_weak(g);
+    if (lex_options.native_object && !in_runtime()) {
+        if (weak_definition() || pragma_weak(name))
+            fatal(loc, "--native-object: unsupported weak global '{}'", interner().name(name));
+        if (!decl_internal_ && ds.is_inline && !g->is_const)
+            fatal(loc, "--native-object: unsupported mutable inline global '{}'", interner().name(name));
+        native_data_name(g, cur_ns_, decl_internal_ || ds.is_inline, loc);
+    }
     if (tu_main_lines_ && ds.is_inline && cxx() && (!ds.is_extern || init || paren)) inline_var_defined_.insert(g);
     if (cxx() && ty->kind == TypeKind::Ref) {
         if (paren && args.size() == 1) init = args[0];

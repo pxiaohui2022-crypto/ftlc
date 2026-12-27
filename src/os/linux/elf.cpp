@@ -406,13 +406,13 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
 // A host linker owns process startup, TLS and shared library resolution. Keep the
 // source-carrying -c format separate and reject code requiring a fixed address.
 void write_native_object(const char* path, LinkImage& img, const IR::Module& m) {
-    enum : u16 { Text = 1, Rodata, RelaText, Symtab, Strtab, Stack, Shstrtab, Count };
-    enum : u32 { Pc32 = 2, Plt32 = 4 };
+    enum : u16 { Text = 1, Rodata, Data, Bss, RelaText, RelaData, Symtab, Strtab, Stack, Shstrtab, Count };
+    enum : u32 { Abs64 = 1, Pc32 = 2, Plt32 = 4, GotPcRel = 9 };
     String text(reinterpret_cast<const char*>(img.code), img.code_size);
     String ro, rela, syms(24, '\0'), names(1, '\0'), sections(1, '\0');
     auto put = [](String& dst, auto... v) { (put_le(dst, v), ...); };
     auto align = [](String& dst, u64 n) { dst.append((-dst.size()) & (n - 1), '\0'); };
-    auto symbol = [&](StringView name, u8 info, u16 section, u64 offset) {
+    auto symbol = [&](StringView name, u8 info, u16 section, u64 offset, u64 size = 0) {
         u32 id = u32(syms.size() / 24);
         u32 pos = 0;
         if (!name.empty()) {
@@ -420,11 +420,13 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
             names += name;
             names += '\0';
         }
-        put(syms, pos, info, u8{0}, section, offset, u64{0});
+        put(syms, pos, info, u8{0}, section, offset, size);
         return id;
     };
     u32 text_sym = symbol("", 3, Text, 0);
     u32 ro_sym = symbol("", 3, Rodata, 0);
+    u32 data_sym = symbol("", 3, Data, 0);
+    u32 bss_sym = symbol("", 3, Bss, 0);
     u32 first_global = u32(syms.size() / 24);
     UnorderedMap<String, u32> external;
     for (const auto& [fn, name] : m.host_exports) {
@@ -432,8 +434,60 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
             fatal("--native-object: missing or duplicate export '{}'", name);
         external.emplace(name, symbol(name, 0x12, Text, u64(fn->text_pos)));
     }
-    u64 ro_align = 1;
-    UnorderedMap<i32, i64> offsets;
+    String data, data_rela;
+    u64 ro_align = 1, data_align = 1, bss_align = 1, bss_size = 0;
+    struct Address { u32 symbol; i64 offset; };
+    UnorderedMap<i32, Address> placed;
+    Vec<i32> fixups;
+    auto place = [&](i32 index) -> Address {
+        if (auto it = placed.find(index); it != placed.end()) return it->second;
+        if (index < 0) {
+            Address a{ro_sym, i64(ro.size())};
+            ro += m.strings.at(~index);
+            ro += '\0';
+            placed.emplace(index, a);
+            return a;
+        }
+        const Global& g = m.globals.at(index);
+        if (g.tls || g.lazy_guard) fatal("--native-object: unsupported global '{}'", g.name);
+        u16 section = 0;
+        Address a{};
+        if (!g.native_import) {
+            if (g.relocs.empty() && (g.readonly || contains(m.const_pool, index))) {
+                section = Rodata;
+                ro_align = max<u64>(ro_align, g.align);
+                align(ro, g.align);
+                a = {ro_sym, i64(ro.size())};
+            } else if (g.zero && g.relocs.empty()) {
+                section = Bss;
+                bss_align = max<u64>(bss_align, g.align);
+                bss_size = (bss_size + g.align - 1) & ~(u64(g.align) - 1);
+                a = {bss_sym, i64(bss_size)};
+                bss_size += g.size;
+            } else {
+                section = Data;
+                data_align = max<u64>(data_align, g.align);
+                align(data, g.align);
+                a = {data_sym, i64(data.size())};
+                if (!g.relocs.empty()) fixups.push_back(index);
+            }
+            if (section != Bss) {
+                String& dst = section == Data ? data : ro;
+                if (!g.data.empty()) dst.append(reinterpret_cast<const char*>(g.data.data()), g.data.size());
+                dst.resize(usize(a.offset) + g.size, '\0');
+            }
+        }
+        if (g.native_public) {
+            if (external.contains(g.name)) fatal("--native-object: duplicate symbol '{}'", g.name);
+            a.symbol = symbol(g.name, 0x11, section, a.offset, g.native_import ? 0 : g.size);
+            external.emplace(g.name, a.symbol);
+        }
+        placed.emplace(index, a);
+        return a;
+    };
+    // A data-only object still needs to export all its definitions.
+    for (usize i = 0; i < m.globals.size(); ++i)
+        if (m.globals[i].native_public && !m.globals[i].native_import) place(i32(i));
     for (const Reloc& r : img.relocs) {
         u32 sym, kind = Pc32;
         i64 addend = r.addend - 4;
@@ -453,34 +507,32 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
             if (worker->text_pos < 0) fatal("missing OpenMP worker");
             sym = text_sym;
             addend += worker->text_pos;
-        } else if (r.kind == RelocKind::Rel32 && r.is_string) {
-            auto [it, fresh] = offsets.try_emplace(~r.index, i64(ro.size()));
-            if (fresh) {
-                ro += m.strings.at(r.index);
-                ro += '\0';
-            }
-            sym = ro_sym;
-            addend += it->second;
         } else if (r.kind == RelocKind::Rel32) {
-            const Global& g = m.globals.at(r.index);
-            if ((!g.readonly && !contains(m.const_pool, r.index)) || g.tls || !g.relocs.empty())
-                fatal("--native-object: unsupported global '{}'", g.name);
-            auto [it, fresh] = offsets.try_emplace(r.index, 0);
-            if (fresh) {
-                ro_align = max<u64>(ro_align, g.align);
-                align(ro, g.align);
-                it->second = i64(ro.size());
-                if (!g.data.empty()) ro.append(reinterpret_cast<const char*>(g.data.data()), g.data.size());
-                ro.resize(usize(it->second) + g.size, '\0');
-            }
-            sym = ro_sym;
-            addend += it->second;
+            Address a = place(r.is_string ? ~r.index : r.index);
+            sym = a.symbol;
+            if (!r.is_string && m.globals.at(r.index).native_public) kind = GotPcRel;
+            else addend += a.offset;
         } else {
             fatal("--native-object: unsupported relocation kind {} at text offset {} (absolute address, TLS or indirect call)",
                   int(r.kind), r.at);
         }
         std::memset(text.data() + r.at, 0, 4);
         put(rela, u64(r.at), (u64(sym) << 32) | kind, addend);
+    }
+    // An initializer can reference an as-yet unplaced local, even cyclically.
+    for (usize i = 0; i < fixups.size(); ++i) {
+        i32 k = fixups[i];
+        const Global& g = m.globals.at(k);
+        u64 base = u64(placed.at(k).offset);
+        for (const auto& r : g.relocs) {
+            if (u64(r.offset) + 8 > g.size || (r.global_index < 0 && r.string_index < 0))
+                fatal("--native-object: unsupported data relocation in '{}'", g.name);
+            Address a = place(r.global_index < 0 ? ~r.string_index : r.global_index);
+            i64 add = r.addend;
+            if (r.global_index < 0 || !m.globals.at(r.global_index).native_public) add += a.offset;
+            std::memset(data.data() + base + r.offset, 0, 8);
+            put(data_rela, base + r.offset, (u64(a.symbol) << 32) | Abs64, add);
+        }
     }
     String out("\x7f" "ELF\x02\x01\x01", 7);
     out.resize(16, '\0');
@@ -493,12 +545,15 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
         sections += name;
         sections += '\0';
         align(out, alignment);
-        put(headers, pos, type, flags, u64{0}, u64(out.size()), u64(data.size()), link, info, alignment, entry);
+        put(headers, pos, type, flags, u64{0}, u64(out.size()), type == 8 ? bss_size : u64(data.size()), link, info, alignment, entry);
         out += data;
     };
     section(".text", text, 1, 6, img.code_align);
     section(".rodata", ro, 1, 2, ro_align);
+    section(".data", data, 1, 3, data_align);
+    section(".bss", "", 8, 3, bss_align);
     section(".rela.text", rela, 4, 0x40, 8, Symtab, Text, 24);
+    section(".rela.data", data_rela, 4, 0x40, 8, Symtab, Data, 24);
     section(".symtab", syms, 2, 0, 8, Strtab, first_global, 24);
     section(".strtab", names, 3, 0, 1);
     section(".note.GNU-stack", "", 1, 0, 1);

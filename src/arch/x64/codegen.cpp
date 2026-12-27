@@ -844,7 +844,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 if (i->op == Op::CondBr || i->op == Op::Eq || i->op == Op::Ne) cand_tests_.push_back(i);
                 else if (i->op == Op::Add) cand_adds_.push_back(i);
                 else if (i->op == Op::Store) cand_stores_.push_back({b, k});
-                if (is_materializable(i->op) && !is_tls_addr(i)
+                if (is_materializable(i->op) && !is_tls_addr(i) && !native_data_addr(i)
                     && !(opt_ && i->op == Op::FConst && needs_fp_register(i))
                     && !(opt_ && i->op == Op::Const && needs_gpr_register(i))) {
                     skip_[i->id] = Fold::Remat;
@@ -2801,6 +2801,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
     Reg reg_of(Inst* v) const { return static_cast<Reg>(loc_[v->id]); }
     bool is_imm32(Inst* v) const { return v->op == Op::Const && fits_i32(v->imm); }
     static constexpr i32 sym_placeholder = INT32_MAX;
+    bool native_data_addr(Inst* i) const {
+        return native_object_ && i->op == Op::GlobalAddr && i->imm >= 0 && !is_tls_addr(i)
+            && !mod_.native_workers.contains(i32(i->imm));
+    }
     bool is_sym_imm(Inst* v) const {
         if (native_object_) return false; // Materialize addresses with RIP-relative LEA.
         return (v->op == Op::GlobalAddr || v->op == Op::StrAddr) && skip_[v->id] == Fold::Remat && !(has_tls_ && is_tls_addr(v));
@@ -6741,6 +6745,17 @@ class FuncGen : public FuncAlloc<FuncGen> {
         switch (i->op) {
             case Op::GlobalAddr: {
                 Reg d = dest(i, STmp);
+                if (native_data_addr(i)) {
+                    // Bind interposable objects through the GOT. Materialize
+                    // the base before applying any index or field offset.
+                    MemRef mr;
+                    mr.sym = i32(i->imm);
+                    with_mem(mr, [&](const Mem& m) {
+                        if (mod_.globals[i->imm].native_public) a_.mov_rm(d, m, true);
+                        else a_.lea(d, m);
+                    });
+                    return finish(i, d);
+                }
                 a_.rm({0x8B}, d, tcb_self, true, false, tcb_prefix);
                 a_.rr({0x81}, 0, d, true);
                 out_.abs.push_back({u32(a_.here()), i32(i->imm), 0, false, true});

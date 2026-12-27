@@ -495,6 +495,7 @@ void fold_unwritten_globals(Module& m) {
         if (name == "environ" || name == "__ftl_envp" || name == "__ftl_tls_info") written[g] = taken[g] = 1;
         if (m.globals[g].readonly) written[g] = 0;
         if (m.globals[g].tls) taken[g] = 1;
+        if (m.globals[g].native_public) written[g] = taken[g] = 1;
     }
     m.address_taken_globals = std::move(taken);
     m.written_globals = std::move(written);

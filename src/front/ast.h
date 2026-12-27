@@ -779,6 +779,7 @@ struct Program {
     Vec<Func*> roots;
     UnorderedMap<const Func*, Array<u32, 3>> host_names;
     UnorderedMap<const Func*, String> native_cxx_names;
+    UnorderedMap<const Var*, String> native_data;
 
     Var* exc_active = nullptr;
     Var* exc_parked = nullptr;

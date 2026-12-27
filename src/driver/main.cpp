@@ -3256,7 +3256,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 native_signature(f);
                 prog.roots.push_back(f);
             }
-        if (prog.roots.empty()) {
+        if (prog.roots.empty() && !any_of(prog.native_data, [](const auto& x) {
+                return !x.second.empty() && !x.first->undefined;
+            })) {
             if (opt.native_cxx) fatal("-fnative-cxx: no supported functions to export");
             fatal("--native-object: no C-linkage functions to export");
         }
