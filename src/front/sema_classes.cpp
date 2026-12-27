@@ -9002,8 +9002,14 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
             if (live.size() > at && live[at].v == guard) live.erase(live.begin() + at);
         }
     } drop{live_, live_.size(), guard};
+    bool native_guard = lex_options.native_object && !tls && !in_runtime();
+    auto guard_fn = [&](const char* symbol, Type* ret) {
+        Func* f = internal_func(interner().intern(symbol), ret, {ptr(long_type)});
+        f->extern_c = f->strict_noexcept = true;
+        return f;
+    };
     if (cxx() && !tls) {
-        guard->cleanup = rt("__ftl_guard_abort");
+        guard->cleanup = native_guard ? guard_fn("__cxa_guard_abort", void_type) : rt("__ftl_guard_abort");
         live_.push_back({guard, depth(), false, true});
     }
     Expr* init = nullptr;
@@ -9167,7 +9173,13 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
     if (Expr* t = flush_temps(tm)) c = comma(c, t);
     Stmt* s = mk_stmt(StmtKind::If, loc);
     Expr* seen = var_ref(guard, loc);
-    if (arch_info.arch == Arch::A64 && !tls)
+    if (native_guard) {
+        if (observable_dtor)
+            fatal(loc, "--native-object: static local requires native destructor registration");
+        // The GNU ABI reserves the low byte for completion. The remaining
+        // bytes may be nonzero while another thread is initializing.
+        seen = asm_expr(AsmOp::AtomicLoad, 1, {int_lit(0, long_type), cast(addr_of(seen), long_type)}, loc);
+    } else if (arch_info.arch == Arch::A64 && !tls)
         seen = asm_expr(AsmOp::AtomicLoad, 8, {int_lit(0, long_type), cast(addr_of(seen), long_type)}, loc);
     s->expr = bin(tls ? ExprKind::Eq : ExprKind::Le, int_type, seen, int_lit(0, long_type));
     if (g->native_inline_tls) {
@@ -9189,10 +9201,14 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
         s->body = expr_stmt(comma(seq, assign(var_ref(guard, loc), var_ref(static_seq_, loc))), loc);
     } else {
         Stmt* claim = mk_stmt(StmtKind::If, loc);
-        claim->expr = rt_call(HookId::rt_guard_acquire, {addr_of(var_ref(guard, loc))}, loc);
-        Expr* done = rt_call(
-            "__ftl_guard_release", {addr_of(var_ref(guard, loc)), addr_of(var_ref(static_seq_, loc))}, loc
-        );
+        Expr* done;
+        if (native_guard) {
+            claim->expr = call(guard_fn("__cxa_guard_acquire", int_type), {addr_of(var_ref(guard, loc))}, loc);
+            done = call(guard_fn("__cxa_guard_release", void_type), {addr_of(var_ref(guard, loc))}, loc);
+        } else {
+            claim->expr = rt_call(HookId::rt_guard_acquire, {addr_of(var_ref(guard, loc))}, loc);
+            done = rt_call("__ftl_guard_release", {addr_of(var_ref(guard, loc)), addr_of(var_ref(static_seq_, loc))}, loc);
+        }
         claim->body = expr_stmt(comma(c, done), loc);
         s->body = claim;
     }
