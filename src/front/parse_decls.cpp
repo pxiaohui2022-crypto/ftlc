@@ -6979,7 +6979,7 @@ void Parser::static_member_definition(Var* g, SrcLoc dloc, bool lazy) {
     bool dflt = !init && !paren && (init = default_class_array_init(g->ty, dloc));
     complete_static_array(g, init);
     if (init && g->ty->kind == TypeKind::Ref) {
-        if (Expr* c = static_ref_init(g, init, dloc)) global_init_->body->list().push_back(expr_stmt(c, dloc));
+        if (Expr* c = static_ref_init(g, init, dloc)) push_static_init(g, c, dloc, false, false);
         init = nullptr;
     } else if (cxx() && g->ty->is_class()
                && (paren || (init && !constant_init(init)) || (!init && needs_construction(g->ty))
@@ -7057,6 +7057,24 @@ Expr* Parser::constinit_dynamic(Var* g, Expr* c, SrcLoc loc) {
 Expr* Parser::register_static_dtor(Var* g, Expr* c, SrcLoc loc) {
     Type* et = g->ty->elem();
     if (!destroy_runs_code(g->ty)) return c;
+    if (lex_options.native_object && !in_runtime() && !g->tls) {
+        // A destructor can modify the members of a const object.
+        g->ro_image = false;
+        // Register at the construction site so callbacks from other objects
+        // and translation units run in reverse registration order. The host
+        // C library associates atexit callbacks with the current DSO.
+        Func* ax = runtime_func("atexit");
+        if (!ax) fatal(loc, "--native-object: missing host atexit declaration");
+        Func* d = internal_func(interner().intern("__ftl_destroy." + std::to_string(global_serial_++)), void_type, {});
+        d->loc = loc;
+        d->attrs |= FnAttr::Internal;
+        {
+            Override in_dtor(fn_, d);
+            d->body = block_of({destroy_var(g)}, loc);
+        }
+        static_objs_.push_back({g, nullptr});
+        return comma(c, call(ax, {func_address(d, loc)}, loc));
+    }
     if (in_runtime() && et->is_class() && (derives_from_named(et, "ios_base") || derives_from_named(et, "basic_streambuf")))
         return c;
     if (!static_seq_) static_seq_ = new_global("__ftl_static_seq", long_type);
@@ -7092,7 +7110,10 @@ bool Parser::constant_init(Expr* e) {
 }
 
 void Parser::static_dtor_only(Var* g, usize n_objs, SrcLoc loc, bool lazy, bool was_ref) {
-    if (!cxx() || in_runtime() || !g || !g->global || g->alias || g->const_agg || static_objs_.size() > n_objs) return;
+    if (!cxx() || in_runtime() || !g || !g->global || g->alias || static_objs_.size() > n_objs) return;
+    // constinit const uses the constexpr image path, but its destructor
+    // must still run at program termination.
+    if (g->const_agg && !(lex_options.native_object && constinit_vars_.contains(g))) return;
     Type* et = g->ty->elem();
     if (!et->is_struct()) return;
     for (const StaticObj& so : static_objs_)
@@ -7178,7 +7199,15 @@ void Parser::global_var(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
             }
         last_il_array_ = outer_il;
         global_temps(tm, loc);
+        if (lex_options.native_object && !in_runtime() && ds.is_constexpr
+            && global_init_ && global_init_->body->list().size() > code)
+            fatal(loc, "constexpr variable '{}' requires a constant expression", interner().name(name));
         if (!ds.is_extern) static_dtor_only(global_named(name), n_objs, loc);
+        if (lex_options.native_object && !in_runtime() && global_init_ && global_init_->body->list().size() > code) {
+            if (ds.is_inline || !native_module_at(loc).empty()
+                || (parse_setup.native_module_imported && parse_setup.native_module_imported(loc)))
+                fatal(loc, "--native-object: unsupported dynamic initialization of an inline or module variable");
+        }
         if (attrs.init_prio && cxx() && global_init_)
             if (usize end = global_init_->body->list().size(); end > code)
                 init_prio_code_.push_back({attrs.init_prio, code, end});

@@ -102,6 +102,10 @@ void Parser::add_elem_cleanup(Expr* calls_of, usize mark, Expr* elem) {
 }
 
 void Parser::push_static_init(Var* g, Expr* c, SrcLoc loc, bool lazy, bool was_referenced) {
+    // Shared definitions need a guard with the same linkage as their storage.
+    // A private .init_array entry per object file would run them repeatedly.
+    if (lex_options.native_object && !lazy && !prog_.native_data.contains(g))
+        fatal(loc, "--native-object: dynamic initialization of static members and variable templates is unsupported");
     global_init_->body->list().push_back(expr_stmt(c, loc));
     if (!lazy) return;
     lazy_statics_.push_back({global_init_, global_init_->body->list().size() - 1, g});

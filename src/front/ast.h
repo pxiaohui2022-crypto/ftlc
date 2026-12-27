@@ -776,6 +776,7 @@ struct Program {
     Vec<Var*> globals;
     Vec<Var*> global_aliases;
     Vec<Pair<Func*, Var*>> weak_addrs;
+    Func* native_init = nullptr;
     Vec<Pair<Func*, Var*>> native_workers;
     Vec<Pair<Func*, Var*>> native_callbacks;
     Vec<Pair<Var*, u32>> section_vars;

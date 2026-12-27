@@ -130,11 +130,15 @@ Program Parser::run() {
     if (Func* m = prog_.main; m && (unit_langs_ ? m->c_linkage != 1 : cxx()) && !m->cls && !m->ns
         && m->ty->base->kind != TypeKind::Int)
         fatal(m->loc, "'main' must return 'int'");
-    for (const LazyStatic& ls : lazy_statics_)
-        if (!ls.var->referenced) ls.fn->body->list()[ls.index] = mk_stmt(StmtKind::Empty, ls.var->loc);
+    for (const LazyStatic& ls : lazy_statics_) {
+        Stmt*& s = ls.fn->body->list()[ls.index];
+        if (!ls.var->referenced) s = mk_stmt(StmtKind::Empty, ls.var->loc);
+        else if (lex_options.native_object && s->kind != StmtKind::Empty && !prog_.native_data.contains(ls.var))
+            fatal(s->loc, "--native-object: dynamic initialization of static members and variable templates is unsupported");
+    }
     for (auto [g, c] : constinit_later_)
         if (g->referenced) constinit_dynamic(g, c, g->loc);
-    wrap_main_for_statics();
+    if (!lex_options.native_object) wrap_main_for_statics();
     if (Func* f = runtime_func(HookId::rt_tls_init); f && !f->body)
         f->body = mk_stmt(StmtKind::Block, {});
     if (tls_lazy_ && tls_lazy_->body->list().size() == 1
@@ -187,6 +191,8 @@ Program Parser::run() {
     for (auto [f, dtor, prio] : init_fns_) {
         while (f->link) f = f->link;
         if (!f->body && !f->lazy) continue;
+        if (lex_options.native_object)
+            fatal(f->loc, "--native-object: constructor and destructor function attributes are unsupported");
         Override in_init(fn_, global_init_func());
         usize at = global_init_->body->list().size();
         if (!dtor) {
@@ -224,9 +230,15 @@ Program Parser::run() {
     for (auto [check, host] : native_contracts_) check->list().swap(host->list());
     if (!fp_cast_sites_.empty()) [[unlikely]]
         warn_fp_casts();
-    if (lex_options.native_object && global_init_ && !global_init_->body->list().empty())
-        fatal(global_init_->body->list()[0]->loc, "--native-object: global initialization requires the FTLC runtime");
-    if (global_init_ && !global_init_->body->list().empty() && prog_.main) {
+    if (lex_options.native_object && global_init_) {
+        auto& init = global_init_->body->list();
+        erase_if(init, [](const Stmt* s) { return s->kind == StmtKind::Empty; });
+        if (!init.empty()) {
+            if (!init_prio_code_.empty()) fatal(init.front()->loc, "--native-object: unsupported initialization priority");
+            global_init_->attrs |= FnAttr::Internal;
+            prog_.native_init = global_init_;
+        }
+    } else if (global_init_ && !global_init_->body->list().empty() && prog_.main) {
         Stmt* b = mk_stmt(StmtKind::Block, prog_.main->loc);
         Stmt* init = expr_stmt(call(global_init_, {}, prog_.main->loc), prog_.main->loc);
         if (prog_.main == statics_main_) {

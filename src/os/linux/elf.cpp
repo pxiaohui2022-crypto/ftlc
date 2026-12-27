@@ -407,7 +407,8 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
 // source-carrying -c format separate and reject code requiring a fixed address.
 void write_native_object(const char* path, LinkImage& img, const IR::Module& m) {
     enum : u16 { Text = 1, Rodata, Data, Bss, Tdata, Tbss, RelaText, RelaData, EhFrame, RelaEhFrame,
-                 ExceptTable, Symtab, Strtab, Stack, Shstrtab, Count };
+                 ExceptTable, Symtab, Strtab, Stack, Init, RelaInit, Shstrtab };
+    const u16 shstrtab = m.native_init ? Shstrtab : Init;
     enum : u32 { Abs64 = 1, Pc32 = 2, Plt32 = 4, GotPcRel = 9, TlsGD = 19 };
     String text(reinterpret_cast<const char*>(img.code), img.code_size);
     String ro, rela, syms(24, '\0'), names(1, '\0'), sections(1, '\0');
@@ -611,7 +612,7 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
     String out("\x7f" "ELF\x02\x01\x01", 7);
     out.resize(16, '\0');
     put(out, u16{1}, u16{62}, u32{1}, u64{0}, u64{0}, u64{0}, u32{0},
-        u16{64}, u16{0}, u16{0}, u16{64}, u16{Count}, u16{Shstrtab});
+        u16{64}, u16{0}, u16{0}, u16{64}, u16(shstrtab + 1), shstrtab);
     String headers(64, '\0');
     auto section = [&](const char* name, const String& data, u32 type, u64 flags, u64 alignment,
                        u32 link = 0, u32 info = 0, u64 entry = 0, u64 nobits = 0) {
@@ -636,6 +637,13 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
     section(".symtab", syms, 2, 0, 8, Strtab, first_global, 24);
     section(".strtab", names, 3, 0, 1);
     section(".note.GNU-stack", "", 1, 0, 1);
+    if (m.native_init) {
+        if (m.native_init->text_pos < 0) fatal("--native-object: missing initializer");
+        String init_rela;
+        put(init_rela, u64{0}, (u64(text_sym) << 32) | Abs64, i64(m.native_init->text_pos));
+        section(".init_array", String(8, '\0'), 14, 3, 8, 0, 0, 8);
+        section(".rela.init_array", init_rela, 4, 0x40, 8, Symtab, Init, 24);
+    }
     section(".shstrtab", sections, 3, 0, 1);
     align(out, 8);
     u64 shoff = out.size();

@@ -38,20 +38,36 @@ int main() {
     return std::memcmp(expected, actual, sizeof(expected)) != 0;
 }
 EOF
+cat > dynamic.cpp <<'EOF'
+#include <cmath>
+extern "C" double input();
+namespace local { double pow(double, double); }
+double x = std::pow(input(), 3.);
+double y = input() + std::pow(2., 2.);
+double z = local::pow(2., 3.);
+extern "C" double get() { return x + y + z; }
+EOF
+cat > observe.cpp <<'EOF'
+static int calls;
+extern "C" double input() { ++calls; return 3.; }
+namespace local { double pow(double a, double b) { ++calls; return a + b; } }
+extern "C" double get();
+int main() { return calls != 3 || get() != 39. || calls != 3; }
+EOF
 for opt in -O0 -O3; do
     "$c" --native-object -std=c++26 "$opt" -ffp-contract=off -c constants.cpp -o constants.o
     if nm -u constants.o | grep -Eq ' U powf?$'; then exit 1; fi
     "${CXX:-g++}" -std=c++26 -ffp-contract=off host.cpp constants.o -o check
     ./check
+    "$c" --native-object -fnative-cxx -std=c++26 "$opt" -c dynamic.cpp -o dynamic.o
+    "${CXX:-g++}" observe.cpp dynamic.o -lm -o observe
+    ./observe
 done
-for init in 'double x = std::pow(input(), 3.);' \
-            'double x = input() + std::pow(2., 2.);' \
-            'namespace local { double pow(double, double); } double x = local::pow(2., 3.);' \
-            'constexpr double x = std::pow(-1., 0.5);' \
+for init in 'constexpr double x = std::pow(-1., 0.5);' \
             'constexpr double x = std::pow(0., -2.);' \
             'constexpr double x = std::pow(1e300, 2.);'; do
     printf '#include <cmath>\nextern "C" double input();\n%s\nextern "C" double get(){ return x; }\n' "$init" > bad.cpp
     if "$c" --native-object -std=c++26 -c bad.cpp -o bad.o 2>err; then exit 1; fi
-    grep -Eq 'global initialization|constant expression' err
+    grep -q 'constant expression' err
 done
 echo 'native constexpr pow tests passed'

@@ -91,13 +91,23 @@ fields, empty structs and alignment above 8 bytes are unsupported.
 Run `sh tests/native_aggregates.sh ./ftlc` for C and C++ examples.
 Function pointers with supported scalar signatures use native addresses, including
 in static callback tables. Run `sh tests/native_callback.sh ./build/stage1` for examples.
-Keep storage ownership, exceptions and runtime initialization on the host. Apart from
+Keep storage ownership and exceptions on the host. Apart from
 the supported `std::array` and `std::span` layouts below, keep C++ library objects and FTLC function IDs
 off this interface. Ordinary static storage with constant initializers,
 zero-initialized arrays and data pointers is supported. Public data symbols use the GOT for
 inter-object reads and writes. Use matching layouts and declarations in all translation units.
-Avoid weak definitions, aliases, mutable inline variables and dynamic initialization.
+Avoid weak definitions, aliases and mutable inline variables.
 Run `sh tests/native_data.sh ./build/stage1` for C and C++ examples.
+
+Ordinary namespace-scope objects can use dynamic initializers and destructors.
+The host runs each translation unit's ELF `.init_array` entry at program startup
+or shared library load. Destructors register with the host's `atexit` on successful
+construction and run in reverse order on normal termination or glibc library unload.
+Initializers and destructors must use supported native calls. GNU constructor
+and destructor attributes, custom priorities and dynamic initialization of
+inline variables, static data members, variable
+templates and named module variables are unsupported.
+Run `sh tests/native_init.sh ./build/stage1` for examples.
 
 Native objects support C `_Thread_local` and C++ `thread_local` variables with zero or
 constant initializers that need no address relocations. The x86-64 Linux backend
@@ -156,7 +166,7 @@ Dynamic-extent `std::span<T>` of supported arithmetic types (including
 backing storage alive while a caller or callee uses the span. Fixed extents
 and other span layouts are outside this subset.
 Keep other templates, member pointers, variadic functions,
-global constructors, dynamic TLS initialization and exceptions off this boundary. Do not let an
+dynamic TLS initialization and exceptions off this boundary. Do not let an
 exception unwind through a native frame. This subset does not offer a
 compatible C++ standard library or the full Itanium ABI.
 

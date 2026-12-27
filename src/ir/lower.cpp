@@ -480,6 +480,7 @@ class Lowerer {
         {
             Lowerer l(sh, top);
             if (prog.main) l.func_of(prog.main);
+            if (prog.native_init) mod.native_init = l.func_of(prog.native_init);
             for (Func* r : prog.roots) l.func_of(r);
             for (auto [f, v] : prog.native_workers) mod.native_workers.emplace(v->id, l.func_of(f));
             for (auto [f, v] : prog.native_callbacks) mod.native_callbacks.emplace(v->id, l.func_of(f));

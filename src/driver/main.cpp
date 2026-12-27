@@ -3428,7 +3428,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 && (name == "malloc" || name == "calloc" || name == "realloc" || name == "free"
                     || name == "aligned_alloc" || name == "posix_memalign" || name == "malloc_usable_size");
             if (heap || name == "memset" || name == "memcpy" || name == "memmove" || name == "memcmp"
-                || name == "qsort" || name == "bsearch" || native_math(f, name)) {
+                || name == "qsort" || name == "bsearch" || name == "atexit" || native_math(f, name)) {
                 f->body = nullptr;
                 f->extern_c = true;
             }
@@ -3448,7 +3448,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 native_signature(f);
                 prog.roots.push_back(f);
             }
-        if (prog.roots.empty() && !any_of(prog.native_data, [](const auto& x) {
+        if (prog.roots.empty() && !prog.native_init && !any_of(prog.native_data, [](const auto& x) {
                 return !x.second.empty() && !x.first->undefined;
             })) {
             if (opt.native_cxx) fatal("-fnative-cxx: no supported functions to export");

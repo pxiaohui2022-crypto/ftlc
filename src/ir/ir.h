@@ -805,6 +805,7 @@ struct Module {
     UnorderedMap<const Function*, Pair<String, String>> host_imports;
     Vec<Pair<Function*, String>> host_exports;
     Vec<Function*> native_aggregate_imports;
+    Function* native_init = nullptr;
     UnorderedMap<i32, Function*> native_workers;
     UnorderedMap<i32, Function*> native_callbacks;
     i64 fn_ids = 0;

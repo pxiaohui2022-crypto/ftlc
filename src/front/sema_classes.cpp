@@ -190,7 +190,7 @@ void Parser::define_pending_var_templates() {
         Expr* c = g->ty->is_class() ? init_object(g, init, pv.loc)
             : g->ty->is_scalar()    ? assign(var_ref(g, pv.loc), cast(rvalue(brace ? init->args()[0] : init), g->ty))
                                     : assign(var_ref(g, pv.loc), brace ? init->args()[0] : init);
-        global_init_->body->list().push_back(expr_stmt(c, pv.loc));
+        push_static_init(g, c, pv.loc, false, false);
         global_temps(tmark, pv.loc);
         pop_scope();
         restore(st);
@@ -428,8 +428,7 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
                 Override sv_fn(fn_, global_init_func());
                 Expr* c = class_array_init(var_ref(g, loc), list, loc, list->args().empty());
                 if ((dyn = !const_eval_into(g, c, g->data)))
-                    global_init_->body->list().push_back(
-                        expr_stmt(register_static_dtor(g, constinit_dynamic(g, c, loc), loc), loc));
+                    push_static_init(g, register_static_dtor(g, constinit_dynamic(g, c, loc), loc), loc, false, false);
             } else if (Expr* chk = check_init(vt, list); constant_init(chk)) {
                 write_const(g, vt, chk, 0);
             } else if (Expr* seq = elementwise_init(var_ref(g, loc), chk, loc); !seq || !const_eval_into(g, seq, g->data))
@@ -496,7 +495,7 @@ parse_init:
             g->ro_image = g->is_const && (declared_constexpr || vds.is_constexpr);
             static_dtor_only(g, static_objs_.size(), loc, false, false);
         } else {
-            global_init_->body->list().push_back(expr_stmt(register_static_dtor(g, constinit_dynamic(g, c, loc), loc), loc));
+            push_static_init(g, register_static_dtor(g, constinit_dynamic(g, c, loc), loc), loc, false, false);
             g->tls_dyn = g->tls;
         }
         global_temps(tmark, loc);
@@ -528,7 +527,7 @@ parse_init:
             }
             Var* g = new_object(vt);
             g->is_const = true;
-            global_init_->body->list().push_back(expr_stmt(assign(var_ref(g, loc), r), loc));
+            push_static_init(g, assign(var_ref(g, loc), r), loc, false, false);
             global_temps(tmark, loc);
             var_tmpl_objects_[once_key] = g;
             return done(g);
@@ -3201,7 +3200,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                     fn_ = dyn ? global_init_func() : fn_;
                     if (Expr* c = static_ref_init(g, init, dloc)) {
                         if (!dyn) fatal(dloc, "static reference member needs dynamic initialization");
-                        global_init_->body->list().push_back(expr_stmt(c, dloc));
+                        push_static_init(g, c, dloc, false, false);
                     }
                     fn_ = sv_fn;
                     add_static();

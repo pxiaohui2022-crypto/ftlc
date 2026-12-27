@@ -2740,6 +2740,7 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
         work.push_back(g);
     };
     for (const auto& [w, name] : m.host_exports) visit(w);
+    if (m.native_init) visit(m.native_init);
     for (const auto& [id, w] : m.native_workers) visit(w);
     for (const auto& [id, w] : m.native_callbacks) visit(w);
   again:
