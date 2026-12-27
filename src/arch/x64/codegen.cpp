@@ -1666,7 +1666,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 case Op::Call:
                 case Op::Syscall:
                 case Op::MemCopy: m |= rcx | rdx | (owns_r11(i) ? r11 : 0); break;
-                case Op::Switch: m |= r11; break;
+                case Op::Switch: m |= r11 | (native_object_ ? rax : 0); break;
                 case Op::VOp:
                     if (i->imm & vop_strcmp) {
                         u32 r = i->ty == Ty::V128 ? 1u << XMM0 : rcx;
@@ -3509,7 +3509,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
         for (CallFix& c : out_.calls) c.at = map(c.at);
         for (const TableFix& tf : table_fix_) {
             i64 to_pos = i64(new_label[label_of[jump_target_[tf.target->id]->id]]);
-            out_.abs.push_back({u32(map(tf.at)), -1, to_pos, false, false, false, false, true});
+            if (native_object_) {
+                usize at = map(tf.at);
+                a_.patch32(at, u32(to_pos - i64(map(tf.base))));
+            } else out_.abs.push_back({u32(map(tf.at)), -1, to_pos, false, false, false, false, true});
         }
     }
 
@@ -4675,6 +4678,26 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (!jt.in_range) {
             a_.alu_ri(Alu::Cmp, index_reg, i32(jt.range - 1), w);
             jump_block(CA, jump_target_[jt.dflt->id]);
+        }
+        if (native_object_) {
+            // Relative offsets keep the table read-only and avoid text
+            // relocations in shared objects. No branch inside this sequence
+            // can change the distance from the RIP-relative LEA to the table.
+            if (index_reg != R11) a_.mov_rr(R11, index_reg, w);
+            a_.rip_rel = true;
+            a_.lea(RAX, Mem{});
+            a_.rip_rel = false;
+            usize disp = a_.last_abs_disp;
+            a_.rm({0x63}, R11, Mem{RAX, R11, 4, 0}, true);
+            a_.alu_rr(Alu::Add, R11, RAX, true);
+            a_.rr({0xFF}, 4, R11, false);
+            usize table = a_.pos();
+            a_.patch32(disp, u32(table - disp - 4));
+            for (Block* t : jt.targets) {
+                table_fix_.push_back({a_.pos(), table, jump_target_[t->id]});
+                a_.u32le(0);
+            }
+            return;
         }
         a_.rm({0xFF}, 4, Mem{NoReg, index_reg, 8, 0}, false);
         usize table_disp = a_.last_abs_disp;
