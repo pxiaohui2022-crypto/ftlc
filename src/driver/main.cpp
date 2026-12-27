@@ -943,7 +943,7 @@ Options parse_args(int argc, char** argv) {
         else if (a == "--native-object") o.native_object = true;
         else if (a == "-fnative-cxx" && o.native_object) o.native_cxx = true;
         else if (a == "-fgnu-vector-abi") o.gnu_vector_abi = true;
-        else if (a == "-fgnu-string-abi" && o.native_object) o.gnu_string_abi = true;
+        else if (a == "-fgnu-string-abi") o.gnu_string_abi = true;
         else if (a == "-fsyntax-only") o.syntax_only = true;
         else if (a.starts_with("-j") && (a.size() > 2 || i + 1 < argc)) {
             const char* n = a.size() > 2 ? a.c_str() + 2 : argv[++i];
@@ -1295,7 +1295,8 @@ Options parse_args(int argc, char** argv) {
     if (o.modules && !o.preprocess && !o.native_object && !o.syntax_only)
         option_error("-fmodules requires the native driver");
     if (o.modules && o.native_object) o.native_cxx = true;
-    if (o.gnu_vector_abi && !o.native_cxx) option_error("-fgnu-vector-abi requires native C++ mode");
+    if (o.gnu_vector_abi && !o.native_cxx && !o.header_unit) option_error("-fgnu-vector-abi requires native C++ mode");
+    if (o.gnu_string_abi && !o.native_object && !o.header_unit) option_error("-fgnu-string-abi requires native C++ mode");
     if (!o.modules && (!o.module_output.empty() || !o.module_paths.empty() || o.module_dir != ".ftlc-modules"))
         option_error("module file options require -fmodules");
     if (o.module_dir.empty()) option_error("empty module cache path");
@@ -3902,8 +3903,7 @@ int native_link(int argc, char** argv) {
     Vec<String> compile_args{argv[0], "--native-object"}, link_args{"cc"};
     Vec<usize> sources;
     bool compile_only = false, output_set = false, inputs = false, dep = false, omp = false;
-    bool cxx26 = false, terminating_checks = true;
-    Options::Tri contracts = Options::Tri::Default;
+    bool cxx_link = false;
     String output;
     for (int i = 2; i < argc; ++i) {
         StringView a(argv[i]);
@@ -3931,11 +3931,7 @@ int native_link(int argc, char** argv) {
             option_error("--native-link: unsupported option '%s'", argv[i]);
         } else if (a.starts_with("-")) {
             if (a == "-pthread") link_args.emplace_back(a);
-            if (a.starts_with("-std=") && a.find("++") != StringView::npos) cxx26 = std_version(a.substr(5)) >= 2026;
-            if (a == "-fcontracts" || a == "-fno-contracts")
-                contracts = a == "-fcontracts" ? Options::Tri::On : Options::Tri::Off;
-            if (a.starts_with("-fcontract-evaluation-semantic="))
-                terminating_checks = a.ends_with("enforce");
+            if (a == "-fnative-cxx" || a == "-fmodules" || a == "-fgnu-string-abi") cxx_link = true;
             if (a == "-MD" || a == "-MMD" || a == "-MF") dep = true;
             compile_args.emplace_back(a);
             if (takes_value(a)) compile_args.push_back(value());
@@ -3946,6 +3942,7 @@ int native_link(int argc, char** argv) {
                 && file.find_first_not_of("0123456789.", ver + 4) == StringView::npos;
             if (!is_object_path(a) && !a.ends_with(".so") && !versioned) {
                 sources.push_back(link_args.size());
+                if (!cxx_link) cxx_link = input_lang(Options{}, a) == Options::Lang::Cxx;
             } else inputs = true;
             link_args.emplace_back(a);
         }
@@ -3958,9 +3955,11 @@ int native_link(int argc, char** argv) {
         bool modules = contains(compile_args, "-fmodules");
         for (usize i = 2; i < compile_args.size(); ++i) {
             const String& arg = compile_args[i];
-            if (!modules || !(arg == "-fmodules" || arg.starts_with("-std=c++")
-                              || arg.starts_with("-fmodules-cache-path=") || arg.starts_with("-fmodule-file=")))
-                fatal("--native-link: compile options require a source input");
+            if (modules && (arg == "-fmodules" || arg.starts_with("-fmodules-cache-path=")
+                            || arg.starts_with("-fmodule-file="))) continue;
+            if (cxx_link && (arg == "-fnative-cxx" || arg == "-fgnu-string-abi" || arg == "-fgnu-vector-abi"
+                             || (arg.starts_with("-std=") && arg.contains("++") && std_version(arg.substr(5)) > 0))) continue;
+            fatal("--native-link: compile options require a source input");
         }
     }
     if (omp) compile_args.push_back("-fopenmp");
@@ -3982,10 +3981,12 @@ int native_link(int argc, char** argv) {
         link_args[slot] = objects.back();
     }
     if (!status) {
-        // Terminating checks must honor the C++ host's std::set_terminate.
-        if ((contains(compile_args, "-fgnu-string-abi") ||
-             (terminating_checks && (contracts == Options::Tri::On || (contracts == Options::Tri::Default && cxx26))))
-            && !contains(link_args, "-lstdc++")) link_args.push_back("-lstdc++");
+        // cc does not add the C++ ABI runtime. Keep libraries after objects
+        // for --as-needed and resolve libm even with pre-C++26 contracts off.
+        if (cxx_link) {
+            if (!contains(link_args, "-lstdc++")) link_args.push_back("-lstdc++");
+            if (!contains(link_args, "-lm")) link_args.push_back("-lm");
+        }
         if (omp && !contains(link_args, "-liomp5") && !contains(link_args, "-lomp") && !contains(link_args, "-lgomp"))
             link_args.push_back("-lgomp");
         if (output_set) link_args.push_back("-o"), link_args.push_back(output);
