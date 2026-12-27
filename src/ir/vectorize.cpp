@@ -642,11 +642,13 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         walk_ = cmp->op == Op::Ne;
         if (c.next->ty != Ty::I64 || (walk_ ? c.step != 4 && c.step != 8 : c.step != 1)) return false;
         if (c.bound->ty != Ty::I64 || tiny_trip(c.start, c.bound)) return false;
+        // In mixed loops use double lanes, with half-width memory accesses
+        // for the float streams. Pure float arithmetic keeps its own path.
         bool floats = false, f32 = false;
         for (Inst* i : b->insts)
             if ((i->op == Op::Load || i->op == Op::Store) && (i->mem == Ty::F32 || i->mem == Ty::F64)) {
                 floats = true, f32 = i->mem == Ty::F32;
-                break;
+                if (!f32) break;
             }
         if (!arms_.arm && floats) offset_addresses(b, c);
         stores_.clear();
@@ -786,6 +788,11 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     vec[i] = 1;
                     continue;
                 case Op::Load:
+                    if (!f32 && !arms_.arm && i->mem == Ty::F32 && i->ty == Ty::F64
+                        && half_address(i->ops[0], c.iv, b, &base)) {
+                        vec[i] = 1;
+                        continue;
+                    }
                     if (f32 && i->ty == Ty::I32 && i->mem == Ty::I32 && !arm_of(i) && indexed(i->ops[0], &base)) {
                         int32_lane[i] = 1;
                         continue;
@@ -807,6 +814,11 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     vec[i] = 1;
                     continue;
                 case Op::Store:
+                    if (!f32 && !arms_.arm && i->mem == Ty::F32 && rounded_to_float[i->ops[1]]
+                        && half_address(i->ops[0], c.iv, b, &base)) {
+                        stores_.push_back(i);
+                        continue;
+                    }
                     if (f32 && i->mem == Ty::I32 && int32_lane[i->ops[1]] && !arm_of(i) && indexed(i->ops[0], &base)) {
                         stores_.push_back(i);
                         continue;
@@ -847,6 +859,10 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     vec[i] = 1;
                     continue;
                 case Op::FRound32:
+                    if (half_ok() && !arms_.arm && vec[i->ops[0]]) {
+                        rounded_to_float[i] = 1;
+                        continue;
+                    }
                     if (!f32 || !(rounded_to_float[i->ops[0]] || vec[i->ops[0]])) return false;
                     vec[i] = 1;
                     continue;
@@ -860,11 +876,18 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         if (stores_.empty() && counts_.empty() && sums_.empty()) return false;
         refused_ = "a float operation's unrounded value or a mask used where lanes cannot take it";
         for (Inst* i : b->insts)
-            for (usize k = 0; k < i->ops.size(); ++k)
-                if ((rounded_to_float[i->ops[k]] && i->op != Op::FRound32 && i->op != Op::FExt)
-                    || (arm_of(i) != 4
-                        && ((i->ops[k] == arms_.cond && (i->op != Op::Select || k != 0)) || i->ops[k] == arms_.cond2)))
+            for (usize k = 0; k < i->ops.size(); ++k) {
+                if (rounded_to_float[i->ops[k]]) {
+                    // A mixed loop's FRound32 becomes four packed floats.
+                    // Other consumers expect the rounded value re-extended to double.
+                    if (f32) {
+                        if (i->op != Op::FRound32 && i->op != Op::FExt) return false;
+                    } else if (i->op != Op::Store || i->mem != Ty::F32 || k != 1) return false;
+                }
+                if (arm_of(i) != 4
+                    && ((i->ops[k] == arms_.cond && (i->op != Op::Select || k != 0)) || i->ops[k] == arms_.cond2))
                     return false;
+            }
         refused_ = live_out_refusal;
         for (Block* x : f_.blocks) {
             if (x == b) continue;
@@ -921,8 +944,9 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         }
         if (unsigned_) ok = and_nonnegative(f_, g, ok, c);
         Vec<Inst*> bases, store_bases, half_bases, half_store_bases;
-        auto is_half = [&](const Inst* i) { return !f32_ && i->op == Op::Load && i->ty == Ty::I32; };
-        auto is_half_store = [&](const Inst* i) { return !f32_ && i->op == Op::Store && i->mem == Ty::I32; };
+        auto half_mem = [&](const Inst* i) { return !f32_ && (i->mem == Ty::I32 || i->mem == Ty::F32); };
+        auto is_half = [&](const Inst* i) { return i->op == Op::Load && half_mem(i); };
+        auto is_half_store = [&](const Inst* i) { return i->op == Op::Store && half_mem(i); };
         for (Inst* i : b->insts) {
             if ((i->op != Op::Load && i->op != Op::Store) || is_uni(i)) continue;
             Inst* base = nullptr;
@@ -1089,7 +1113,17 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                         continue;
                     }
                     Inst* src = vb.load(Ty::V128, Ty::V128, p);
+                    if (i->mem == Ty::F32) {
+                        Inst* cv = vec(v, Op::VOp, {src});
+                        cv->imm = 0x5A | 3 << vop_prefix_shift | vop_unary | vop_l256 | vop_d256;
+                        src = cv;
+                    }
                     put(i, src);
+                } else if (i->op == Op::FRound32 && !f32_) {
+                    Inst* cv = vb.make(Op::VOp, Ty::V128, {get(i->ops[0])});
+                    cv->mem = Ty::F32;
+                    cv->imm = 0x5A | vop_unary | vop_l256 | vop_x256;
+                    put(i, cv);
                 } else if (i->op == Op::SIToF) {
                     Inst* cv = vec(v, Op::VOp, {get(i->ops[0])});
                     cv->imm = 0xE6 | 2 << vop_prefix_shift | vop_unary | vop_l256 | vop_d256;
