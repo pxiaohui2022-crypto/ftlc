@@ -112,6 +112,8 @@ Expr* Parser::func_address(Func* f, SrcLoc loc) {
     Type* vt = visible_func_type(f);
     if (fn_ && (no_odr_use_fn_ == fn_ || requires_fn_ == fn_) && !func_ids_.contains(f))
         return int_lit(-1, ptr(vt), loc);
+    if (lex_options.native_object && !in_runtime())
+        fatal(loc, "--native-object: function addresses use FTLC dispatch IDs, not host pointers");
     if (f->runtime && !in_runtime())
         if (StringView n = interner().name(f->name); n == "setjmp" || n == "sigsetjmp")
             fatal(loc, "taking the address of '{}' (to call it through a pointer) is not supported by FTLC yet: call "

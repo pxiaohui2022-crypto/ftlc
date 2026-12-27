@@ -51,6 +51,30 @@ and whether each was vectorized, or why not (`loops`), and whether it may throw,
 standard library's own functions. The program is the same as without `--facts`. The file is written at the link:
 with `-c` there is nothing to write.
 
+## Experimental native objects on x86-64 Linux
+
+`--native-object` compiles a single C or C++ source to a relocatable ELF object for a host linker.
+Use C linkage for exported functions and for imports from other objects. For example:
+
+```sh
+echo 'extern "C" double twice(double x) { return x * 2; }' > kernel.cpp
+ftlc --native-object -O3 kernel.cpp -o kernel.o
+cc -shared -Wl,-z,defs,-z,text kernel.o -o libkernel.so
+```
+
+The host compiler supplies `main`, OpenMP directive handling, startup and library selection.
+Compile the parallel region in the host file. Its workers can call these kernels, and the kernels
+can make direct calls to C functions in prebuilt libraries. Supply any required headers with `-I`.
+Run `sh tests/native_object.sh ./build/stage1` for shared library and archive examples.
+
+The supported boundary is fixed-arity functions with integer, float, double and data pointer arguments,
+returning void, a 32- or 64-bit integer, a float, a double or a data pointer. Keep storage ownership,
+callbacks, exceptions, TLS and runtime initialization on the host. Do not pass C++ library objects
+or FTLC function IDs across this interface. Only position-independent code with direct calls and
+simple read-only data is supported. Unsupported relocations, including absolute jump tables, fail
+at emission. This mode has no startup CPU check, so choose a compatible target ISA.
+Ordinary `-c` retains the original FTLC unit format. Link native objects with the host toolchain.
+
 ## Language and target
 
 ```sh

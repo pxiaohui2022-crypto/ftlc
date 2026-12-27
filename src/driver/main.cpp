@@ -265,6 +265,7 @@ struct Options {
     bool linemarkers = true;
     bool dump_macros = false;
     bool assembly = false;
+    bool native_object = false;
     bool output_set = false;
     bool deps = false;
     bool user_deps = false;
@@ -396,6 +397,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-o <file>\twrite the program to <file> (default: a.out)\n"
      "-c\tcompile only: one .o file per source file\n"
      "-S\twrite an assembly listing (.s)\n"
+     "--native-object\twrite an x86-64 Linux ELF object for C ABI kernels\n"
      "-g\tadd debug information (-O0 unless -O is given)\n"
      "-E\tpreprocess only, to standard output\n"
      "-P\twith -E: no line markers\n"
@@ -918,6 +920,7 @@ Options parse_args(int argc, char** argv) {
         else if (a == "-P") o.linemarkers = false;
         else if (a == "-dM") o.dump_macros = true;
         else if (a == "-S") o.assembly = true;
+        else if (a == "--native-object") o.native_object = true;
         else if (a == "-fsyntax-only") o.syntax_only = true;
         else if (a.starts_with("-j") && (a.size() > 2 || i + 1 < argc)) {
             const char* n = a.size() > 2 ? a.c_str() + 2 : argv[++i];
@@ -2919,6 +2922,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     } else {
         src = units ? (*units)[0].src : read_source(opt.input);
         Ftl::lex_options.cxx26 = opt.cxx26, Ftl::lex_options.contracts = opt.contracts;
+        Ftl::lex_options.native_object = opt.native_object;
         if (warn_requested(Warn::Include)) main_text = src, hygiene = true;
         code_flags(opt);
         cxx = input_lang(opt, opt.input) == Options::Lang::Cxx;
@@ -3137,7 +3141,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (!object && !lx.plugins_used.empty())
         emitters = Plugin::with_hook(lx.plugins_used, true);
     Plugin::whole_program = !object;
-    parse_setup.main_optional = opt.assembly || object || opt.reactor;
+    parse_setup.main_optional = opt.assembly || object || opt.reactor || opt.native_object;
     Program prog = parse(lx, user_start, cxx);
     if (opt.test_crash == 1) raise(SIGSEGV);
     if (opt.test_crash == 2) Ftl::fatal("internal: a check failed (--test-crash=internal)");
@@ -3197,10 +3201,34 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             prog.host_names[*it][2] = interner().intern(name) + 1;
             if (!contains(prog.roots, *it)) prog.roots.push_back(*it);
         }
-    if (!prog.main && !opt.assembly && !opt.reactor) fatal("undefined reference to 'main'");
-    if (!prog.main)
+    auto native_signature = [&](const Func* f) {
+        auto scalar = [](const Type* t) {
+            return (t->is_integer() && (t->size == 4 || t->size == 8))
+                || t->kind == TypeKind::Float || t->kind == TypeKind::Double
+                || (t->kind == TypeKind::Ptr && t->base->kind != TypeKind::Func);
+        };
+        if ((cxx && !f->extern_c) || f->ty->variadic || f->va || f->hidden
+            || (f->ty->base->kind != TypeKind::Void && !scalar(f->ty->base))
+            || !std::all_of(f->ty->params.begin(), f->ty->params.end(), [&](const Type* t) {
+                return scalar(t) || (t->is_integer() && t->size < 4);
+            }))
+            fatal("--native-object: unsupported C ABI signature for '{}'", interner().name(f->name));
+    };
+    if (opt.native_object) {
+        if (prog.main) fatal("--native-object: compile main with the host compiler");
+        prog.roots.clear();
+        for (Func* f : prog.funcs)
+            if (f->body && !f->runtime && !f->lazy && !f->dispatcher && !f->implicit
+                && !(f->attrs & FnAttr::Internal) && (!cxx || f->extern_c)) {
+                native_signature(f);
+                prog.roots.push_back(f);
+            }
+        if (prog.roots.empty()) fatal("--native-object: no C-linkage functions to export");
+    } else if (!prog.main) {
+        if (!opt.assembly && !opt.reactor) fatal("undefined reference to 'main'");
         for (Func* f : prog.funcs)
             if (f->body && !f->runtime && !f->lazy && !f->dispatcher && !f->implicit) prog.roots.push_back(f);
+    }
     Vec<Plugin::Emitted> emitted;
     if (!emitters.empty() && !opt.emit_ir) {
         bool lift = Plugin::link_warnings && diag_no_warnings();
@@ -3231,7 +3259,15 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Vec<IR::UndefinedUse> undefined_uses;
     lo.undefined = &undefined_uses;
     lo.link = !opt.assembly;
+    lo.native_object = opt.native_object;
     IR::Module mod = IR::lower(prog, lo);
+    if (opt.native_object) {
+        for (const auto& u : undefined_uses) native_signature(u.fn);
+        for (const auto* f : mod.funcs)
+            if ((f->is_runtime && !f->tmpl_inst && !f->in_class)
+                || f->fnptr_thunk || f->dispatch_arg >= 0 || f->naked_asm)
+                fatal("--native-object: unsupported runtime or indirect call '{}'", f->name);
+    }
     if (opt.pgo != Options::Pgo::None) {
         String path = opt.profile.empty() ? opt.output + ".ftlprof" : opt.profile;
         if (String cwd = current_dir(); !path.starts_with("/") && !cwd.empty()) path = cwd + "/" + path;
@@ -3270,7 +3306,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     co.optimize = opt.opt_level > 0;
     co.isa = opt.isa;
     co.debug = opt.link.debug, co.input = opt.input, co.cxx = cxx;
-    co.symbols = opt.assembly;
+    co.symbols = opt.assembly || opt.native_object;
+    co.native_object = opt.native_object;
     co.stack_protector = Ftl::stack_protector;
     co.frame_pointer = opt.link.frame_pointer;
     Backend::Executable exe(co);
@@ -3301,7 +3338,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (diag_errors()) diag_finish();
     if (!undefined_uses.empty()) {
         erase_if(undefined_uses, [](const IR::UndefinedUse& u) { return !u.irf->undefined_called; });
-        if (!undefined_uses.empty() && !opt.assembly) {
+        if (!undefined_uses.empty() && !opt.assembly && !opt.native_object) {
             link_again(prog, undefined_uses);
             IR::report_undefined(prog, undefined_uses, lo.units);
         }
@@ -3492,7 +3529,7 @@ StringView uncached_variable() {
 
 bool cache_key(const Options& opt, int argc, char** argv, const Ftl::BuildCache::Config& cfg, Ftl::Hash128& key,
                Ftl::Hash128& pack) {
-    if (opt.emit_ir || opt.syntax_only || opt.preprocess || opt.assembly || opt.time_phases
+    if (opt.emit_ir || opt.syntax_only || opt.preprocess || opt.assembly || opt.native_object || opt.time_phases
         || opt.time_json || opt.plugin_trace || !opt.facts.empty()
         || opt.pgo != Options::Pgo::None || !opt.pgo_train.empty()
         || opt.fix != Ftl::FixMode::Off)
@@ -3656,6 +3693,16 @@ int main_on_large_stack(int argc, char** argv) {
 
 int compile_main(Options& opt) {
     using namespace Ftl;
+    if (opt.native_object) {
+        if constexpr (!target_is_x64 || !target_os_linux) fatal("--native-object requires x86-64 Linux");
+        if (opt.inputs.size() != 1 || is_object_path(opt.input) || input_lang(opt, opt.input) >= Options::Lang::Asm
+            || opt.assembly || opt.emit_ir || opt.syntax_only || opt.preprocess || sanitize.checks
+            || opt.pgo != Options::Pgo::None || !opt.pgo_train.empty() || !opt.libs.empty() || opt.link.ssp || opt.link.ssp_strong
+            || opt.link.ssp_all || opt.link.debug)
+            fatal("--native-object requires one source file without linking, debugging or instrumentation");
+        opt.compile_only = false;
+        if (!opt.output_set) opt.output = source_stem(opt.inputs[0]) + ".o";
+    }
     if (opt.assembly && !opt.preprocess && !opt.syntax_only) {
         if (opt.inputs.size() > 1 && opt.output_set && opt.output != "-"
             && any_of(opt.inputs, [&](const char* in) { return asm_extension(in) == 2; }))

@@ -218,6 +218,8 @@ Program Parser::run() {
     finish_gates();
     if (!fp_cast_sites_.empty()) [[unlikely]]
         warn_fp_casts();
+    if (lex_options.native_object && global_init_ && !global_init_->body->list().empty())
+        fatal("--native-object: global initialization requires the FTLC runtime");
     if (global_init_ && !global_init_->body->list().empty() && prog_.main) {
         Stmt* b = mk_stmt(StmtKind::Block, prog_.main->loc);
         Stmt* init = expr_stmt(call(global_init_, {}, prog_.main->loc), prog_.main->loc);

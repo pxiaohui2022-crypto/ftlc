@@ -327,7 +327,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     FuncGen(Function& f, const Module& m, FuncCode& out, const CodegenOptions& o)
         : FuncAlloc(f, o.optimize), mod_(m), out_(out), a_(out.a), avx_(own(f, o.isa & Avx, Avx)), avx2_(own(f, m.avx2, Avx2)),
           bmi_(own(f, o.isa & Bmi, Bmi)), bmi2_(own(f, o.isa & Bmi2, Bmi2)), lzcnt_(own(f, o.isa & Lzcnt, Lzcnt)), keep_fp_(o.frame_pointer),
-          dbg_(o.debug), ssp_level_(o.stack_protector), ssp_fail_(o.stack_chk_fail) {
+          native_object_(o.native_object), dbg_(o.debug), ssp_level_(o.stack_protector), ssp_fail_(o.stack_chk_fail) {
         region_avoid_ = RegMask{1} << R11;
         spares([](auto&... c) { borrow_bundle(c...); });
     }
@@ -381,7 +381,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     static bool own(const Function& f, bool program, u64 bit) { return isa_of(program ? bit : 0, f) & bit; }
     bool avx_, avx2_;
     bool ai_tried_ = false;
-    bool bmi_, bmi2_, lzcnt_, keep_fp_;
+    bool bmi_, bmi2_, lzcnt_, keep_fp_, native_object_;
     bool dbg_;
     Vec<Reg> param_reg_;
     int ssp_level_;
@@ -2802,6 +2802,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool is_imm32(Inst* v) const { return v->op == Op::Const && fits_i32(v->imm); }
     static constexpr i32 sym_placeholder = INT32_MAX;
     bool is_sym_imm(Inst* v) const {
+        if (native_object_) return false; // Materialize addresses with RIP-relative LEA.
         return (v->op == Op::GlobalAddr || v->op == Op::StrAddr) && skip_[v->id] == Fold::Remat && !(has_tls_ && is_tls_addr(v));
     }
     void sym_imm_reloc(Inst* v, i64 addend = 0) {
@@ -8003,7 +8004,7 @@ void Executable::begin(IR::Module& m) {
     m_ = &m;
     s_->img.mod = &m;
     s_->img.optimize = opts_.optimize && !m.optimize_size;
-    s_->img.link.tcb = add_tcb_global(m);
+    if (!opts_.native_object) s_->img.link.tcb = add_tcb_global(m);
     if (opts_.stack_protector) opts_.stack_chk_fail = find_function(m, "__stack_chk_fail");
     s_->memo_calls.clear();
     if (memo_on)
@@ -8842,7 +8843,7 @@ void Executable::write(const char* path) {
     img.a.code.reserve(code);
     prefault(img.a.code.data() + img.a.code.size(), img.a.code.capacity() - img.a.code.size());
     img.link.relocs.reserve(relocs);
-    emit_start(img, m, opts_.stack_protector != 0);
+    if (!opts_.native_object) emit_start(img, m, opts_.stack_protector != 0);
     img.link.debug = opts_.debug, img.link.input = opts_.input, img.link.cxx = opts_.cxx;
     img.link.symbols = opts_.symbols;
     if (opts_.debug) {
@@ -8861,6 +8862,9 @@ void Executable::write(const char* path) {
     append_host_thunks(img, m);
 #endif
     img.link.code = img.a.code.data(), img.link.code_size = img.a.code.size();
+#if defined(FTL_OS_LINUX)
+    if (opts_.native_object) return write_native_object(path, img.link, m);
+#endif
     write_executable(path, img.link, m);
 }
 

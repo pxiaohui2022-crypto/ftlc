@@ -2690,6 +2690,9 @@ struct Preprocessor {
         } else if (d == "pragma" && !at_line_end() && in[i].kind == Tok::Ident && pp_message_pragma()) {
             skip_line();
         } else if (d == "pragma") {
+            if (lex_options.native_object && !at_line_end() && in[i].kind == Tok::Ident
+                && interner().name(in[i].sym) == "omp")
+                fatal(loc, "--native-object: compile OpenMP directives in the host translation unit");
             static const u32 sym_once = interner().intern("once");
             if (program_files && !at_line_end() && in[i].kind == Tok::Ident && in[i].sym == sym_once)
                 once[program_files->id[cur_file]] = 1;
@@ -3232,6 +3235,8 @@ struct Preprocessor {
             while (!s.empty() && (s[0] == ' ' || s[0] == '\t')) s.remove_prefix(1);
         };
         skip_space();
+        if (lex_options.native_object && (s == "omp" || s.starts_with("omp ") || s.starts_with("omp\t")))
+            fatal(seq[k].loc(), "--native-object: compile OpenMP directives in the host translation unit");
         if (strict_directives && (s.starts_with("GCC") || s.starts_with("message"))
             && pragma_message_operator(seq[k + 2], seq[k])) [[unlikely]] {
             k += 3;

@@ -402,6 +402,109 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
 #endif
 }
 
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+// A host linker owns process startup, TLS and shared library resolution. Keep the
+// source-carrying -c format separate and reject code requiring a fixed address.
+void write_native_object(const char* path, LinkImage& img, const IR::Module& m) {
+    enum : u16 { Text = 1, Rodata, RelaText, Symtab, Strtab, Stack, Shstrtab, Count };
+    enum : u32 { Pc32 = 2, Plt32 = 4 };
+    String text(reinterpret_cast<const char*>(img.code), img.code_size);
+    String ro, rela, syms(24, '\0'), names(1, '\0'), sections(1, '\0');
+    auto put = [](String& dst, auto... v) { (put_le(dst, v), ...); };
+    auto align = [](String& dst, u64 n) { dst.append((-dst.size()) & (n - 1), '\0'); };
+    auto symbol = [&](StringView name, u8 info, u16 section, u64 offset) {
+        u32 id = u32(syms.size() / 24);
+        u32 pos = 0;
+        if (!name.empty()) {
+            pos = u32(names.size());
+            names += name;
+            names += '\0';
+        }
+        put(syms, pos, info, u8{0}, section, offset, u64{0});
+        return id;
+    };
+    u32 text_sym = symbol("", 3, Text, 0);
+    u32 ro_sym = symbol("", 3, Rodata, 0);
+    u32 first_global = u32(syms.size() / 24);
+    UnorderedMap<String, u32> external;
+    for (const auto& [fn, name] : m.host_exports) {
+        if (fn->text_pos < 0 || external.contains(name))
+            fatal("--native-object: missing or duplicate export '{}'", name);
+        external.emplace(name, symbol(name, 0x12, Text, u64(fn->text_pos)));
+    }
+    u64 ro_align = 1;
+    UnorderedMap<i32, i64> offsets;
+    for (const Reloc& r : img.relocs) {
+        u32 sym, kind = Pc32;
+        i64 addend = r.addend - 4;
+        if (r.kind == RelocKind::CallRel32 || r.kind == RelocKind::CallRel32Off) {
+            if (r.func->undefined) {
+                auto [it, fresh] = external.try_emplace(r.func->name, 0);
+                if (fresh) it->second = symbol(r.func->name, 0x12, 0, 0);
+                sym = it->second;
+                kind = Plt32;
+            } else {
+                if (r.func->text_pos < 0) fatal("--native-object: missing callee '{}'", r.func->name);
+                sym = text_sym;
+                addend += r.func->text_pos;
+            }
+        } else if (r.kind == RelocKind::Rel32 && r.is_string) {
+            auto [it, fresh] = offsets.try_emplace(~r.index, i64(ro.size()));
+            if (fresh) {
+                ro += m.strings.at(r.index);
+                ro += '\0';
+            }
+            sym = ro_sym;
+            addend += it->second;
+        } else if (r.kind == RelocKind::Rel32) {
+            const Global& g = m.globals.at(r.index);
+            if ((!g.readonly && !contains(m.const_pool, r.index)) || g.tls || !g.relocs.empty())
+                fatal("--native-object: unsupported global '{}'", g.name);
+            auto [it, fresh] = offsets.try_emplace(r.index, 0);
+            if (fresh) {
+                ro_align = max<u64>(ro_align, g.align);
+                align(ro, g.align);
+                it->second = i64(ro.size());
+                if (!g.data.empty()) ro.append(reinterpret_cast<const char*>(g.data.data()), g.data.size());
+                ro.resize(usize(it->second) + g.size, '\0');
+            }
+            sym = ro_sym;
+            addend += it->second;
+        } else {
+            fatal("--native-object: unsupported relocation kind {} at text offset {} (absolute address, TLS or indirect call)",
+                  int(r.kind), r.at);
+        }
+        std::memset(text.data() + r.at, 0, 4);
+        put(rela, u64(r.at), (u64(sym) << 32) | kind, addend);
+    }
+    String out("\x7f" "ELF\x02\x01\x01", 7);
+    out.resize(16, '\0');
+    put(out, u16{1}, u16{62}, u32{1}, u64{0}, u64{0}, u64{0}, u32{0},
+        u16{64}, u16{0}, u16{0}, u16{64}, u16{Count}, u16{Shstrtab});
+    String headers(64, '\0');
+    auto section = [&](const char* name, const String& data, u32 type, u64 flags, u64 alignment,
+                       u32 link = 0, u32 info = 0, u64 entry = 0) {
+        u32 pos = u32(sections.size());
+        sections += name;
+        sections += '\0';
+        align(out, alignment);
+        put(headers, pos, type, flags, u64{0}, u64(out.size()), u64(data.size()), link, info, alignment, entry);
+        out += data;
+    };
+    section(".text", text, 1, 6, img.code_align);
+    section(".rodata", ro, 1, 2, ro_align);
+    section(".rela.text", rela, 4, 0x40, 8, Symtab, Text, 24);
+    section(".symtab", syms, 2, 0, 8, Strtab, first_global, 24);
+    section(".strtab", names, 3, 0, 1);
+    section(".note.GNU-stack", "", 1, 0, 1);
+    section(".shstrtab", sections, 3, 0, 1);
+    align(out, 8);
+    u64 shoff = out.size();
+    std::memcpy(out.data() + 40, &shoff, 8);
+    write_output_file(path, {out, headers}, false);
+}
+#endif
+
 String object_file(const String& payload) {
     const char shstr[] = "\0.ftlc.tu\0.shstrtab";
     u64 data = 64, strtab = data + payload.size(), shoff = (strtab + sizeof shstr + 7) & ~u64{7};

@@ -12,6 +12,7 @@ namespace Ftl::Backend {
 struct CodegenOptions {
     const char* input = nullptr;
     bool optimize = false;
+    bool native_object = false;
     u64 isa = 0;
     bool debug = false;
     bool frame_pointer = false;
@@ -180,6 +181,9 @@ inline u64 fp_bits(f64 x, bool single) {
 }
 
 void write_executable(const char* path, LinkImage& img, IR::Module& m);
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+void write_native_object(const char* path, LinkImage& img, const IR::Module& m);
+#endif
 
 String object_file(const String& payload);
 StringView object_unit_section(StringView o);
