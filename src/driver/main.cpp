@@ -3452,9 +3452,13 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             if (opt.gnu_string_abi && f->runtime && !f->body && !f->user_def && !f->cls) {
                 StringView n = interner().name(f->name);
                 constexpr StringView prefix = "__ftl_gs_";
-                if (n.starts_with(prefix))
-                    prog.native_cxx_names.emplace(f, "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE"
-                                                    + String(n.substr(prefix.size())));
+                if (n.starts_with(prefix)) {
+                    n.remove_prefix(prefix.size());
+                    bool is_const = n.starts_with("K");
+                    if (is_const) n.remove_prefix(1);
+                    prog.native_cxx_names.emplace(f, String(is_const ? "_ZNK" : "_ZN")
+                        + "St7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE" + String(n));
+                }
             }
             if (!f->runtime || f->in_class || f->tmpl_inst) continue;
             StringView name = interner().name(f->name);

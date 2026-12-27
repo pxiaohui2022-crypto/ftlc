@@ -8,14 +8,29 @@ void __ftl_gs_C1EPKcRKS3_(void*, const char*, const void*);
 void __ftl_gs_C1EPKcmRKS3_(void*, const char*, unsigned long, const void*);
 void __ftl_gs_C1EmcRKS3_(void*, unsigned long, char, const void*);
 void __ftl_gs_C1ERKS4_(void*, const void*);
+void __ftl_gs_C1ERKS4_mm(void*, const void*, unsigned long, unsigned long);
 void __ftl_gs_C1EOS4_(void*, void*) noexcept;
 void __ftl_gs_D1Ev(void*) noexcept;
 void* __ftl_gs_aSERKS4_(void*, const void*);
 void* __ftl_gs_aSEOS4_(void*, void*) noexcept;
 void* __ftl_gs_6assignEPKc(void*, const char*);
 void* __ftl_gs_6assignEPKcm(void*, const char*, unsigned long);
+void* __ftl_gs_6assignEmc(void*, unsigned long, char);
 void* __ftl_gs_6appendEPKc(void*, const char*);
 void* __ftl_gs_6appendEPKcm(void*, const char*, unsigned long);
+void* __ftl_gs_6appendEmc(void*, unsigned long, char);
+void* __ftl_gs_6appendERKS4_mm(void*, const void*, unsigned long, unsigned long);
+char* __ftl_gs_2atEm(void*, unsigned long);
+const char* __ftl_gs_K2atEm(const void*, unsigned long);
+int __ftl_gs_K7compareERKS4_(const void*, const void*) noexcept;
+int __ftl_gs_K7compareEPKc(const void*, const char*);
+int __ftl_gs_K7compareEmmPKcm(const void*, unsigned long, unsigned long, const char*, unsigned long);
+unsigned long __ftl_gs_K4findEPKcmm(const void*, const char*, unsigned long, unsigned long) noexcept;
+unsigned long __ftl_gs_K4findEPKcm(const void*, const char*, unsigned long) noexcept;
+unsigned long __ftl_gs_K4findEcm(const void*, char, unsigned long) noexcept;
+unsigned long __ftl_gs_K5rfindEPKcmm(const void*, const char*, unsigned long, unsigned long) noexcept;
+unsigned long __ftl_gs_K5rfindEPKcm(const void*, const char*, unsigned long) noexcept;
+unsigned long __ftl_gs_K5rfindEcm(const void*, char, unsigned long) noexcept;
 void __ftl_gs_9push_backEc(void*, char);
 void __ftl_gs_6resizeEmc(void*, unsigned long, char);
 void __ftl_gs_7reserveEm(void*, unsigned long);
@@ -43,6 +58,9 @@ class __ftl_gnu_string {
   explicit __ftl_gnu_string(const string_view& s) : __ftl_gnu_string(s.data(), s.size()) {}
   __ftl_gnu_string(size_type n, char c) { allocator_type a; __ftl_gs_C1EmcRKS3_(this, n, c, &a); }
   __ftl_gnu_string(const __ftl_gnu_string& s) { __ftl_gs_C1ERKS4_(this, &s); }
+  __ftl_gnu_string(const __ftl_gnu_string& s, size_type pos, size_type n = npos) {
+    __ftl_gs_C1ERKS4_mm(this, &s, pos, n);
+  }
   __ftl_gnu_string(__ftl_gnu_string&& s) noexcept { __ftl_gs_C1EOS4_(this, &s); }
   ~__ftl_gnu_string() { __ftl_gs_D1Ev(this); }
   __ftl_gnu_string& operator=(const __ftl_gnu_string& s) { __ftl_gs_aSERKS4_(this, &s); return *this; }
@@ -53,10 +71,17 @@ class __ftl_gnu_string {
   __ftl_gnu_string& assign(const char* s) { __ftl_gs_6assignEPKc(this, s); return *this; }
   __ftl_gnu_string& assign(const char* s, size_type n) { __ftl_gs_6assignEPKcm(this, s, n); return *this; }
   __ftl_gnu_string& assign(const string_view& s) { return assign(s.data(), s.size()); }
+  __ftl_gnu_string& assign(const __ftl_gnu_string& s) { return *this = s; }
+  __ftl_gnu_string& assign(size_type n, char c) { __ftl_gs_6assignEmc(this, n, c); return *this; }
   __ftl_gnu_string& append(const char* s) { __ftl_gs_6appendEPKc(this, s); return *this; }
   __ftl_gnu_string& append(const char* s, size_type n) { __ftl_gs_6appendEPKcm(this, s, n); return *this; }
   __ftl_gnu_string& append(const __ftl_gnu_string& s) { return append(s.data(), s.size()); }
   __ftl_gnu_string& append(const string_view& s) { return append(s.data(), s.size()); }
+  __ftl_gnu_string& append(size_type n, char c) { __ftl_gs_6appendEmc(this, n, c); return *this; }
+  __ftl_gnu_string& append(const __ftl_gnu_string& s, size_type pos, size_type n = npos) {
+    __ftl_gs_6appendERKS4_mm(this, &s, pos, n);
+    return *this;
+  }
   __ftl_gnu_string& operator+=(const __ftl_gnu_string& s) { return append(s); }
   __ftl_gnu_string& operator+=(const char* s) { return append(s); }
   __ftl_gnu_string& operator+=(const string_view& s) { return append(s); }
@@ -76,8 +101,84 @@ class __ftl_gnu_string {
   const char* c_str() const noexcept { return __p; }
   char& operator[](size_type i) noexcept { return __p[i]; }
   const char& operator[](size_type i) const noexcept { return __p[i]; }
+  char& at(size_type i) { return *__ftl_gs_2atEm(this, i); }
+  const char& at(size_type i) const { return *__ftl_gs_K2atEm(this, i); }
+  char& front() noexcept { return __p[0]; }
+  const char& front() const noexcept { return __p[0]; }
+  char& back() noexcept { return __p[__n - 1]; }
+  const char& back() const noexcept { return __p[__n - 1]; }
+  __ftl_gnu_string substr(size_type pos = 0, size_type n = npos) const {
+    return __ftl_gnu_string(*this, pos, n);
+  }
+  int compare(const __ftl_gnu_string& s) const noexcept { return __ftl_gs_K7compareERKS4_(this, &s); }
+  int compare(const char* p) const { return __ftl_gs_K7compareEPKc(this, p); }
+  int compare(size_type pos, size_type n, const char* p, size_type k) const {
+    return __ftl_gs_K7compareEmmPKcm(this, pos, n, p, k);
+  }
+  int compare(const string_view& s) const noexcept { return compare(0, npos, s.data(), s.size()); }
+  bool operator==(const __ftl_gnu_string& s) const noexcept { return compare(s) == 0; }
+  bool operator==(const char* s) const { return compare(s) == 0; }
+  bool operator==(const string_view& s) const noexcept { return compare(s) == 0; }
+  bool operator!=(const __ftl_gnu_string& s) const noexcept { return compare(s) != 0; }
+  bool operator!=(const char* s) const { return compare(s) != 0; }
+  bool operator!=(const string_view& s) const noexcept { return compare(s) != 0; }
+  auto operator<=>(const __ftl_gnu_string& s) const noexcept { return compare(s) <=> 0; }
+  auto operator<=>(const char* s) const { return compare(s) <=> 0; }
+  auto operator<=>(const string_view& s) const noexcept { return compare(s) <=> 0; }
+  template <class = void> friend bool operator==(const string_view& v, const __ftl_gnu_string& s) { return s.compare(v) == 0; }
+  template <class = void> friend bool operator!=(const string_view& v, const __ftl_gnu_string& s) { return s.compare(v) != 0; }
+  template <class = void> friend bool operator<(const string_view& v, const __ftl_gnu_string& s) { return s.compare(v) > 0; }
+  template <class = void> friend bool operator>(const string_view& v, const __ftl_gnu_string& s) { return s.compare(v) < 0; }
+  template <class = void> friend bool operator<=(const string_view& v, const __ftl_gnu_string& s) { return s.compare(v) >= 0; }
+  template <class = void> friend bool operator>=(const string_view& v, const __ftl_gnu_string& s) { return s.compare(v) <= 0; }
+  size_type find(const char* p, size_type pos, size_type n) const noexcept {
+    return __ftl_gs_K4findEPKcmm(this, p, pos, n);
+  }
+  size_type find(const char* p, size_type pos = 0) const noexcept { return __ftl_gs_K4findEPKcm(this, p, pos); }
+  size_type find(char c, size_type pos = 0) const noexcept { return __ftl_gs_K4findEcm(this, c, pos); }
+  size_type find(const __ftl_gnu_string& s, size_type pos = 0) const noexcept { return find(s.data(), pos, s.size()); }
+  size_type find(const string_view& s, size_type pos = 0) const noexcept { return find(s.data(), pos, s.size()); }
+  size_type rfind(const char* p, size_type pos, size_type n) const noexcept {
+    return __ftl_gs_K5rfindEPKcmm(this, p, pos, n);
+  }
+  size_type rfind(const char* p, size_type pos = npos) const noexcept { return __ftl_gs_K5rfindEPKcm(this, p, pos); }
+  size_type rfind(char c, size_type pos = npos) const noexcept { return __ftl_gs_K5rfindEcm(this, c, pos); }
+  size_type rfind(const __ftl_gnu_string& s, size_type pos = npos) const noexcept { return rfind(s.data(), pos, s.size()); }
+  size_type rfind(const string_view& s, size_type pos = npos) const noexcept { return rfind(s.data(), pos, s.size()); }
+  __ftl_gnu_string operator+(const __ftl_gnu_string& s) const & { __ftl_gnu_string out(*this); out.append(s); return out; }
+  __ftl_gnu_string operator+(const char* s) const & { __ftl_gnu_string out(*this); out.append(s); return out; }
+  __ftl_gnu_string operator+(char c) const & { __ftl_gnu_string out(*this); out.push_back(c); return out; }
+  __ftl_gnu_string operator+(const __ftl_gnu_string& s) && { return static_cast<__ftl_gnu_string&&>(append(s)); }
+  __ftl_gnu_string operator+(const char* s) && { return static_cast<__ftl_gnu_string&&>(append(s)); }
+  __ftl_gnu_string operator+(char c) && { push_back(c); return static_cast<__ftl_gnu_string&&>(*this); }
+  template <class = void> friend __ftl_gnu_string operator+(const char* p, const __ftl_gnu_string& s) {
+    __ftl_gnu_string out(p);
+    out.append(s);
+    return out;
+  }
+  template <class = void> friend __ftl_gnu_string operator+(char c, const __ftl_gnu_string& s) {
+    __ftl_gnu_string out(1, c);
+    out.append(s);
+    return out;
+  }
   char* begin() noexcept { return __p; }
   const char* begin() const noexcept { return __p; }
   char* end() noexcept { return __p + __n; }
   const char* end() const noexcept { return __p + __n; }
 };
+
+template <class T> __ftl_gnu_string __ftl_gnu_decimal(T value) {
+  // Form the magnitude in unsigned arithmetic so the signed minimum fits.
+  bool negative = value < 0;
+  unsigned long magnitude = static_cast<unsigned long>(value);
+  if (negative) magnitude = 0UL - magnitude;
+  char digits[21];
+  char* end = digits + sizeof(digits);
+  char* p = end;
+  do {
+    *--p = char('0' + magnitude % 10);
+    magnitude /= 10;
+  } while (magnitude);
+  if (negative) *--p = '-';
+  return __ftl_gnu_string(p, end - p);
+}

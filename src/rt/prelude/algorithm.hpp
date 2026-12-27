@@ -5,13 +5,18 @@
 [[ftl::hooks(lib_sv_eq = __ftl_sv_eq)]];
 [[ftl::hooks(lib_to_string = to_string)]];
 template <class T> requires((is_arithmetic_v<T> && !is_same_v<T, __int128> && !is_same_v<T, unsigned __int128>) || (is_enum_v<T> && !is_scoped_enum_v<T>)) string to_string(T v) {
-  string s;
-  __ftl_string* p = (__ftl_string*)(void*)&s;
-  if constexpr (is_same_v<T, long double> && __builtin_ftl_x87_ld()) __ftl_str_from_ld(p, v);
-  else if constexpr (is_floating_point_v<T>) __ftl_str_from_f64(p, v);
-  else if constexpr (is_unsigned_v<T> && sizeof(T) >= sizeof(int)) __ftl_str_from_u64(p, v);
-  else __ftl_str_from_i64(p, (long)v);
-  return s;
+  if constexpr (is_same_v<string, __ftl_gnu_string>) {
+    static_assert(!is_floating_point_v<T>, "native GNU to_string supports integers only");
+    return __ftl_gnu_decimal(v);
+  } else {
+    string s;
+    __ftl_string* p = (__ftl_string*)(void*)&s;
+    if constexpr (is_same_v<T, long double> && __builtin_ftl_x87_ld()) __ftl_str_from_ld(p, v);
+    else if constexpr (is_floating_point_v<T>) __ftl_str_from_f64(p, v);
+    else if constexpr (is_unsigned_v<T> && sizeof(T) >= sizeof(int)) __ftl_str_from_u64(p, v);
+    else __ftl_str_from_i64(p, (long)v);
+    return s;
+  }
 }
 int __ftl_ts_arg(int);
 unsigned __ftl_ts_arg(unsigned);

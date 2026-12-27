@@ -176,6 +176,8 @@ ftlc --native-link -fnative-cxx -fgnu-string-abi -O3 -c text.cpp -o text.o
 g++ main.cpp text.o -o run
 sh tests/native_gnu_string.sh ./ftlc
 sh tests/native_gnu_string_value.sh ./ftlc
+sh tests/native_gnu_string_view.sh ./ftlc
+sh tests/native_gnu_string_ops.sh ./ftlc
 ```
 
 The supported type uses `char`, `std::char_traits<char>` and
@@ -183,7 +185,10 @@ The supported type uses `char`, `std::char_traits<char>` and
 of the 16-byte local buffer and allocated capacity. Construction,
 copying, moving, growth and destruction call libstdc++. The subset
 includes data access, indexing, size, capacity, reserve, resize, assign,
-append, push_back, clear, swap and shrink_to_fit. C++ functions may
+append, push_back, clear, swap and shrink_to_fit. Construction and
+assignment from a string view preserve its full byte count. Comparisons,
+concatenation, find, rfind, substr, at and integer `std::to_string` are
+also available. Bounds errors use libstdc++ exceptions. C++ functions may
 exchange pointers and references to strings and simple records containing
 strings. C++ free functions can also pass and return strings by value,
 including naturally aligned records of strings and supported arithmetic

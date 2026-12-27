@@ -3546,6 +3546,8 @@ Expr* Parser::hooked_call(u32 sym, bool qualified, bool adl, SrcLoc loc) {
     bool sort = is_hook(sym, HookId::lib_sort) || is_hook(sym, HookId::lib_reverse);
     bool swap = is_hook(sym, HookId::lib_swap), invoke = is_hook(sym, HookId::lib_invoke);
     bool to_str = is_hook(sym, HookId::lib_to_string);
+    // The standalone fast path constructs the runtime's own string layout.
+    if (to_str && lex_options.gnu_string_abi) return nullptr;
     bool stable = parse_setup.native_cxx && interner().name(sym) == "stable_sort";
     if (!(sort || stable || swap || invoke || to_str) || after != Tok::LParen) return nullptr;
     usize at = pos_, n_temps = temps_.size();
