@@ -114,4 +114,38 @@ int main() {
 EOF
 if "$c" --native-link -fopenmp bad.cpp -o bad 2>err; then exit 1; fi
 grep -q 'control flow' err
+cat > chunks.cpp <<'EOF'
+extern "C" void fill(int lo, int hi, int *a) {
+    #pragma omp parallel for schedule(dynamic)
+    for (int i=lo; i<hi; ++i) {
+        if (i%5==0) continue;
+        ++a[i-lo];
+    }
+    #pragma omp parallel for schedule(dynamic,7)
+    for (int i=lo; i<hi; ++i) { a[i-lo]+=2; }
+    #pragma omp parallel for schedule(static)
+    for (int i=lo; i<hi; ++i) { a[i-lo]+=4; }
+}
+EOF
+cat > check.cpp <<'EOF'
+#include <initializer_list>
+extern "C" void fill(int, int, int*);
+int main() {
+    for (int start : {-2147483647, -121, 0, 2147483000}) {
+        for (int n : {0,1,6,7,8,127,508}) {
+            int a[509]={};
+            fill(start,start+n,a);
+            if (a[n]!=0) return 1;
+            for (int j=0; j<n; ++j)
+                if (a[j]!=6+((start+j)%5!=0)) return 2;
+        }
+    }
+}
+EOF
+for o in -O0 -O3; do
+    "$c" --native-link -fopenmp "$o" -c chunks.cpp -o chunks.o
+    g++ -fopenmp chunks.o check.cpp -o chunks
+    if nm -D chunks | grep -q GOMP_atomic_start; then exit 1; fi
+    for t in 1 2 4; do OMP_NUM_THREADS=$t ./chunks; done
+done
 echo 'native OpenMP tests passed'

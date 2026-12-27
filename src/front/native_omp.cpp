@@ -122,7 +122,9 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
         }
         ++i;
         emit("{");
-        if (dynamic) emit("unsigned long long __ftl_cursor = 0;");
+        // Keep the contended word off the cache lines read by every
+        // worker for its captures, regardless of caller stack alignment.
+        if (dynamic) emit("unsigned long long __ftl_queue[17]; __ftl_queue[8] = 0;");
         for (const auto& r : reductions) {
             emit("using " + r.type + " = decltype(");
             out.push_back(r.var);
@@ -131,6 +133,7 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
             emit(";");
         }
         Token index{};
+        bool inclusive = false;
         if (loop) {
             if (!word("for")) fatal(loc, "expected canonical OpenMP for loop");
             ++i;
@@ -151,7 +154,7 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
             Token lo = scalar();
             take(Tok::Semi);
             if (take(Tok::Ident).sym != index.sym) fatal(loc, "expected the OpenMP loop index");
-            bool inclusive = kind() == Tok::Le;
+            inclusive = kind() == Tok::Le;
             take(inclusive ? Tok::Le : Tok::Lt);
             Vec<Token> hi{scalar()};
             while (kind() == Tok::Dot || kind() == Tok::Arrow) {
@@ -187,7 +190,8 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
             if (team) out.push_back(nt);
             else emit("0");
             if (!condition.empty()) emit(": 1");
-            emit(", [&]() {");
+            if (loop) emit(", [&, __ftl_lo, __ftl_n]() {");
+            else emit(", [&]() {");
         } else if (single) {
             // A single region may choose any team member. All members
             // encounter the implicit barrier emitted after the block.
@@ -203,18 +207,31 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
         if (loop) {
             if (!dynamic) emit("unsigned long long __ftl_tid = omp_get_thread_num(), __ftl_nt = omp_get_num_threads();");
             if (dynamic) {
-                // Reserve each disjoint chunk under the runtime lock. Execute
-                // user code after releasing it, including the final short chunk.
+                // The shared counter allocates unique chunk numbers. No data
+                // is published by the counter itself, so relaxed ordering is
+                // sufficient. Claim numbers rather than offsets to allow
+                // large chunks without wrapping the final increment. Each
+                // worker can overrun the count by one unsuccessful claim.
+                // Use a saturating CAS when even those claims could wrap.
                 emit("const unsigned long long __ftl_chunk = " + std::to_string(chunk) + ";");
                 emit(R"(
+unsigned long long* __ftl_counter = &__ftl_queue[8];
+const unsigned long long __ftl_count = __ftl_n / __ftl_chunk + (__ftl_n % __ftl_chunk != 0);
 for (;;) {
-    GOMP_atomic_start();
-    unsigned long long __ftl_b = __ftl_cursor;
+    unsigned long long __ftl_ticket;
+    if (__ftl_count <= ~0ULL - 0xffffffffULL) {
+        __ftl_ticket = __atomic_fetch_add(__ftl_counter, 1ULL, 0);
+    } else {
+        do {
+            __ftl_ticket = __atomic_load_n(__ftl_counter, 0);
+        } while (__ftl_ticket < __ftl_count &&
+                 !__atomic_compare_exchange_n(__ftl_counter, &__ftl_ticket, __ftl_ticket + 1, false, 0, 0));
+    }
+    if (__ftl_ticket >= __ftl_count) break;
+)");
+                if (chunk > 1) emit(R"(
+    unsigned long long __ftl_b = __ftl_ticket * __ftl_chunk;
     unsigned long long __ftl_e = __ftl_n - __ftl_b > __ftl_chunk ? __ftl_b + __ftl_chunk : __ftl_n;
-    __ftl_cursor = __ftl_e;
-    GOMP_atomic_end();
-    if (__ftl_b == __ftl_e) break;
-    for (unsigned long long __ftl_i = __ftl_b; __ftl_i < __ftl_e; ++__ftl_i) {
 )");
             } else if (cyclic) {
                 emit(R"(
@@ -226,16 +243,50 @@ for (unsigned long long __ftl_i = __ftl_tid; __ftl_i < __ftl_n;
 unsigned long long __ftl_q = __ftl_n / __ftl_nt, __ftl_r = __ftl_n % __ftl_nt;
 unsigned long long __ftl_b = __ftl_tid * __ftl_q + (__ftl_tid < __ftl_r ? __ftl_tid : __ftl_r);
 unsigned long long __ftl_e = __ftl_b + __ftl_q + (__ftl_tid < __ftl_r);
-for (unsigned long long __ftl_i = __ftl_b; __ftl_i < __ftl_e; ++__ftl_i) {
 )");
             }
-            emit("__ftl_index");
-            out.push_back(index);
-            emit("= (__ftl_index)(__ftl_lo + __ftl_i);");
+            if (dynamic && chunk == 1) {
+                emit("{ __ftl_index");
+                out.push_back(index);
+                emit("= (__ftl_index)(__ftl_lo + __ftl_ticket);");
+            } else if (!cyclic && !inclusive) {
+                // Exclusive contiguous bounds fit the declared index. Keep
+                // the induction in that type so SIMD sees a unit stride.
+                emit("const __ftl_index __ftl_stop = (__ftl_index)(__ftl_lo + __ftl_e);");
+                emit("for (__ftl_index");
+                out.push_back(index);
+                emit("= (__ftl_index)(__ftl_lo + __ftl_b);");
+                out.push_back(index);
+                emit("< __ftl_stop; ++");
+                out.push_back(index);
+                emit(") {");
+            } else {
+                if (!cyclic) emit("for (unsigned long long __ftl_i = __ftl_b; __ftl_i < __ftl_e; ++__ftl_i) {");
+                emit("__ftl_index");
+                out.push_back(index);
+                emit("= (__ftl_index)(__ftl_lo + __ftl_i);");
+            }
+        }
+        // A nested ordinary for is a single statement. Consume its entire
+        // header before looking for the semicolon or block ending its body.
+        bool nested_for = false;
+        while (loop && word("for")) {
+            nested_for = true;
+            out.push_back(in[i++]);
+            out.push_back(take(Tok::LParen));
+            int parens = 1;
+            while (parens) {
+                if (kind() == Tok::Eof || marker(i, begin) || kind() == Tok::LBrace || kind() == Tok::RBrace
+                    || word("return") || word("goto") || word("throw") || word("co_return"))
+                    fatal(loc, "unsupported nested loop header in OpenMP block");
+                parens += kind() == Tok::LParen ? 1 : kind() == Tok::RParen ? -1 : 0;
+                out.push_back(in[i++]);
+            }
         }
         bool braced = kind() == Tok::LBrace;
-        if (!braced && (!loop || kind() != Tok::Ident)) fatal(loc, "expected an OpenMP block or simple loop body");
-        int depth = 0, break_depth = 0;
+        if (!braced && (!loop || (kind() != Tok::Ident && kind() != Tok::PlusPlus && kind() != Tok::MinusMinus)))
+            fatal(loc, "expected an OpenMP block or simple loop body");
+        int depth = 0, break_depth = nested_for && braced ? 1 : 0;
         usize nested_body = in.size();
         do {
             if (marker(i, begin) && !loop && !in_team && depth == 1) {
