@@ -22,6 +22,7 @@ void __ftl_gs_7reserveEm(void*, unsigned long);
 void __ftl_gs_13shrink_to_fitEv(void*) noexcept;
 void __ftl_gs_4swapERS4_(void*, void*) noexcept;
 
+class string_view;
 class __ftl_gnu_string {
   char* __p;
   unsigned long __n;
@@ -39,6 +40,7 @@ class __ftl_gnu_string {
   __ftl_gnu_string(decltype(nullptr)) = delete;
   __ftl_gnu_string(const char* s) { allocator_type a; __ftl_gs_C1EPKcRKS3_(this, s, &a); }
   __ftl_gnu_string(const char* s, size_type n) { allocator_type a; __ftl_gs_C1EPKcmRKS3_(this, s, n, &a); }
+  explicit __ftl_gnu_string(const string_view& s) : __ftl_gnu_string(s.data(), s.size()) {}
   __ftl_gnu_string(size_type n, char c) { allocator_type a; __ftl_gs_C1EmcRKS3_(this, n, c, &a); }
   __ftl_gnu_string(const __ftl_gnu_string& s) { __ftl_gs_C1ERKS4_(this, &s); }
   __ftl_gnu_string(__ftl_gnu_string&& s) noexcept { __ftl_gs_C1EOS4_(this, &s); }
@@ -46,14 +48,18 @@ class __ftl_gnu_string {
   __ftl_gnu_string& operator=(const __ftl_gnu_string& s) { __ftl_gs_aSERKS4_(this, &s); return *this; }
   __ftl_gnu_string& operator=(__ftl_gnu_string&& s) noexcept { __ftl_gs_aSEOS4_(this, &s); return *this; }
   __ftl_gnu_string& operator=(const char* s) { return assign(s); }
+  __ftl_gnu_string& operator=(const string_view& s) { return assign(s.data(), s.size()); }
   __ftl_gnu_string& operator=(decltype(nullptr)) = delete;
   __ftl_gnu_string& assign(const char* s) { __ftl_gs_6assignEPKc(this, s); return *this; }
   __ftl_gnu_string& assign(const char* s, size_type n) { __ftl_gs_6assignEPKcm(this, s, n); return *this; }
+  __ftl_gnu_string& assign(const string_view& s) { return assign(s.data(), s.size()); }
   __ftl_gnu_string& append(const char* s) { __ftl_gs_6appendEPKc(this, s); return *this; }
   __ftl_gnu_string& append(const char* s, size_type n) { __ftl_gs_6appendEPKcm(this, s, n); return *this; }
   __ftl_gnu_string& append(const __ftl_gnu_string& s) { return append(s.data(), s.size()); }
+  __ftl_gnu_string& append(const string_view& s) { return append(s.data(), s.size()); }
   __ftl_gnu_string& operator+=(const __ftl_gnu_string& s) { return append(s); }
   __ftl_gnu_string& operator+=(const char* s) { return append(s); }
+  __ftl_gnu_string& operator+=(const string_view& s) { return append(s); }
   __ftl_gnu_string& operator+=(char c) { push_back(c); return *this; }
   void push_back(char c) { __ftl_gs_9push_backEc(this, c); }
   void resize(size_type n, char c = 0) { __ftl_gs_6resizeEmc(this, n, c); }
