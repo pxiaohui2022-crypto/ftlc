@@ -455,6 +455,7 @@ class Lowerer {
                     gl.name = it->second;
                     gl.native_public = true;
                     gl.native_import = g->undefined;
+                    gl.native_inline_tls = g->native_inline_tls;
                     // Other objects can change the definition or preempt it.
                     gl.readonly = false;
                 }

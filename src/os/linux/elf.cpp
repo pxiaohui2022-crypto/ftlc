@@ -408,7 +408,8 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
 void write_native_object(const char* path, LinkImage& img, const IR::Module& m) {
     enum : u16 { Text = 1, Rodata, Data, Bss, Tdata, Tbss, RelaText, RelaData, EhFrame, RelaEhFrame,
                  ExceptTable, Symtab, Strtab, Stack, Init, RelaInit, Shstrtab };
-    const u16 shstrtab = m.native_init ? Shstrtab : Init;
+    // Optional initializer sections come before the COMDAT groups.
+    const u16 group_start = m.native_init ? Shstrtab : Init;
     enum : u32 { Abs64 = 1, Pc32 = 2, Plt32 = 4, GotPcRel = 9, TlsGD = 19 };
     String text(reinterpret_cast<const char*>(img.code), img.code_size);
     String ro, rela, syms(24, '\0'), names(1, '\0'), sections(1, '\0');
@@ -445,6 +446,10 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
     String tdata;
     u64 tdata_align = 1, tbss_align = 1, tbss_size = 0;
     UnorderedMap<i32, u32> tls_syms;
+    // Each inline local has its own COMDAT signature and storage section.
+    // The static linker discards duplicate sections, and the GNU dynamic
+    // loader resolves STB_GNU_UNIQUE symbols across shared objects.
+    Vec<Pair<const Global*, u32>> tls_groups;
     for (const Reloc& r : img.relocs)
         if ((r.kind == RelocKind::CallRel32 || r.kind == RelocKind::CallRel32Off) && r.func->native_tls_index >= 0)
             tls_syms.emplace(r.func->native_tls_index, 0);
@@ -456,7 +461,11 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
                 fatal("--native-object: unsupported TLS initializer for '{}'", g.name);
             u16 section = 0;
             u64 offset = 0;
-            if (!g.native_import) {
+            if (g.native_inline_tls) {
+                if (group_start + 2 * tls_groups.size() + 3 >= 0xff00)
+                    fatal("--native-object: too many inline TLS sections");
+                section = u16(group_start + 2 * tls_groups.size() + 1);
+            } else if (!g.native_import) {
                 if (g.zero) {
                     section = Tbss;
                     tbss_align = max<u64>(tbss_align, g.align);
@@ -471,7 +480,8 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
                     tdata.resize(offset + g.size, '\0');
                 }
             }
-            u32 sym = symbol(g.name, pub ? 0x16 : 6, section, offset, g.native_import ? 0 : g.size);
+            u32 sym = symbol(g.name, g.native_inline_tls ? 0xa6 : pub ? 0x16 : 6, section, offset, g.native_import ? 0 : g.size);
+            if (g.native_inline_tls) tls_groups.push_back({&g, sym});
             tls_syms[i32(i)] = sym;
             if (pub && !external.emplace(g.name, sym).second)
                 fatal("--native-object: duplicate symbol '{}'", g.name);
@@ -611,6 +621,8 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
         put(frame_rela, u64(at), (u64(table ? table_sym : text_sym) << 32) | Pc32, i64(pos));
     String out("\x7f" "ELF\x02\x01\x01", 7);
     out.resize(16, '\0');
+    if (!tls_groups.empty()) out[7] = 3; // ELFOSABI_GNU
+    u16 shstrtab = u16(group_start + 2 * tls_groups.size());
     put(out, u16{1}, u16{62}, u32{1}, u64{0}, u64{0}, u64{0}, u32{0},
         u16{64}, u16{0}, u16{0}, u16{64}, u16(shstrtab + 1), shstrtab);
     String headers(64, '\0');
@@ -643,6 +655,18 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
         put(init_rela, u64{0}, (u64(text_sym) << 32) | Abs64, i64(m.native_init->text_pos));
         section(".init_array", String(8, '\0'), 14, 3, 8, 0, 0, 8);
         section(".rela.init_array", init_rela, 4, 0x40, 8, Symtab, Init, 24);
+    }
+    for (auto [g, sym] : tls_groups) {
+        String group;
+        put(group, u32{1}, u32(headers.size() / 64 + 1)); // GRP_COMDAT, member index
+        section(".group", group, 17, 0, 4, Symtab, sym, 4);
+        if (g->zero) {
+            section((".tbss." + g->name).c_str(), "", 8, 0x603, g->align, 0, 0, 0, g->size);
+        } else {
+            String image(reinterpret_cast<const char*>(g->data.data()), g->data.size());
+            image.resize(g->size, '\0');
+            section((".tdata." + g->name).c_str(), image, 1, 0x603, g->align);
+        }
     }
     section(".shstrtab", sections, 3, 0, 1);
     align(out, 8);

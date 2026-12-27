@@ -114,9 +114,17 @@ constant initializers that need no address relocations. The x86-64 Linux backend
 uses ELF general-dynamic TLS so shared libraries can also be loaded with `dlopen`.
 Use matching declarations in every translation unit. For C++ imports, declare
 `extern constinit thread_local int counter;` (C++20 or later). This excludes
-variables that need a dynamic initialization thunk. TLS destructors, inline variables,
-static data members and variable templates are unsupported. Run
+variables that need a dynamic initialization thunk. Namespace-scope TLS destructors,
+inline variables, static data members and variable templates are unsupported. Run
 `sh tests/native_tls.sh ./build/stage1` for examples.
+
+On glibc, function-local `thread_local` objects in supported non-template C++
+inline functions share one instance per thread across translation units and
+shared libraries. Their initialization guards and storage use Itanium names,
+ELF COMDAT groups and GNU unique binding. Destructors run at thread exit
+through `__cxa_thread_atexit_impl`. All definitions must use the same layout.
+FTLC's private container layouts, throwing initialization and C-linkage inline
+functions are outside this subset. See `sh tests/native_inline_tls.sh ./ftlc`.
 
 Unsupported relocations, including absolute jump tables, fail
 at emission. This mode has no startup CPU check, so choose a compatible target ISA.

@@ -1759,10 +1759,6 @@ Stmt* Parser::local_decl() {
     decl_types_lazy_ = cxx() && is(Tok::KwTypedef) && !in_runtime();
     DeclSpec ds = decl_spec();
     decl_types_lazy_ = false;
-    if (lex_options.native_object && ds.is_tls && !ds.is_extern && !in_runtime() && fn_
-        && !(fn_->attrs & FnAttr::Internal)
-        && (fn_->declared_inline || fn_->in_class || fn_->tmpl_inst || fn_->constexpr_kind >= 2))
-        fatal(loc, "--native-object: TLS in inline or template functions requires shared storage");
     if (ds.is_constinit && !ds.const_kw) ds.is_constexpr = false;
     ConstexprInit cx_init(c_constexpr_init_, !cxx() && ds.is_constexpr);
     note_spelled_alias(spec_from, ds.ty);
@@ -1772,6 +1768,8 @@ Stmt* Parser::local_decl() {
     if (cxx() && ds.is_auto && (ds.is_static || ds.is_tls)) {
         usize at = pos_ + (is(Tok::Amp) || is(Tok::AmpAmp) ? 1 : 0);
         if (const Vec<u32>* sb = static_binding(at)) {
+            if (lex_options.native_object && ds.is_tls && !in_runtime())
+                fatal(loc, "--native-object: TLS structured bindings are unsupported");
             Vec<u32> names = *sb;
             pos_ = spec_from;
             sb_inner_ = true;
@@ -1989,6 +1987,7 @@ Stmt* Parser::local_decl() {
             ty = complete_array(ty, init);
             if (cxx()) check_abstract(ty, name, dloc);
             g->ty = ty;
+            native_inline_tls(g, name, dloc);
             g->data.assign(ty->size, 0);
             if (init) {
                 static_init_ = true;

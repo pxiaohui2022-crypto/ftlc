@@ -8449,7 +8449,7 @@ struct ItaniumSubst {
 };
 }
 
-String Parser::native_cxx_name(Func* f) {
+String Parser::native_cxx_name(Func* f, bool local_scope) {
     // A non-static method has one hidden object pointer. It participates
     // in the calling convention, but never in the encoded parameter list.
     bool method = f->method != 0;
@@ -8508,7 +8508,8 @@ String Parser::native_cxx_name(Func* f) {
     auto by_value = [](Type* p) {
         return native_aggregate_type(p) || (parse_setup.gnu_vector_abi && native_owned_vector_type(p));
     };
-    if (sret ? !by_value(f->ty->base) : !simple(f->ty->base)) return {};
+    // A non-template function's return type is not part of a local name.
+    if (!local_scope && (sret ? !by_value(f->ty->base) : !simple(f->ty->base))) return {};
     String result = "_Z";
     Vec<StringView> scopes;
     if (method) {
@@ -8577,7 +8578,7 @@ String Parser::native_cxx_name(Func* f) {
     if (s.bad || i != plain.size()) return {};
     // No bases, virtuals or VTT parameters: complete and base-object
     // constructors/destructors have identical semantics and entry points.
-    if (special && f->body) {
+    if (special && f->body && !local_scope) {
         String base = result;
         base[variant] = '2';
         prog_.native_cxx_base_names.emplace(f, std::move(base));
@@ -8879,6 +8880,56 @@ void Parser::flex_storage(Var* g, Type* ty, Expr* init) {
     if (g->data.size() < need) g->data.resize(need, 0);
 }
 
+void Parser::native_inline_tls(Var* g, u32 name, SrcLoc loc) {
+    if (!lex_options.native_object || !g->tls || in_runtime() || !fn_ || (fn_->attrs & FnAttr::Internal)
+        || !(fn_->declared_inline || fn_->in_class || fn_->tmpl_inst || fn_->constexpr_kind >= 2)) return;
+    if (fn_->ns && ns_prefix(fn_->ns).find("(anonymous") != String::npos) return;
+    // Itanium local name: Z <function encoding> E <entity name> [discriminator].
+    if (!cxx() || fn_->extern_c || fn_->tmpl_inst || fn_->is_ctor || fn_->method == S_dtor || g->ty->kind == TypeKind::Ref)
+        fatal(loc, "--native-object: unsupported inline TLS scope");
+    String scope = native_cxx_name(fn_, true);
+    if (scope.empty()) fatal(loc, "--native-object: cannot encode inline TLS scope");
+    scope.erase(0, 2);
+    String id(interner().name(name));
+    String sym = "_ZZ" + scope + "E" + std::to_string(id.size()) + id;
+    usize ordinal = 0;
+    for (const auto& s : fn_statics_)
+        if (s.fn == fn_ && s.name == name && s.var != g) ++ordinal;
+    if (ordinal) sym += ordinal <= 10 ? "_" + std::to_string(ordinal - 1) : "__" + std::to_string(ordinal - 1) + "_";
+    // FTLC containers have a different representation from libstdc++.
+    // Never coalesce their storage or guard with a foreign definition.
+    auto owns = [](auto& self, Type* t) -> bool {
+        t = t->elem();
+        if (t->is_owning()) return true;
+        if (!t->is_struct() || !t->sd) return false;
+        return any_of(t->sd->fields, [&](const Field& field) { return self(self, field.ty); });
+    };
+    if (owns(owns, g->ty)) fatal(loc, "--native-object: incompatible container layout in inline TLS");
+    g->native_inline_tls = true;
+    prog_.native_data[g] = std::move(sym);
+}
+
+Expr* Parser::native_tls_destructor(Var* g, SrcLoc loc) {
+    Type* vp = ptr(void_type);
+    Func* cleanup = internal_func(interner().intern("__ftl_tls_cleanup." + std::to_string(global_serial_++)), void_type, {vp});
+    cleanup->loc = loc;
+    cleanup->attrs |= FnAttr::Internal;
+    cleanup->is_noexcept = cleanup->strict_noexcept = true;
+    {
+        Override in_cleanup(fn_, cleanup);
+        cleanup->body = block_of({destroy_var(g)}, loc);
+    }
+    if (!native_tls_atexit_) {
+        native_tls_atexit_ = internal_func(interner().intern("__cxa_thread_atexit_impl"), int_type, {ptr(cleanup->ty), vp, vp});
+        native_tls_atexit_->extern_c = native_tls_atexit_->strict_noexcept = true;
+        native_tls_dso_ = new_global("__dso_handle", char_type);
+        native_tls_dso_->undefined = true;
+        prog_.native_data[native_tls_dso_] = "__dso_handle";
+    }
+    return call(native_tls_atexit_, {func_address(cleanup, loc), cast(addr_of(var_ref(g, loc)), vp),
+                                    cast(addr_of(var_ref(native_tls_dso_, loc)), vp)}, loc);
+}
+
 Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u8& dcv, Type*& auto_first) {
     bool is_const = ds.is_const || ds.is_constexpr, tls = ds.is_tls;
     bool no_ptr_int = exchange(ce_no_ptr_int_, false);
@@ -8933,6 +8984,7 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
         g->ty = ty;
         g->data.assign(ty->size, 0);
     }
+    native_inline_tls(g, name, loc);
     auto image = [&] {
         Type* e = ty->elem();
         g->has_init = true;
@@ -9052,13 +9104,19 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
         }
     Type* et = ty->elem();
     bool observable_dtor = destroy_runs_code(ty);
+    if (g->native_inline_tls && elem_needs_dtor(et)) observable_dtor = true;
     if (in_runtime() && et->is_class() && derives_from_named(et, "basic_streambuf")) observable_dtor = false;
     bool constexpr_obj = is_const && !no_ptr_int && et == ty;
     if (c && ty->kind != TypeKind::Ref) constinit_dynamic(g, c, loc);
-    if (c && (et->is_class() || (ty->is_ptr() && !ty->mem_of && !in_runtime())) && (!observable_dtor || constexpr_obj)
+    if (c && (et->is_class() || (ty->is_ptr() && !ty->mem_of && !in_runtime()))
+        && (!observable_dtor || constexpr_obj || g->native_inline_tls)
         && temps_.size() == tm && const_eval_into(g, c, g->data)) {
         if (is_const) g->const_agg = true;
-        return image();
+        if (!g->native_inline_tls || !observable_dtor) return image();
+        // A different TU may perform the first access and only register
+        // destruction. Keep a constant initializer in the shared TLS image.
+        g->has_init = true;
+        c = nullptr;
     }
     if (Expr* e = static_ref_temps(rb, tm, fn_, loc)) c = comma(c, e);
     if (Expr* t = flush_temps(tm)) c = comma(c, t);
@@ -9067,6 +9125,15 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
     if (arch_info.arch == Arch::A64 && !tls)
         seen = asm_expr(AsmOp::AtomicLoad, 8, {int_lit(0, long_type), cast(addr_of(seen), long_type)}, loc);
     s->expr = bin(tls ? ExprKind::Eq : ExprKind::Le, int_type, seen, int_lit(0, long_type));
+    if (g->native_inline_tls) {
+        guard->lazy_guard = false;
+        guard->native_inline_tls = true;
+        prog_.native_data[guard] = "_ZGV" + prog_.native_data.at(g).substr(2);
+        if (observable_dtor) c = comma(c, native_tls_destructor(g, loc));
+        s->body = expr_stmt(comma(c, assign(var_ref(guard, loc), int_lit(1, long_type, loc))), loc);
+        s->body->likely = -1;
+        return s;
+    }
     if (tls) {
         Expr* seq = comma(
             c,

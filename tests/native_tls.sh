@@ -137,7 +137,7 @@ reject 'thread_local int n; extern int n;'
 reject 'int x; thread_local int *p=&x;'
 reject 'thread_local int n __attribute__((section(".other")));'
 reject 'struct X { ~X(); }; thread_local X x;'
-reject 'inline int f(){ thread_local int x=1; return ++x; } extern "C" int call(){return f();}'
+reject 'template<class T> T f(){thread_local T x=1; return ++x;} extern "C" int call(){return f<int>();}'
 reject 'struct X {static thread_local int n;}; thread_local int X::n=2;'
 reject 'template<class T> thread_local T n=1; extern "C" int f(){return ++n<int>;}'
 if "$c" --native-link -shared -Wl,-z,defs user.f.o -o missing.so 2>err; then exit 1; fi

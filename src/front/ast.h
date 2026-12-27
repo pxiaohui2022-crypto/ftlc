@@ -453,6 +453,7 @@ struct Var {
     bool tls = false;
     bool tls_dyn = false;
     bool tls_undef = false;
+    bool native_inline_tls = false;
     bool weak_undef = false;
     bool undefined = false;
     bool lazy_guard = false;
