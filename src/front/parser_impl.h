@@ -2048,6 +2048,7 @@ class Parser {
     TemplateDef* class_qual_tmpl_ = nullptr;
     bool tuple_like(Type* t, u8 cv = 0);
     bool lib_tuple_like(Type* t) const;
+    void tuple_gets(Var* obj, usize count, bool xv, Vec<Expr*>& out, SrcLoc loc);
     Type* value_pack(u32 sym);
     static Type* find_pack(Type* t);
     Type* subst_pack(Type* t, Type* pack, Type* elem);
@@ -5877,6 +5878,7 @@ class Parser {
     Stmt* statement_inner();
     Stmt* list_expansion();
     void expansion_elements(Expr* range, Vec<Expr*>& elements, Stmt* prefix, bool constant);
+    void expansion_iterator(Expr* range, Vec<Expr*>& elements, Stmt* prefix, bool constant);
     Func* expansion_fn_ = nullptr;
     void extend_range_temps(usize tmark);
     void discarded_volatile_call(Stmt* s, usize e_from);

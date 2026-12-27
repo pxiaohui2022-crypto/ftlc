@@ -1480,6 +1480,61 @@ const Vec<u32>* Parser::static_binding(usize at) {
     return &(sb_rewritten_[u32(at)] = std::move(names));
 }
 
+void Parser::tuple_gets(Var* obj, usize count, bool xv, Vec<Expr*>& out, SrcLoc loc) {
+    Expr* o = var_ref(obj, loc);
+    auto has_member_get = [&](auto& self, const StructDef* sd) -> bool {
+        return any_of(sd->member_templates, [&](TemplateDef* m) {
+            const Token& first = toks_[m->pos];
+            return (m->name == S_get) && !(first.kind == Tok::Ident && (first.sym == S_friend))
+                && !m->params.empty() && !m->params[0].is_type && !m->params[0].is_template;
+        }) || any_of(sd->bases, [&](const BaseSpec& b) { return b.ty->sd && self(self, b.ty->sd); });
+    };
+    bool member_get = has_member_get(has_member_get, o->ty->sd);
+    int n = hidden_counter_++;
+    u32 hid = interner().intern("__sb" + std::to_string(n));
+    declare(hid, EntryKind::Var, obj, 0, loc);
+    u32 adl_get = 0;
+    const Entry* ge = member_get ? nullptr : lookup_in(o->ty->sd->ns, S_get);
+    if (ge && (ge->kind == EntryKind::Func || ge->kind == EntryKind::Template)) {
+        adl_get = interner().intern("__sbget" + std::to_string(n));
+        declare(adl_get, ge->kind, ge->p, ge->value, loc);
+    }
+    for (usize i = 0; i < count; ++i) {
+        Vec<Token> tk;
+        Token t = toks_[pos_ > 0 ? pos_ - 1 : 0];
+        auto ident = [&](StringView n) {
+            t.kind = Tok::Ident;
+            t.sym = interner().intern(n);
+            tk.push_back(t);
+        };
+        auto punct = [&](Tok k) {
+            t.kind = k;
+            t.ival = 0;
+            tk.push_back(t);
+        };
+        auto e_tokens = [&] {
+            if (!xv) return ident(interner().name(hid));
+            ident("std"), punct(Tok::ColonColon), ident("move"), punct(Tok::LParen);
+            ident(interner().name(hid)), punct(Tok::RParen);
+        };
+        if (member_get) {
+            e_tokens();
+            punct(Tok::Dot);
+        }
+        ident(adl_get ? interner().name(adl_get) : "get");
+        punct(Tok::Lt);
+        t.kind = Tok::IntLit;
+        t.ival = i64(i);
+        t.suffix = 0;
+        tk.push_back(t);
+        punct(Tok::Gt);
+        punct(Tok::LParen);
+        if (!member_get) e_tokens();
+        punct(Tok::RParen);
+        out.push_back(parse_synthetic(tk, false));
+    }
+}
+
 void Parser::bind_names(Var* obj, const Vec<u32>& names, Vec<Stmt*>& out, SrcLoc loc, bool global) {
     auto add_local = [&](u32 name, Type* ty, SrcLoc at) {
         if (!global) return Parser::add_local(name, ty, at);
@@ -1495,57 +1550,11 @@ void Parser::bind_names(Var* obj, const Vec<u32>& names, Vec<Stmt*>& out, SrcLoc
     bool named_const = by_ref ? (obj->ty->pcv & Type::cv_const) : (obj->cv & Var::obj_const);
     u8 ecv = cxx() && (obj_const(o) || named_const) ? Type::cv_const : 0;
     if (o->ty->is_struct() && tuple_like(o->ty, ecv)) {
-        auto has_member_get = [&](auto& self, const StructDef* sd) -> bool {
-            return any_of(sd->member_templates, [&](TemplateDef* m) {
-                const Token& first = toks_[m->pos];
-                return (m->name == S_get) && !(first.kind == Tok::Ident && (first.sym == S_friend))
-                    && !m->params.empty() && !m->params[0].is_type && !m->params[0].is_template;
-            }) || any_of(sd->bases, [&](const BaseSpec& b) { return b.ty->sd && self(self, b.ty->sd); });
-        };
-        bool member_get = has_member_get(has_member_get, o->ty->sd);
         bool xv = cxx() && !in_runtime() && !(obj->ty->kind == TypeKind::Ref && !obj->ty->rref);
-        int n = hidden_counter_++;
-        u32 hid = interner().intern("__sb" + std::to_string(n));
-        declare(hid, EntryKind::Var, obj, 0, loc);
-        u32 adl_get = 0;
-        const Entry* ge = member_get ? nullptr : lookup_in(o->ty->sd->ns, S_get);
-        if (ge && (ge->kind == EntryKind::Func || ge->kind == EntryKind::Template)) {
-            adl_get = interner().intern("__sbget" + std::to_string(n));
-            declare(adl_get, ge->kind, ge->p, ge->value, loc);
-        }
+        Vec<Expr*> elements;
+        tuple_gets(obj, names.size(), xv, elements, loc);
         for (usize i = 0; i < names.size(); ++i) {
-            Vec<Token> tk;
-            Token t = toks_[pos_ > 0 ? pos_ - 1 : 0];
-            auto ident = [&](StringView n) {
-                t.kind = Tok::Ident;
-                t.sym = interner().intern(n);
-                tk.push_back(t);
-            };
-            auto punct = [&](Tok k) {
-                t.kind = k;
-                t.ival = 0;
-                tk.push_back(t);
-            };
-            auto e_tokens = [&] {
-                if (!xv) return ident(interner().name(hid));
-                ident("std"), punct(Tok::ColonColon), ident("move"), punct(Tok::LParen);
-                ident(interner().name(hid)), punct(Tok::RParen);
-            };
-            if (member_get) {
-                e_tokens();
-                punct(Tok::Dot);
-            }
-            ident(adl_get ? interner().name(adl_get) : "get");
-            punct(Tok::Lt);
-            t.kind = Tok::IntLit;
-            t.ival = i64(i);
-            t.suffix = 0;
-            tk.push_back(t);
-            punct(Tok::Gt);
-            punct(Tok::LParen);
-            if (!member_get) e_tokens();
-            punct(Tok::RParen);
-            Expr* m = parse_synthetic(tk, false);
+            Expr* m = elements[i];
             Stmt* d = mk_stmt(StmtKind::Decl, loc);
             Type* ti = nullptr;
             if (TemplateDef* te = named_template("tuple_element")) {
@@ -3549,13 +3558,77 @@ Stmt* Parser::cond_decl_loop(Stmt* s, Stmt* init, Expr* c, u32 d0, SrcLoc loc) {
     return b;
 }
 
+void Parser::expansion_iterator(Expr* range, Vec<Expr*>& elements, Stmt* prefix, bool constant) {
+    SrcLoc loc = range->loc;
+    Type* t = range->ty;
+    u32 begin = interner().intern("begin"), end = interner().intern("end");
+    auto member_bound = [&](u32 name) {
+        Vec<Func*> members;
+        collect_methods(t, name, members);
+        return !members.empty() || !member_templates_named(t->sd, name).empty();
+    };
+    bool members = member_bound(begin) && member_bound(end);
+    auto bound = [&](u32 name) {
+        Vec<Expr*> args;
+        if (members) return method_call(range, name, args, loc);
+        args.push_back(range);
+        Vec<Func*> candidates;
+        adl_cands(name, args, nullptr, nullptr, candidates);
+        if (candidates.empty()) fatal(loc, "template for requires tuple access or a range with begin and end");
+        return call_func(pick_overload(candidates, args, loc, "function", name), args, loc);
+    };
+    Expr *first = bound(begin), *last = bound(end);
+    Type* it = Types::unqual(first->ty);
+    Type* sentinel = Types::unqual(last->ty);
+    if (full_dtor(it) || full_dtor(sentinel))
+        fatal(loc, "non-trivial iterator destruction in template for is not supported");
+    // Count the iterations with the range's actual increment and comparison.
+    // Only the type of end - begin is used for the expansion indices.
+    auto initialize = [&](Var* v, Expr* value) {
+        return v->ty->is_class() ? init_object(v, value, loc) : assign(var_ref(v, loc), value);
+    };
+    auto declare_iter = [&](Var* v, Expr* value) {
+        Stmt* s = decl_stmt(v, loc);
+        s->expr = initialize(v, value);
+        return s;
+    };
+    Var *current = new_var(0, it), *limit = new_var(0, sentinel), *counter = new_var(0, long_type);
+    Expr *at = var_ref(current, loc), *stop = var_ref(limit, loc);
+    Type* difference = binary(ExprKind::Sub, stop, at, loc)->ty;
+    if (!difference->is_integer()) fatal(loc, "template for requires an integral iterator difference");
+    Stmt* loop = mk_stmt(StmtKind::For, loc);
+    Expr* bounded = binary(ExprKind::Le, var_ref(counter, loc), int_lit(i64{1} << 20, long_type, loc), loc);
+    loop->expr = binary(ExprKind::LogAnd, bounded, condition(binary(ExprKind::Ne, at, stop, loc)), loc);
+    loop->step = incdec(at, true, false, loc);
+    loop->body = expr_stmt(incdec(var_ref(counter, loc), true, false, loc), loc);
+    Expr* count = mk(ExprKind::StmtExpr, long_type, loc);
+    count->stmt = block_of({declare_iter(current, first), declare_iter(limit, last),
+                            declare_iter(counter, int_lit(0, long_type, loc)), loop}, loc);
+    count->a = var_ref(counter, loc);
+    i64 n;
+    if (!constant_int(count, &n) || n < 0 || n > (i64{1} << 20))
+        fatal(loc, "template for requires a constant iteration count of at most 1048576 elements");
+    Var* start = new_temp(it, loc);
+    Expr* init = initialize(start, first);
+    if (constant) {
+        if (!const_eval_into(start, init, start->data)) fatal(loc, "template for requires a constant begin iterator");
+        start = constant_object(it, std::move(start->data), std::move(start->relocs), loc);
+    } else prefix->list().push_back(expr_stmt(init, loc));
+    for (i64 i = 0; i < n; ++i) {
+        Expr* item = binary(ExprKind::Add, var_ref(start, loc), int_lit(i, difference, loc), loc);
+        elements.push_back(deref(item, loc));
+    }
+}
+
 void Parser::expansion_elements(Expr* range, Vec<Expr*>& elements, Stmt* prefix, bool constant) {
     if (reflection_elements(range, elements)) return;
     SrcLoc loc = range->loc;
     Type* rt = range->ty;
     bool list = is_init_list(rt) && rt->sd->tmpl->runtime;
-    if (rt->kind != TypeKind::Array && !list && !lib_tuple_like(rt))
-        fatal(loc, "expected an array, library tuple or constant initializer_list in template for");
+    if (rt->kind != TypeKind::Array && !rt->is_class())
+        fatal(loc, "expected an array, tuple or range in template for");
+    bool xv = range->xvalue || is_rvalue(range);
+    Var* image = nullptr;
 
     // A range expression is evaluated once, even for an empty tuple. Keep
     // named objects intact so the constant evaluator sees their initializers.
@@ -3574,13 +3647,43 @@ void Parser::expansion_elements(Expr* range, Vec<Expr*>& elements, Stmt* prefix,
             Expr* init = init_object(holder, range, loc);
             if (constant && init && const_eval_into(holder, init, holder->data)) {
                 holder->const_agg = holder->is_const = true;
-                Var* image = constant_object(rt, holder->data, holder->relocs, loc);
+                image = constant_object(rt, holder->data, holder->relocs, loc);
                 init = bin(ExprKind::Assign, rt, var_ref(holder, loc), var_ref(image, loc));
             }
             prefix->list().push_back(expr_stmt(init, loc));
             register_live(holder);
             range = var_ref(holder, loc);
         }
+    }
+    if (rt->is_struct() && !list && !lib_tuple_like(rt)) {
+        if (!tuple_like(rt))
+            return expansion_iterator(image ? var_ref(image, loc) : range, elements, prefix, constant);
+        if (constant && range->kind == ExprKind::Var && !range->var->global)
+            fatal(loc, "template for tuple reference is not a constant expression");
+        Type* plain = Types::unqual(rt);
+        Type* size = instantiate_class(named_template("tuple_size"), {{plain, 0}});
+        Expr* value = static_member(size, interner().intern("value"), loc);
+        i64 count;
+        if (!value || !value->ty->is_integer() || !constant_int(value, &count) || count < 0 || count > (i64{1} << 20))
+            fatal(loc, "template for requires a constant tuple_size of at most 1048576 elements");
+        TemplateDef* elem = named_template("tuple_element");
+        for (i64 i = 0; i < count; ++i) {
+            Type* entry = elem ? instantiate_class(elem, {TArg{nullptr, i}, TArg{plain}}) : nullptr;
+            if (entry && entry->is_struct()) complete_lazy(entry);
+            if (!entry || !entry->is_struct() || !entry->sd->nested_named(interner().intern("type")))
+                fatal(loc, "missing tuple_element type in template for");
+        }
+        Var* object = range->kind == ExprKind::Var ? range->var : nullptr;
+        if (!object) {
+            object = new_temp(Types::ref(rt), loc);
+            Expr* init = bin(ExprKind::Assign, object->ty, var_node(object, object->ty, loc), addr_of(range));
+            if (constant) {
+                if (!const_eval_into(object, init, object->data)) fatal(loc, "template for requires a constant tuple reference");
+                object->const_agg = true;
+            }
+            prefix->list().push_back(expr_stmt(init, loc));
+        }
+        return tuple_gets(object, usize(count), xv, elements, loc);
     }
     if (rt->is_struct() && !list && is_hook(rt->sd->tmpl->name, HookId::lib_array)) {
         range = member(range, rt->sd->fields[0]);
