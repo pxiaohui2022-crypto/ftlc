@@ -240,7 +240,7 @@ Expr* Parser::throw_expr(SrcLoc loc) {
 }
 
 Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryParts* made) {
-    if (lex_options.native_object && !in_runtime())
+    if (lex_options.native_object && !made && !in_runtime())
         fatal(loc, "--native-object: try/catch requires a native exception handler");
     init_exceptions();
     prog_.has_handlers = true;
