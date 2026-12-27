@@ -106,13 +106,26 @@ struct Type {
 // Variadic, member and aggregate calls require different ABI lowering.
 // Only accept ordinary scalar signatures at the native callback boundary.
 inline bool native_callback_type(const Type* f) {
-    if (f->kind != TypeKind::Func || f->variadic || f->noproto || f->mem_of) return false;
-    auto scalar = [](const Type* t) {
-        return (t->is_integer() && t->size <= 8) || t->kind == TypeKind::Float || t->kind == TypeKind::Double
-            || (t->kind == TypeKind::Ptr && !t->mem_of && t->base->kind != TypeKind::Func);
+    if (f->kind != TypeKind::Func) return false;
+    // The same signature can occur at many levels in a callback table.
+    // Inspect its return type and arguments only once per validation.
+    SmallVec<const Type*, 4> pending;
+    UnorderedSet<const Type*> seen;
+    auto scalar = [&](const Type* t) {
+        if (t->kind != TypeKind::Ptr)
+            return (t->is_integer() && t->size <= 8) || t->kind == TypeKind::Float || t->kind == TypeKind::Double;
+        if (t->mem_of) return false;
+        if (t->base->kind == TypeKind::Func && seen.insert(t->base).second) pending.push_back(t->base);
+        return true;
     };
-    return (f->base->kind == TypeKind::Void || scalar(f->base))
-        && std::all_of(f->params.begin(), f->params.end(), scalar);
+    pending.push_back(f);
+    while (!pending.empty()) {
+        const Type* sig = pending.back();
+        pending.pop_back();
+        if (sig->variadic || sig->noproto || sig->mem_of || (sig->base->kind != TypeKind::Void && !scalar(sig->base))
+            || !std::all_of(sig->params.begin(), sig->params.end(), scalar)) return false;
+    }
+    return true;
 }
 
 struct Field {

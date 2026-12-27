@@ -10,6 +10,9 @@ typedef int (*op)(int);
 typedef double (*mixed)(int,double,int,double,int,double,int,double,int,double,
                         int,double,int,double,int,double,int,double);
 int invoke(op, int);
+typedef int (*apply)(op, int);
+int run(apply, op, int);
+int from_factory(op (*)(int), int);
 op choose(int);
 int triple(int);
 int host(int);
@@ -20,6 +23,8 @@ EOF
 cat > lib.c <<'EOF'
 #include "api.h"
 int invoke(op f, int x) { return f ? (*f)(x) : -1; }
+int run(apply use,op f,int x) { return use(f,x); }
+int from_factory(op (*get)(int),int x) { return get(x)(x); }
 int triple(int x) { return 3*x; }
 static int twice(int x) { return 2*x; }
 op choose(int n) {
@@ -45,6 +50,7 @@ static double verify(int a,double b,int c,double d,int e,double f,int g,double h
 }
 int main(void) {
     if (invoke(host,10)!=31 || invoke(0,7)!=-1) return 1;
+    if (run(invoke,host,3)!=10 || from_factory(choose,2)!=6) return 7;
     if (choose(0) || !choose(1) || choose(1)(7)!=14) return 2;
     if (choose(2)!=triple || choose(3)!=host || invoke(choose(2),4)!=12) return 3;
     if (many(verify,10,20.)!=3.5) return 4;
@@ -98,6 +104,7 @@ for opt in -O0 -O3; do
     done
 done
 for bad in 'int call(int (*f)(int,...)){ return f(1,2); }' \
+           'int call(int (*f)(int (*)(int,...))){ return f != 0; }' \
            'struct S{int x;}; int call(struct S (*f)(int)){ return f(1).x; }' \
            'int call(int (*f)(int,...)){ return f != 0; }'; do
     echo "$bad" > bad.c
