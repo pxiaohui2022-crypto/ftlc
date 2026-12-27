@@ -681,7 +681,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         Ty mem = f32 ? Ty::F32 : Ty::F64;
         auto indexed = [&](Inst* a, Inst** base) { return address(a, c.iv, b, base); };
         InstMap<u8> rounded_to_float(f_);
-        InstMap<u8> int32_lane(f_);
+        InstMap<u8> int32_lane(f_), predicate(f_);
         InstMap<u8> abs_piece(f_), uses(f_);
         bool any_abs = false;
         for (Inst* i : b->insts) {
@@ -731,9 +731,13 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 }
             }
             if (is_fcompare(i->op)) {
-                if ((i != arms_.cond && i != arms_.cond2) || i->ops[0]->ty != Ty::F64 || !vec_or_invariant(i->ops[0])
+                if (i->ops[0]->ty != Ty::F64 || !vec_or_invariant(i->ops[0])
                     || !vec_or_invariant(i->ops[1]) || (!vec[i->ops[0]] && !vec[i->ops[1]]))
                     return false;
+                if (i != arms_.cond && i != arms_.cond2) {
+                    if (!target_has_x86_vector_ops || arms_.arm || vt_ != Ty::V256 || i->ty != Ty::I32) return false;
+                    predicate[i] = 1;
+                }
                 continue;
             }
             switch (i->op) {
@@ -758,7 +762,15 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                         return false;
                     vec[i] = 1;
                     continue;
+                case Op::ZExt:
+                    if (!predicate[i->ops[0]] || i->ty != Ty::I64) return false;
+                    predicate[i] = 1;
+                    continue;
                 case Op::SIToF:
+                    if (predicate[i->ops[0]] && (i->ty == Ty::F64 || (f32 && i->ty == Ty::F32))) {
+                        vec[i] = 1;
+                        continue;
+                    }
                     if (!f32 && i->ty == Ty::F64 && int32_lane[i->ops[0]]) {
                         vec[i] = 1;
                         continue;
@@ -772,7 +784,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     continue;
                 case Op::FExt:
                     if (!f32 || !(i->ops[0]->op == Op::FFma ? vec[i->ops[0]]
-                                  : i->ops[0]->op == Op::SIToF && rounded_to_float[i->ops[0]]))
+                                  : i->ops[0]->op == Op::SIToF && (rounded_to_float[i->ops[0]] || vec[i->ops[0]])))
                         return false;
                     vec[i] = 1;
                     continue;
@@ -819,12 +831,8 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                         stores_.push_back(i);
                         continue;
                     }
-                    if (f32 && i->mem == Ty::I32 && int32_lane[i->ops[1]] && !arm_of(i) && indexed(i->ops[0], &base)) {
-                        stores_.push_back(i);
-                        continue;
-                    }
-                    if (!f32 && i->mem == Ty::I32 && int32_lane[i->ops[1]] && !arm_of(i)
-                        && half_address(i->ops[0], c.iv, b, &base)) {
+                    if (i->mem == Ty::I32 && (int32_lane[i->ops[1]] || predicate[i->ops[1]]) && !arm_of(i)
+                        && (f32 ? indexed(i->ops[0], &base) : half_address(i->ops[0], c.iv, b, &base))) {
                         stores_.push_back(i);
                         continue;
                     }
@@ -877,6 +885,9 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         refused_ = "a float operation's unrounded value or a mask used where lanes cannot take it";
         for (Inst* i : b->insts)
             for (usize k = 0; k < i->ops.size(); ++k) {
+                if (predicate[i->ops[k]] && i->op != Op::ZExt && i->op != Op::SIToF
+                    && !(i->op == Op::Store && k == 1 && i->mem == Ty::I32 && is_fcompare(i->ops[k]->op)))
+                    return false;
                 if (rounded_to_float[i->ops[k]]) {
                     // A mixed loop's FRound32 becomes four packed floats.
                     // Other consumers expect the rounded value re-extended to double.
@@ -1048,6 +1059,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
             return neg_zero;
         };
         Inst* int32_offset = nullptr;
+        Inst* one = nullptr;
         for (int u = 0; u < unroll_; ++u) {
             auto addr_of = [&](Inst* a) {
                 Inst* base = nullptr;
@@ -1080,6 +1092,21 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 if (!mk) mk = cmp_mask(arms_.cond, side == 2);
                 return mk;
             };
+            auto as_int32 = [&](Inst* x) {
+                if (f32_) {
+                    Inst* cv = vec(v, Op::VOp, {x});
+                    cv->imm = 0x5B | 2 << vop_prefix_shift | vop_unary | (vt_ == Ty::V256 ? ymm3 : 0);
+                    return cv;
+                }
+                Inst* cv = vb.make(Op::VOp, Ty::V128, {x});
+                cv->mem = Ty::I32;
+                cv->imm = 0xE6 | vop_unary | vop_l256 | vop_x256;
+                return cv;
+            };
+            auto stored = [&](Inst* x) { return is_fcompare(x->op) ? as_int32(get(x)) : get(x); };
+            auto predicate_cast = [](Inst* i) {
+                return i->op == Op::SIToF && (is_fcompare(i->ops[0]->op) || i->ops[0]->op == Op::ZExt);
+            };
             for (Inst* i : b->insts) {
                 bool arm_mem = (i->op == Op::Load || i->op == Op::Store) && arm_of(i);
                 if (arms_.arm && (i == arms_.cond || i == arms_.cond2 || arm_of(i) == 4 || i->op == Op::Select || arm_mem)) {
@@ -1102,6 +1129,22 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     }
                     continue;
                 }
+                if (is_fcompare(i->op) && !count_part(i)) {
+                    // Materialize predicates as exact floating 0/1, even
+                    // through the scalar bool -> unsigned -> float chain.
+                    if (!one) {
+                        one = IRBuilder(f_).at_index(f_.blocks[0], 0).make(Op::FConst, Ty::F64);
+                        one->fimm = 1.;
+                    }
+                    Inst* x = vec(v, Op::VOp, {cmp_mask(i, false), vec_of(one)});
+                    x->imm = 0x54 | (f32_ ? 3 << vop_prefix_shift : 0) | ymm3;
+                    put(i, x);
+                    continue;
+                }
+                if ((i->op == Op::ZExt && !count_part(i)) || predicate_cast(i)) {
+                    put(i, get(i->ops[0]));
+                    continue;
+                }
                 if (is_half(i) || is_half_store(i)) {
                     Inst* base = nullptr;
                     half_address(i->ops[0], c.iv, b, &base);
@@ -1109,7 +1152,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     Inst* p = vb.make(Op::Add, Ty::I64, {base, int32_offset});
                     if (u) p = vb.make(Op::Add, Ty::I64, {p, ib_.entry_const(Ty::I64, (lanes_ * u) << 2)});
                     if (is_half_store(i)) {
-                        vb.store(Ty::V128, p, get(i->ops[1]));
+                        vb.store(Ty::V128, p, stored(i->ops[1]));
                         continue;
                     }
                     Inst* src = vb.load(Ty::V128, Ty::V128, p);
@@ -1131,19 +1174,13 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 } else if (i->op == Op::Load && !is_uni(i) && (i->ty == Ty::F64 || i->ty == Ty::I32)) {
                     Inst* l = vb.load(vt_, vt_, addr_of(i->ops[0]));
                     put(i, l);
-                } else if ((i->op == Op::FRound32 || i->op == Op::FExt) && i->ops[0]->op == Op::SIToF) {
+                } else if ((i->op == Op::FRound32 || i->op == Op::FExt) && i->ops[0]->op == Op::SIToF
+                           && !predicate_cast(i->ops[0])) {
                     Inst* cv = vec(v, Op::VOp, {get(i->ops[0]->ops[0])});
                     cv->imm = 0x5B | 3 << vop_prefix_shift | vop_unary | (vt_ == Ty::V256 ? ymm3 : 0);
                     put(i, cv);
-                } else if (i->op == Op::FToSI && !f32_) {
-                    Inst* cv = vb.make(Op::VOp, Ty::V128, {get(i->ops[0])});
-                    cv->mem = Ty::I32;
-                    cv->imm = 0xE6 | vop_unary | vop_l256 | vop_x256;
-                    put(i, cv);
                 } else if (i->op == Op::FToSI) {
-                    Inst* cv = vec(v, Op::VOp, {get(i->ops[0])});
-                    cv->imm = 0x5B | 2 << vop_prefix_shift | vop_unary | (vt_ == Ty::V256 ? ymm3 : 0);
-                    put(i, cv);
+                    put(i, as_int32(get(i->ops[0])));
                 } else if (i->op == Op::FRound32) {
                     Inst* x = i->ops[0];
                     if (x->op == Op::FSqrt) put(i, vec(v, Op::FSqrt, {get(x->ops[0])}));
@@ -1167,7 +1204,8 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     Inst* x = vec(v, Op::VOp, {get(i->ops[0]), get(i->ops[1]), get(i->ops[2])});
                     x->imm = 0xA8 | 1 << vop_map_shift | vop_dst_src | vop_vex | ymm3 | (f32_ ? 0 : vop_w);
                     put(i, x);
-                } else if (i->op == Op::FTrunc || (i->op == Op::FExt && i->ops[0]->op == Op::FFma)) {
+                } else if (i->op == Op::FTrunc || (i->op == Op::FExt
+                           && (i->ops[0]->op == Op::FFma || i->ops[0]->op == Op::SIToF))) {
                     put(i, get(i->ops[0]));
                 } else if (i->op == Op::FSqrt && !f32_) {
                     put(i, vec(v, Op::FSqrt, {get(i->ops[0])}));
@@ -1185,7 +1223,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                         : 0x57 | (f32_ ? 3 << vop_prefix_shift : 0) | vop_l256 | vop_d256 | vop_x256 | vop_y256;
                     put(i, x);
                 } else if (i->op == Op::Store) {
-                    Inst* val = get(i->ops[1]);
+                    Inst* val = stored(i->ops[1]);
                     vb.store(vt_, addr_of(i->ops[0]), val);
                 }
             }
