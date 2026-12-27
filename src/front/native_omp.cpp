@@ -235,7 +235,8 @@ for (unsigned long long __ftl_i = __ftl_b; __ftl_i < __ftl_e; ++__ftl_i) {
         }
         bool braced = kind() == Tok::LBrace;
         if (!braced && (!loop || kind() != Tok::Ident)) fatal(loc, "expected an OpenMP block or simple loop body");
-        int depth = 0;
+        int depth = 0, break_depth = 0;
+        usize nested_body = in.size();
         do {
             if (marker(i, begin) && !loop && !in_team && depth == 1) {
                 SrcLoc outer = loc;
@@ -243,11 +244,26 @@ for (unsigned long long __ftl_i = __ftl_b; __ftl_i < __ftl_e; ++__ftl_i) {
                 loc = outer;
                 continue;
             }
-            if (kind() == Tok::Eof || marker(i, begin) || word("return") || word("goto") || word("break")
+            // A break may leave an ordinary nested loop, but never the
+            // distributed loop. Only recognize braced bodies with a complete
+            // parenthesized header, not arbitrary blocks inside an if.
+            if (braced && !break_depth && (word("for") || word("while") || word("switch"))
+                && i + 1 < in.size() && in[i + 1].kind == Tok::LParen) {
+                int parens = 1;
+                usize k = i + 2;
+                while (parens && k < in.size()) {
+                    parens += in[k].kind == Tok::LParen ? 1 : in[k].kind == Tok::RParen ? -1 : 0;
+                    ++k;
+                }
+                if (k < in.size() && in[k].kind == Tok::LBrace) nested_body = k;
+            }
+            if (i == nested_body) break_depth = depth + 1;
+            if (kind() == Tok::Eof || marker(i, begin) || word("return") || word("goto") || (word("break") && !break_depth)
                 || word("throw") || word("co_return"))
                 fatal(loc, "unsupported control flow or nested directive in OpenMP block");
             if (!braced && (kind() == Tok::LBrace || kind() == Tok::RBrace)) fatal(loc, "expected a simple OpenMP loop body");
             depth += kind() == Tok::LBrace ? 1 : kind() == Tok::RBrace ? -1 : 0;
+            if (depth < break_depth) break_depth = 0;
             out.push_back(in[i++]);
         } while (braced ? depth != 0 : out.back().kind != Tok::Semi);
         if (loop) emit("}");

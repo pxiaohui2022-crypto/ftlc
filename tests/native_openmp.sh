@@ -18,6 +18,15 @@ int main() {
     #pragma omp parallel num_threads(2) reduction(+:visits)
     { ++visits; }
     if (visits != 7) return 1;
+    int steps = 0;
+    #pragma omp parallel for schedule(static) reduction(+:steps)
+    for (int i=0; i<37; ++i) {
+        for (int j=0; j<37; ++j) {
+            if (j == i) { break; }
+            ++steps;
+        }
+    }
+    if (steps != 666) return 5;
     int data[1031], check[1031], count = 0;
     std::fill_n(data, 1031, -999);
     std::fill_n(check, 1031, -999);
@@ -94,4 +103,15 @@ for bad in 'for schedule(dynamic)' 'for nowait' 'parallel' 'single nowait' 'barr
     if "$c" --native-link -fopenmp bad.cpp -o bad 2>err; then exit 1; fi
     grep -q OpenMP err
 done
+cat > bad.cpp <<'EOF'
+int main() {
+    #pragma omp parallel for
+    for (int i=0; i<10; ++i) {
+        for (int j=0; j<5; ++j) { if (j == i) break; }
+        if (i == 3) { break; }
+    }
+}
+EOF
+if "$c" --native-link -fopenmp bad.cpp -o bad 2>err; then exit 1; fi
+grep -q 'control flow' err
 echo 'native OpenMP tests passed'
