@@ -291,7 +291,10 @@ struct Deduction {
                 return ps.is_function_wrapper(a)
                     && ps.move_only_wrappers_.contains(p->sd) == ps.move_only_wrappers_.contains(a->sd)
                     && type(p->base, a->base);
-            if (p->is_vector()) return a->is_vector() && type(p->base, a->base);
+            if (p->is_vector()) {
+                Type* elem = a->is_vector() ? a->base : native_vector_element(a);
+                return elem && type(p->base, elem);
+            }
             return Parser::same_type(p, a);
         }
         if (!Parser::is_dependent(p) && !participates(p)) return same(p, a);
@@ -369,10 +372,12 @@ struct Deduction {
                 }
             }
         }
-        if (p->tmpl->ttp_index >= 0 && a->is_string()) {
+        if ((p->tmpl->ttp_index >= 0 && a->is_string())
+            || ((native_vector_element(a) || (a->is_struct() && a->sd && a->sd->gnu_string))
+                && (p->tmpl->ttp_index >= 0 || p->tmpl->runtime))) {
             Vec<Type*> as;
             TemplateDef* t = nullptr;
-            return ps.builtin_ttp_view(a, &t, as) && view(t, as);
+            return ps.builtin_ttp_view(a, &t, as) && (p->tmpl->ttp_index >= 0 || p->tmpl == t) && view(t, as);
         }
         if (a->kind == TypeKind::Dep && a->tmpl) {
             if (a->count != p->count) return false;
@@ -476,7 +481,8 @@ struct Deduction {
             }
         if (!template_args(p, a, expands ? SIZE_MAX : p->params.size(), &tt, al, own)) return false;
         if (p->tmpl->ttp_index >= 0) {
-            if (a->kind == TypeKind::Struct && !a->is_string()) {
+            if (a->kind == TypeKind::Struct && !a->is_string() && !native_vector_element(a)
+                && !(a->sd && a->sd->gnu_string)) {
                 grow(usize(p->tmpl->ttp_index));
                 if (!ps.bind_ttp(p, a, out, bound)) return false;
             } else if (!bind_tt(p->tmpl, tt)) {
