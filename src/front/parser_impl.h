@@ -2071,6 +2071,7 @@ class Parser {
     int pack_size(usize from, usize to);
     void inner_expansions(usize from, usize to, Vec<Pair<usize, usize>>& out);
     int param_pack_size(u32 sym);
+    int pack_index(usize size);
     bool is_param_pack(u32 sym);
     u32 pack_elem_sym(u32 sym, int i);
     UnorderedMap<Type*, Vec<u32>> fn_packs_;

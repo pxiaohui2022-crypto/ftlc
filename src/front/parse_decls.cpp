@@ -536,6 +536,13 @@ DeclSpec Parser::decl_spec() {
     };
     DeclSpec ds;
     if (!lone_type_name(ds)) ds = decl_spec_impl();
+    if (lex_options.cxx26 && is(Tok::Ellipsis) && peek(1).kind == Tok::LBrack && ds.ty && ds.ty->kind == TypeKind::TParam
+        && ds.ty->pack && ds.ty->count == Type::unknown_count && !ds.ty->ntv) {
+        Type* pack = ds.ty;
+        ds.ty = pack->params[pack_index(pack->params.size())];
+        spec_qualifiers(ds, ds.cv & Type::cv_volatile);
+        ds.cv = spec_cv_, spec_const_ = ds.is_const, spec_const_kw_ = ds.const_kw;
+    }
     ds.from = u32(start);
     if (ds.ty && ds.ty->is_struct() && ds.ty->sd->deprecated) [[unlikely]]
         warn_deprecated_use(ds.ty, start);

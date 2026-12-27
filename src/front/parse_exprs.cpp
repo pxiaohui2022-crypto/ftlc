@@ -3185,6 +3185,19 @@ Expr* Parser::primary() {
 
 Expr* Parser::primary_cxx_local() {
     Tok after = peek(1).kind;
+    if (lex_options.cxx26 && after == Tok::Ellipsis && peek(2).kind == Tok::LBrack) {
+        usize at = pos_;
+        u32 name = peek().sym;
+        int n = param_pack_size(name);
+        Type* pack = n < 0 ? value_pack(name) : nullptr;
+        if (n >= 0 || (pack && pack->count == Type::unknown_count)) {
+            next();
+            int i = pack_index(pack ? pack->params.size() : usize(n));
+            Vec<Token> tk;
+            pack_tokens(at, at + 1, i, tk, {{at, pack}});
+            return parse_synthetic(tk, false);
+        }
+    }
     if (after == Tok::ColonColon || after == Tok::Lt || after == Tok::LBrace) return nullptr;
     const Token& id = peek();
     u32 sym = id.sym;

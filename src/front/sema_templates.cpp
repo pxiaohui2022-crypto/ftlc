@@ -3440,7 +3440,8 @@ Vec<TArg> Parser::parse_template_arg_list(TemplateDef* td_in, const Vec<Template
                     v.back().vph = ph->vph();
                 } else
                     for (i64 i = 0; i < n; ++i) v.push_back({nullptr, i});
-            } else if (Type* pk = is(Tok::Ident) && peek(1).kind == Tok::Ellipsis ? value_pack(peek().sym) : nullptr) {
+            } else if (Type* pk = is(Tok::Ident) && peek(1).kind == Tok::Ellipsis
+                                  && !(lex_options.cxx26 && peek(2).kind == Tok::LBrack) ? value_pack(peek().sym) : nullptr) {
                 next();
                 next();
                 if (pk->count == Type::unknown_count) {
@@ -11022,6 +11023,18 @@ bool Parser::is_param_pack(u32 sym) {
     return true;
 }
 
+int Parser::pack_index(usize size) {
+    SrcLoc loc = peek().loc();
+    expect(Tok::Ellipsis);
+    expect(Tok::LBrack);
+    Override gt(no_gt_, false);
+    Override ice(ice_, true);
+    i64 i = const_int(conditional());
+    expect(Tok::RBrack);
+    if (i < 0 || usize(i) >= size) fatal(loc, "pack index {} is out of bounds for a pack of size {}", i, size);
+    return int(i);
+}
+
 int Parser::param_pack_size(u32 sym) {
     if (!is_param_pack(sym)) return -1;
     int n = 0;
@@ -11044,6 +11057,11 @@ void Parser::inner_expansions(usize from, usize to, Vec<Pair<usize, usize>>& out
     for (usize e = from + 1; e < to; ++e) {
         if (toks_[e].kind != Tok::Ellipsis) continue;
         Tok p = toks_[e - 1].kind;
+        // An indexed pack is already expanded. Its index can contain another pack.
+        if (lex_options.cxx26 && p == Tok::Ident && toks_[e + 1].kind == Tok::LBrack) {
+            add(e - 1, e);
+            continue;
+        }
         if (p == Tok::KwSizeof || p == Tok::KwClass || p == Tok::KwTypename || p == Tok::KwAuto) continue;
         if (p == Tok::LParen || fold_op(p)) {
             usize lp = e;
