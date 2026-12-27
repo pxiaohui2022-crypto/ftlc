@@ -6970,6 +6970,9 @@ void Parser::method_body(Func* f, Vec<Var*>& params, Type* cls) {
             if (!rebind) push_scope(), rebind = true;
             bind_template_param(f->lazy->bindings[i].first, f->lazy->bindings[i].second);
         }
+    // A local class replays enclosing block names in enter_class_scope.
+    // Its method parameters belong to an inner scope and may hide them.
+    if (cls->sd->local_class) push_scope();
     this_var_ = nullptr;
     declare_params(f, params);
     for (Var* p : params)
@@ -7528,6 +7531,7 @@ void Parser::method_body(Func* f, Vec<Var*>& params, Type* cls) {
     if (w_virt_ctor_ && !synthesized && (f->is_ctor || f->method == S_dtor)) [[unlikely]]
         scan_virtual_in_ctor(f, body_from, pos_);
     f->body = outer;
+    if (cls->sd->local_class) pop_scope();
     if (rebind) pop_scope();
     pop_scope();
     fn_ = nullptr;
