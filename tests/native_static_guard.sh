@@ -99,14 +99,16 @@ for opt in -O0 -O3; do
 done
 cat >single.hpp <<'SRC'
 extern "C" int init();
+struct Key { unsigned code : 4; };
 inline int &shared_value() { static int value = init(); return value; }
+inline int &keyed_value(Key k) { static int value = shared_value() + k.code; return value; }
 SRC
 cat >call.cpp <<'SRC'
 #include "single.hpp"
-extern "C" int *NAME() { return &shared_value(); }
+extern "C" int *NAME(int key) { return key ? &keyed_value(Key{3}) : &shared_value(); }
 SRC
 cat >both.cpp <<'SRC'
-extern "C" int *one(), *two();
+extern "C" int *one(int), *two(int);
 extern int runs;
 SRC
 cat >provider.cpp <<'SRC'
@@ -114,7 +116,12 @@ int runs=0;
 extern "C" int init(){return ++runs;}
 SRC
 cat >>both.cpp <<'SRC'
-int main(){int* p = one(); int* q = two();return p!=q||*q!=1||runs!=1;}
+int main(){
+    int* p = one(0); int* q = two(0);
+    if (p!=q || *q!=1 || runs!=1) return 1;
+    p = two(1); q = one(1);
+    return p!=q || *q!=4 || runs!=1;
+}
 SRC
 "$host" -fPIC -c provider.cpp -o provider.o
 "$host" -fPIC -c both.cpp -o main.o

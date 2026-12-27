@@ -8517,6 +8517,9 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
             StringView id = interner().name(nss_[n].sym);
             if (!ident(id) || id == "std") return false;
         }
+        // A local name encodes the enclosing function's parameter names.
+        // No parameter crosses the ABI boundary when sharing that local.
+        if (local_scope) return true;
         // Share natural layouts via pointers and references. An opt-in
         // GNU string has the host layout, but still needs host lifetime calls.
         u32 align = 1;
@@ -8601,7 +8604,7 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
     for (usize j = f->hidden; j < f->ty->params.size(); ++j) {
         Type* p = f->ty->params[j];
         if (p->copy_in) {
-            if (!by_value(p->base)) return {};
+            if (!by_value(p->base) && !(local_scope && plain_class(p->base))) return {};
             p = p->base;
             if (!p->sd->std_array && !p->sd->std_span && !native_vector_element(p)
                 && !ident(interner().name(p->sd->name))) return {};
