@@ -722,6 +722,7 @@ struct Func {
     bool fp_thunk = false;
     bool native_indirect = false;
     bool native_cleanup = false;
+    bool native_comparator = false;
     bool compiler_helper = false;
     bool vol_locals = false;
     bool uses_alloca = false;
@@ -849,7 +850,7 @@ bool native_owned_type(Type* t);
 // for an ordinary external function, even though the method is private.
 inline bool native_throwing_call(const Func* f) {
     if (f->strict_noexcept || (f->compiler_helper && !f->native_indirect)) return false;
-    return !f->runtime || (f->cls && !f->is_noexcept && native_owned_type(f->cls));
+    return !f->runtime || f->native_comparator || (f->cls && !f->is_noexcept && native_owned_type(f->cls));
 }
 
 }

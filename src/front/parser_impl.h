@@ -3126,7 +3126,8 @@ class Parser {
         // A synthesized user constructor has no source tokens. Position
         // zero alone would misidentify its body as a runtime definition.
         return lex_options.native_object && fn_
-            && (!in_runtime() || (!pos_ && fn_->is_ctor && fn_->cls && fn_->cls->sd->user_class));
+            && (!in_runtime() || fn_->native_comparator
+                || (!pos_ && fn_->is_ctor && fn_->cls && fn_->cls->sd->user_class));
     }
     Expr* exc_destroys(usize from, usize to = SIZE_MAX, usize* pieces = nullptr);
     Expr* arm_cleanup(Expr* cleanup, usize mark, Expr* slot = nullptr);

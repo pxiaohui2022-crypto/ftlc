@@ -6450,6 +6450,13 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
     f->loc = loc;
     f->hidden = ty->base->is_aggregate() ? 1 : 0;
     f->runtime = td->runtime;
+    if (lex_options.native_object && td->runtime && !ty->params.empty()
+        && ty->params[0]->is_ptr() && ty->params[0]->base->is_arith()) {
+        // Numeric sorting can invoke a user comparator across a native
+        // frame, including the stable sort's scratch buffer lifetime.
+        StringView n = interner().name(td->name);
+        f->native_comparator = n == "__ftl_sort_cmp" || n == "__ftl_native_stable_cmp" || n == "__ftl_merge_sort";
+    }
     if (td->runtime && !prog_.rt_fn_attrs.empty())
         if (auto it = prog_.rt_fn_attrs.find(td->name); it != prog_.rt_fn_attrs.end()) prog_.rt_fn_attrs[f->name] |= it->second;
     if (!td->runtime && ds.is_constexpr && !ds.is_consteval) f->constexpr_kind = 2;
