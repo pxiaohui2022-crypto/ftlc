@@ -88,7 +88,7 @@ simple read-only data is supported. Unsupported relocations, including absolute 
 at emission. This mode has no startup CPU check, so choose a compatible target ISA.
 Ordinary `-c` retains the original FTLC unit format. Link native objects with the host toolchain.
 
-### Experimental C++ free functions
+### Experimental C++ functions
 
 On Linux x86-64, add `-fnative-cxx` after the native mode option to import
 and export ordinary non-inline free functions with Itanium C++ linkage.
@@ -97,13 +97,21 @@ integers up to 64 bits, float, double, void, and single-level pointers
 or references to those scalar types. Keep the same declarations in both
 translation units and use the host C++ driver when linking its runtime.
 
+Non-inline out-of-class definitions of ordinary methods also work for
+non-nested classes with naturally aligned scalar fields and no base classes
+or virtual functions. This includes static, const and ref-qualified methods.
+The caller owns the object and passes its address as the implicit `this`
+argument to non-static methods. Constructors, destructors, bit-fields, custom packing and
+over-aligned layouts are outside this subset.
+
 ```sh
 ftlc --native-link -fnative-cxx -O3 -c math.cpp -o math.o
 g++ -O3 main.cpp math.o -o run
 sh tests/native_cxx.sh ./ftlc
+sh tests/native_members.sh ./ftlc
 ```
 
-Keep C++ objects, templates, methods, function pointers, variadic functions,
+Keep by-value class arguments and results, templates, function pointers, variadic functions,
 global constructors, TLS and exceptions off this boundary. Do not let an
 exception unwind through a native frame. This subset does not offer a
 compatible C++ standard library or the full Itanium ABI.

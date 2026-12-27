@@ -8367,9 +8367,11 @@ struct ItaniumSubst {
 }
 
 String Parser::native_cxx_name(Func* f) {
-    // Restrict the boundary to ordinary functions, with no object layout,
-    // hidden parameters, template argument encoding or exception transport.
-    if (f->hidden || f->va || f->ty->variadic || f->ty->kind != TypeKind::Func) return {};
+    // A non-static method has one hidden object pointer. It participates
+    // in the calling convention, but never in the encoded parameter list.
+    bool method = f->method != 0;
+    bool has_this = method && !f->is_static;
+    if (f->hidden != (has_this ? 1 : 0) || f->va || f->ty->variadic || f->ty->kind != TypeKind::Func) return {};
     auto simple = [](Type* t) {
         if (t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref) {
             if (t->mem_of || t->copy_in || t->nullp) return false;
@@ -8378,15 +8380,38 @@ String Parser::native_cxx_name(Func* f) {
         return !t->is_enum && t->kind <= TypeKind::Double;
     };
     if (!simple(f->ty->base)) return {};
-    StringView name = interner().name(f->name);
-    String prefix = ns_prefix(f->ns);
-    if (name.starts_with(prefix)) name.remove_prefix(prefix.size());
+    StringView name = interner().name(method ? f->method : f->name);
+    if (!method) {
+        String prefix = ns_prefix(f->ns);
+        if (name.starts_with(prefix)) name.remove_prefix(prefix.size());
+    }
     auto ident = [](StringView s) {
         return !s.empty() && s.find_first_not_of("_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") == StringView::npos;
     };
     if (!ident(name)) return {};
     String result = "_Z";
     Vec<StringView> scopes;
+    if (method) {
+        if (!f->cls || !f->cls->sd || f->is_virtual || f->is_ctor || f->method == S_dtor
+            || f->vol_method || f->xobj || (has_this && (f->ty->params.empty()
+                || f->ty->params[0]->kind != TypeKind::Ptr || f->ty->params[0]->base != f->cls))) return {};
+        const StructDef* sd = f->cls->sd;
+        if (!sd->complete || !sd->user_class || sd->is_union || sd->polymorphic || sd->lib_base
+            || sd->outer || sd->tmpl || sd->packed_layout || sd->pragma_pack || !sd->bases.empty()
+            || !sd->unnamed_bits.empty()) return {};
+        // Only share natural layouts made of scalar fields; access control
+        // and default member initializers do not change their ABI.
+        u32 align = 1;
+        for (const Field& field : sd->fields) {
+            if (!simple(field.ty) || field.ty->kind == TypeKind::Ref || field.bit_width || field.no_unique
+                || field.in_union || field.anon_of || field.align || field.packed_align) return {};
+            align = max(align, field.ty->align);
+        }
+        if (f->cls->align != align) return {};
+        StringView id = interner().name(sd->name);
+        if (!ident(id)) return {};
+        scopes.push_back(id);
+    }
     for (u32 n = f->ns; n; n = nss_[n].parent) {
         if (!nss_[n].sym) return {};
         StringView id = interner().name(nss_[n].sym);
@@ -8394,6 +8419,8 @@ String Parser::native_cxx_name(Func* f) {
         scopes.push_back(id);
     }
     if (!scopes.empty()) result += 'N';
+    if (method && f->const_method) result += 'K';
+    if (method && f->ref_qual) result += f->ref_qual == 2 ? 'O' : 'R';
     for (usize k = scopes.size(); k; --k) {
         result += std::to_string(scopes[k-1].size());
         result += scopes[k-1];
@@ -8401,13 +8428,14 @@ String Parser::native_cxx_name(Func* f) {
     result += std::to_string(name.size());
     result += name;
     if (!scopes.empty()) result += 'E';
-    if (f->ty->params.empty()) return result + "v";
+    if (f->ty->params.size() == f->hidden) return result + "v";
     String plain;
-    for (Type* p : f->ty->params) {
+    for (usize j = f->hidden; j < f->ty->params.size(); ++j) {
+        Type* p = f->ty->params[j];
         if (!simple(p)) return {};
         plain += mangle_plain(p->cv ? p->unq : p);
     }
-    // Each enclosing namespace consumes a substitution slot before
+    // Each enclosing namespace and class consumes a substitution slot before
     // repeated parameter types (e.g. multiple output references).
     ItaniumSubst s{plain, {}, false};
     s.table.resize(scopes.size());

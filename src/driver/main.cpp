@@ -400,7 +400,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-c\tcompile only: one .o file per source file\n"
      "-S\twrite an assembly listing (.s)\n"
      "--native-object\twrite an x86-64 Linux ELF object for C ABI kernels\n"
-     "  -fnative-cxx\taccept simple Itanium C++ free-function interfaces in native mode\n"
+     "  -fnative-cxx\taccept simple Itanium C++ free functions and methods in native mode\n"
      "--native-link\tcompile C ABI sources with FTLC and link native inputs using system cc (first option)\n"
      "  -fopenmp\tenable a subset of C++ parallel and parallel for in the native modes\n"
      "-g\tadd debug information (-O0 unless -O is given)\n"
@@ -3223,7 +3223,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         auto argument = [&](const Type* t) {
             return scalar(t) || (cpp && t->kind == TypeKind::Ref) || (t->is_integer() && t->size < 4);
         };
-        if ((cxx && !f->extern_c && f != prog.main && !cpp) || f->ty->variadic || f->va || f->hidden
+        if ((cxx && !f->extern_c && f != prog.main && !cpp) || f->ty->variadic || f->va
+            || (f->hidden && !(cpp && f->method && f->hidden == 1))
             || (f->ty->base->kind != TypeKind::Void && !argument(f->ty->base))
             || !std::all_of(f->ty->params.begin(), f->ty->params.end(), argument))
             fatal("--native-object: unsupported C ABI signature for '{}'", interner().name(f->name));
