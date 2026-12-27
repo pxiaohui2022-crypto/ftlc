@@ -7452,6 +7452,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
                         if (dbg_) [[unlikely]] cfi_frame(framed_);
                         return;
                     }
+                    if (native_object_ && i->callee->undefined && i->callee->name == "printf")
+                        a_.mov_ri(RAX, fi, false);
                     out_.calls.push_back({a_.jmp(), i->callee});
                     if (dbg_) [[unlikely]] cfi_frame(framed_);
                     return;
@@ -7498,6 +7500,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     a_.rm({0xFF}, 2, Mem{NoReg, id, 8, 0}, false);
                     out_.calls.push_back({a_.last_abs_disp, i->callee, true});
                 } else {
+                    // SysV variadic calls pass the vector register count in AL.
+                    if (native_object_ && i->callee->undefined && i->callee->name == "printf")
+                        a_.mov_ri(RAX, fi, false);
                     out_.calls.push_back({a_.call(), i->callee});
                 }
                 if (stack_bytes) a_.alu_ri(Alu::Add, RSP, stack_bytes, true);

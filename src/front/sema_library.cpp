@@ -2608,6 +2608,18 @@ Expr* Parser::printf_call(Vec<Expr*>& args, SrcLoc loc, usize fmt_at, bool to_fi
         warn_format_security(args, 0, 1, loc);
         check_format(args, 0, 1, false);
     }
+    if (lex_options.native_object && !sink && !in_runtime()) {
+        // FTLC's internal variadic protocol is private. Freeze each promoted
+        // call signature and import the system printf using the SysV ABI.
+        Vec<Type*> params;
+        for (Expr*& a : args) {
+            a = promote_vararg(decay(a));
+            params.push_back(a->ty);
+        }
+        Func* f = internal_func(interner().intern("printf"), int_type, params);
+        f->extern_c = true;
+        return call(f, std::move(args), loc);
+    }
     if (args[0]->kind != ExprKind::Str && !sink) return rt_call(HookId::rt_printf, args, loc);
     if (!sink) {
         const String& f0 = lx_.strings[args[0]->ival];
