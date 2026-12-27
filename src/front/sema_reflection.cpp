@@ -47,7 +47,8 @@ Expr* Parser::reflect_entity(MetaEntity item, SrcLoc loc) {
     usize i = 0;
     for (; i < meta_entities_.size(); ++i) {
         const auto& other = meta_entities_[i];
-        if (other.kind == item.kind && other.index == item.index && same_type_cv(other.owner, item.owner)) break;
+        if (other.kind == item.kind && other.index == item.index && other.tmpl == item.tmpl
+            && other.value == item.value && same_type_cv(other.owner, item.owner)) break;
     }
     if (i == meta_entities_.size()) meta_entities_.push_back(item);
     return int_lit(i64(i + 1), meta_info_, loc);
@@ -79,6 +80,13 @@ Expr* Parser::reflection_operand() {
         pos_ += last + 1;
         return reflect_entity({MetaKind::Namespace, void_type, usize(entry->value)}, loc);
     }
+    if (entry && entry->kind == EntryKind::Template && peek(last + 1).kind != Tok::Lt) {
+        TemplateDef* td = static_cast<TemplateDef*>(entry->p);
+        if ((!td->is_class || td->is_alias) && !(td->runtime && td == named_template("basic_string_view")))
+            fatal(loc, "expected a class template");
+        pos_ += last + 1;
+        return reflect_entity({MetaKind::Template, void_type, 0, td}, loc);
+    }
     if (entry && entry->kind == EntryKind::Type && peek(last + 1).kind == Tok::ColonColon
         && peek(last + 2).kind == Tok::Ident) {
         if (Type* t = static_cast<Type*>(entry->p)) {
@@ -104,6 +112,16 @@ Expr* Parser::reflection_operand() {
     i64 alias = entry && entry->kind == EntryKind::Type ? entry->value : 0;
     Type* type = type_name();
     usize index = pos_ == start + last + 1 && alias < 0 && alias >= -i64(meta_aliases_.size()) ? usize(-alias) : 0;
+    // The runtime implements these two standard aliases as concrete classes.
+    // Keep the alias reflection distinct from the canonical type seen in ^^T.
+    if (!index && ns == qual_std && pos_ == start + last + 1 && type->is_struct() && type->sd
+        && (type->is_string() || type->sd->str_view)) {
+        u32 sym = toks_[start + last].sym;
+        for (; index < meta_aliases_.size(); ++index)
+            if (meta_aliases_[index].first == sym && meta_aliases_[index].second == usize(qual_std)) break;
+        if (index == meta_aliases_.size()) meta_aliases_.push_back({sym, usize(qual_std)});
+        ++index;
+    }
     return reflect_entity({MetaKind::Type, type, index}, loc);
 }
 
@@ -210,8 +228,8 @@ Expr* Parser::reflection_call() {
     }
     expect(Tok::RParen);
     Type* result = nullptr;
-    if (ctx || name == "enumerators_of") result = meta_range_;
-    else if (name == "parent_of" || name == "type_of" || name == "dealias") result = meta_info_;
+    if (ctx || name == "enumerators_of" || name == "template_arguments_of") result = meta_range_;
+    else if (name == "parent_of" || name == "type_of" || name == "dealias" || name == "template_of") result = meta_info_;
     else if (name == "size_of" || name == "bit_size_of" || name == "alignment_of") result = ulong_type;
     else if (name == "identifier_of") {
         u32 sym = interner().intern("string_view");
@@ -222,7 +240,8 @@ Expr* Parser::reflection_call() {
     else if (extract) result = extract;
     else if (name == "is_type" || name == "is_type_alias" || name == "is_nonstatic_data_member"
              || name == "is_base" || name == "is_enumerator" || name == "is_bit_field" || name == "has_identifier"
-             || name == "has_parent" || name == "is_namespace") result = bool_type;
+             || name == "has_parent" || name == "is_namespace" || name == "has_template_arguments"
+             || name == "is_value" || name == "is_template" || name == "is_class_template") result = bool_type;
     else fatal(loc, "unsupported std::meta query '{}'", name);
     return reflection_query(name, arg, ctx, result, loc);
 }
@@ -300,6 +319,46 @@ Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* res
     const BaseSpec* b = m.kind == MetaKind::Base ? &t->sd->bases[m.index] : nullptr;
     const auto* enumerator = m.kind == MetaKind::Enumerator ? &(*enum_scope(t))[m.index] : nullptr;
     auto pred = [&](bool v) { return int_lit(v, bool_type, loc); };
+    if (name == "is_value") return pred(m.kind == MetaKind::Value);
+    if (name == "is_template" || name == "is_class_template") return pred(m.kind == MetaKind::Template);
+    if (name == "has_template_arguments" || name == "template_of" || name == "template_arguments_of") {
+        StructDef* sd = m.kind == MetaKind::Type && !m.index && t->is_struct() ? t->sd : nullptr;
+        TemplateDef* td = sd ? (sd->spec_of ? sd->spec_of : sd->tmpl) : nullptr;
+        Vec<Type*> builtin;
+        if (sd && t->is_string()) {
+            if (!builtin_ttp_view(t, &td, builtin)) fatal(loc, "missing template metadata for std::string");
+        } else if (sd && sd->str_view) {
+            td = named_template("basic_string_view");
+            TemplateDef* tr = hook_template(HookId::lib_char_traits);
+            if (!td || !tr) fatal(loc, "missing template metadata for std::string_view");
+            builtin = {char_type, instantiate_class(tr, {TArg{char_type}})};
+        }
+        if (name == "has_template_arguments") return pred(td);
+        if (!td) fatal(loc, "'{}' requires a class template specialization", name);
+        if (name == "template_of") return reflect_entity({MetaKind::Template, void_type, 0, td}, loc);
+        if (t->is_vector()) vector_bindings(t);
+        const auto& args = sd->primary_args.empty() ? sd->bindings : sd->primary_args;
+        Vec<Expr*> elements;
+        for (Type* type : builtin) elements.push_back(reflect_entity({MetaKind::Type, type}, loc));
+        for (usize i = 0; builtin.empty() && i < args.size(); ++i) {
+            const auto& arg = args[i].second;
+            if (arg.obj || arg.fn || arg.tt || arg.vph)
+                fatal(loc, "only type and integral template arguments are supported");
+            if (is_arg_pack(arg.ty)) {
+                for (Type* type : arg.ty->params) {
+                    if (type->ntv) fatal(loc, "non-type template argument packs are not supported");
+                    elements.push_back(reflect_entity({MetaKind::Type, type}, loc));
+                }
+            } else if (arg.ty) elements.push_back(reflect_entity({MetaKind::Type, arg.ty}, loc));
+            else {
+                Type* type = arg.vty ? arg.vty : nttp_declared_int(td, tparam_at(td, i));
+                if (!type || !type->is_integer()) fatal(loc, "expected an integral template argument");
+                elements.push_back(reflect_entity({MetaKind::Value, type, 0, nullptr, arg.value}, loc));
+            }
+        }
+        meta_ranges_.push_back(std::move(elements));
+        return int_lit(i64(meta_ranges_.size()), meta_range_, loc);
+    }
     if (name == "is_type") return pred(m.kind == MetaKind::Type);
     if (name == "is_type_alias") return pred(m.kind == MetaKind::Type && m.index);
     if (name == "dealias") {
@@ -314,7 +373,8 @@ Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* res
         usize ns = 0;
         if (m.kind == MetaKind::Namespace && m.index) {
             if (m.index != usize(qual_std)) ns = nss_[m.index].parent;
-        } else if (m.kind == MetaKind::Type && m.index) ns = meta_aliases_[m.index - 1].second;
+        } else if (m.kind == MetaKind::Template) ns = m.tmpl->runtime ? usize(qual_std) : m.tmpl->ns;
+        else if (m.kind == MetaKind::Type && m.index) ns = meta_aliases_[m.index - 1].second;
         else if (t->is_struct() && t->sd) {
             if (t->sd->outer) return has ? pred(true) : reflect_entity({MetaKind::Type, t->sd->outer}, loc);
             ns = t->sd->ns;
@@ -334,16 +394,19 @@ Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* res
     if (name == "identifier_of" || name == "has_identifier") {
         String id;
         if (m.kind == MetaKind::Namespace && m.index) id = interner().name(m.index == usize(qual_std) ? S_std : nss_[m.index].sym);
+        else if (m.kind == MetaKind::Template) id = last_name(interner().name(m.tmpl->name));
         else if (m.kind == MetaKind::Type && m.index) id = interner().name(meta_aliases_[m.index - 1].first);
         else if (f && f->name) id = interner().name(f->name);
         else if (enumerator) id = interner().name(enumerator->first);
-        else if (!b && t->is_struct() && t->sd && t->sd->name) id = last_name(interner().name(t->sd->name));
+        else if (!b && t->is_struct() && t->sd && t->sd->name && !t->sd->tmpl && !t->sd->str_view && !t->is_string())
+            id = last_name(interner().name(t->sd->name));
         else if (!b && t->is_enum && enum_def(t) && !enum_def(t)->anon) id = last_name(enum_def(t)->key);
         if (name == "has_identifier") return pred(!id.empty());
         if (id.empty()) fatal(loc, "this reflection has no identifier");
         return str_literal(id, loc);
     }
     if (name == "type_of") {
+        if (m.kind == MetaKind::Value) return reflect_entity({MetaKind::Type, t}, loc);
         if (!f && !b && !enumerator) fatal(loc, "'type_of' requires a typed declaration");
         Type* type = f ? f->ty : b ? b->ty : t;
         if (f && f->is_const) type = Types::qual(type, Type::cv_const);
@@ -365,6 +428,10 @@ Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* res
         return int_lit(name == "size_of" ? type->size : type->align, ulong_type, loc);
     }
     if (name == "extract") {
+        if (m.kind == MetaKind::Value) {
+            if (!same_type(result, t)) fatal(loc, "template argument extraction requires its declared type");
+            return int_lit(m.value, t, loc);
+        }
         if (!enumerator || !same_type(result, t)) fatal(loc, "enumerator extraction requires its enumeration type");
         return int_lit(enumerator->second, t, loc);
     }

@@ -5355,15 +5355,17 @@ class Parser {
     };
     UnorderedMap<const Type*, EnumDef> enums_;
     // Reflection identities are stable only within this semantic context.
-    enum class MetaKind { Type, Member, Base, Enumerator, Namespace };
+    enum class MetaKind { Type, Member, Base, Enumerator, Namespace, Template, Value };
     struct MetaEntity {
         MetaKind kind;
         Type* owner;
         usize index = 0;
+        TemplateDef* tmpl = nullptr;
+        i64 value = 0;
     };
     Type *meta_info_ = nullptr, *meta_range_ = nullptr, *meta_access_ = nullptr;
     Vec<MetaEntity> meta_entities_;
-    Vec<Pair<u32, u32>> meta_aliases_;
+    Vec<Pair<u32, usize>> meta_aliases_;
     Vec<Vec<Expr*>> meta_ranges_;
     Vec<AccessClasses> meta_contexts_;
     usize reflection_queries_ = 0;
