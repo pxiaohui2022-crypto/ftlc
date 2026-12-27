@@ -138,7 +138,7 @@ for opt in -O0 -O3; do
     "$host" -std=c++20 variedmain.cpp "$opt" -L. -lvaried '-Wl,-rpath,$ORIGIN' -o varied
     ./varied
 done
-for body in 'throw;' 'struct S { int x; }; throw S{4};' 'try {throw 1;} catch(int) {}'; do
+for body in 'throw;' 'struct S { int x; }; throw S{4};'; do
     echo "void bad() { $body }" >bad.cpp
     if "$c" --native-link -fnative-cxx -c bad.cpp -o bad.o 2>err; then exit 1; fi
     grep -Eq 'unsupported exception type|native exception handler' err

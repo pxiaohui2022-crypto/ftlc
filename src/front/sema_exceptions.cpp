@@ -186,7 +186,8 @@ Expr* Parser::throw_expr(SrcLoc loc) {
         if (helper.empty() && (!(t->is_integer() || t->is_float()) || t->is_enum || t->bitw || t->size > 8))
             fatal(loc, "--native-object: unsupported exception type");
         if (!temps_.empty()) fatal(loc, "--native-object: unsupported exception temporary");
-        Expr* cleanup = live_.size() > exc_boundary_ ? exc_cleanup() : nullptr;
+        bool handled = fn_ && try_fn_ == fn_;
+        Expr* cleanup = !handled && live_.size() > exc_boundary_ ? exc_cleanup() : nullptr;
         Type* vp = ptr(void_type);
         auto unwind = [&](Expr* seq, Expr* transfer) {
             if (!cleanup) return comma(seq, transfer);
@@ -202,12 +203,14 @@ Expr* Parser::throw_expr(SrcLoc loc) {
         if (!helper.empty()) {
             Func* raise = internal_func(interner().intern(helper), cleanup ? vp : void_type, {t});
             raise->native_cleanup = cleanup != nullptr;
+            if (handled) raise->compiler_helper = false;
             raise->extern_c = true;
             return unwind(nullptr, call(raise, {e}, loc));
         }
         Func* alloc = internal_func(interner().intern("__cxa_allocate_exception"), vp, {ulong_type});
         Func* raise = internal_func(interner().intern("__cxa_throw"), cleanup ? vp : void_type, {vp, vp, vp});
         raise->native_cleanup = cleanup != nullptr;
+        if (handled) raise->compiler_helper = false;
         alloc->extern_c = raise->extern_c = true;
         String rtti = "_ZTI" + mangle_plain(t);
         Var*& info = native_rtti_[interner().intern(rtti)];
@@ -279,9 +282,76 @@ Expr* Parser::throw_expr(SrcLoc loc) {
     return comma(seq, point);
 }
 
+Stmt* Parser::native_try_stmt(SrcLoc loc) {
+    if (!fn_ || native_try_fn_ == fn_ || fn_->strict_noexcept)
+        fatal(loc, "--native-object: unsupported nested or noexcept try block");
+    Override enclosing(native_try_fn_, fn_);
+    Stmt* t = mk_stmt(StmtKind::Try, loc);
+    Type* vp = ptr(void_type);
+    Var* exception = new_temp(vp, loc);
+    t->expr = var_ref(exception, loc);
+    t->step = exc_cleanup();
+    {
+        Override boundary(exc_boundary_, live_.size());
+        Override active(try_fn_, fn_);
+        Override level(try_depth_, u32(depth()));
+        t->body = block();
+    }
+    if (!is_ident(S_catch)) fatal(peek().loc(), "expected 'catch'");
+    SrcLoc hl = next().loc();
+    expect(Tok::LParen);
+    push_scope();
+    Stmt* h = mk_stmt(StmtKind::Block, hl);
+    u32 name = 0;
+    u8 type = 255; // Catch-all. Other values are fundamental Itanium type codes.
+    Type* ty = nullptr;
+    Type* base = nullptr;
+    bool by_ref = false, constant = false;
+    if (!accept(Tok::Ellipsis)) {
+        DeclSpec ds = decl_spec();
+        ty = declarator(ds, &name, nullptr);
+        by_ref = ty->kind == TypeKind::Ref;
+        base = by_ref ? ty->base : ty;
+        constant = ds.is_const || ((ty->pcv | base->cv) & Type::cv_const);
+        base = Types::unqual(base);
+        if (ty->rref || !(base->is_integer() || base->is_float()) || base->is_enum || base->bitw
+            || base->size > 8 || mangle_plain(base).size() != 1)
+            fatal(hl, "--native-object: unsupported native catch type");
+        type = u8(mangle_plain(base)[0]);
+    }
+    expect(Tok::RParen);
+    h->expr = int_lit(type, int_type, hl);
+    Func* begin = internal_func(interner().intern("__cxa_begin_catch"), vp, {vp});
+    begin->extern_c = begin->strict_noexcept = true;
+    if (!native_end_catch_) {
+        native_end_catch_ = internal_func(interner().intern("__cxa_end_catch"), void_type, {});
+        native_end_catch_->extern_c = true;
+    }
+    Expr* payload = call(begin, {var_ref(exception, hl)}, hl);
+    if (name) {
+        Var* v = add_local(name, ty, hl);
+        if (constant) v->cv |= Var::obj_const;
+        Expr* obj = cast(payload, ptr(base));
+        Stmt* d = mk_stmt(StmtKind::Decl, hl);
+        d->var = v;
+        d->expr = by_ref ? bin(ExprKind::Assign, ty, var_node(v, ty, hl), obj)
+                         : assign(var_ref(v, hl), deref(obj, hl));
+        h->init = d;
+    } else h->init = expr_stmt(payload, hl);
+    Var* record = new_temp(int_type, hl);
+    record->cleanup = native_end_catch_;
+    live_.push_back({record, depth(), false, true});
+    h->body = close_scope_after(body_block(), hl);
+    t->list().push_back(h);
+    if (is_ident(S_catch)) fatal(peek().loc(), "--native-object: multiple native catch handlers are unsupported");
+    return t;
+}
+
 Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryParts* made) {
-    if (lex_options.native_object && !made && !in_runtime())
-        fatal(loc, "--native-object: try/catch requires a native exception handler");
+    if (lex_options.native_object && !made && !in_runtime()) {
+        if (prefix || rethrow) fatal(loc, "--native-object: function try blocks are unsupported");
+        return native_try_stmt(loc);
+    }
     init_exceptions();
     prog_.has_handlers = true;
     Stmt* t = mk_stmt(StmtKind::Try, loc);

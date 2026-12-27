@@ -1940,7 +1940,25 @@ class Lowerer {
         br(landing());
         set_block(cont);
     }
+    Stmt* native_try_ = nullptr;
+    Block* native_handler_ = nullptr;
     void try_stmt(Stmt* s) {
+        if (opts_.native_object && s->expr) {
+            Block* after = new_block();
+            native_try_ = s;
+            native_handler_ = new_block();
+            stmt(s->body);
+            br(after);
+            set_block(native_handler_);
+            native_handler_ = nullptr;
+            native_try_ = nullptr;
+            Stmt* h = s->clist()[0];
+            stmt(h->init);
+            stmt(h->body);
+            br(after);
+            set_block(after);
+            return;
+        }
         Block* handler = new_block();
         Block* after = new_block();
         landings_.push_back(handler);
@@ -3240,7 +3258,7 @@ class Lowerer {
                 }
                 c->block = cur_;
                 cur_->insts.push_back(c);
-                if (opts_.native_object && prog_.native_resume && e->b && e->b->kind != ExprKind::Int
+                if (opts_.native_object && prog_.native_resume && e->b && (native_try_ || e->b->kind != ExprKind::Int)
                     && !e->fn->runtime && (!e->fn->compiler_helper || e->fn->native_indirect)
                     && !e->fn->strict_noexcept && e->fn->method != S_dtor) {
                     if (callee->reg_ret || e->ty->is_aggregate())
@@ -3248,14 +3266,25 @@ class Lowerer {
                     // A second result carries the exception pointer on an
                     // exceptional edge and zero on the normal return edge.
                     Inst* pending = emit(Op::CallHi, Ty::I64, {c});
-                    pending->imm = 1;
+                    pending->imm = 1 + (native_try_ ? native_try_->clist()[0]->expr->ival : 0);
                     f_->has_call_hi = true;
                     Block* cleanup = new_block();
                     Block* cont = new_block();
                     cond_br(emit(Op::Ne, Ty::I32, {pending, iconst(0, Ty::I64)}), cleanup, cont);
                     set_block(cleanup);
                     value(e->b);
-                    emit(Op::Call, Ty::None, {pending})->callee = func_of(prog_.native_resume);
+                    Inst* exception = pending;
+                    if (native_try_) {
+                        // Bit zero tags a cleanup without a matching handler.
+                        exception = emit(Op::And, Ty::I64, {pending, iconst(-2, Ty::I64)});
+                        Var* slot = native_try_->expr->var;
+                        store(slot->ty, var_slot(slot), exception);
+                        Block* propagate = new_block();
+                        cond_br(emit(Op::Eq, Ty::I32, {exception, pending}), native_handler_, propagate);
+                        set_block(propagate);
+                        value(native_try_->step);
+                    }
+                    emit(Op::Call, Ty::None, {exception})->callee = func_of(prog_.native_resume);
                     emit(Op::Unreachable, Ty::None);
                     set_block(cont);
                 }

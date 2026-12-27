@@ -7626,9 +7626,20 @@ class FuncGen : public FuncAlloc<FuncGen> {
                         u32 end = u32(a_.here());
                         Reg pending = second_ret_reg(i, hi);
                         a_.mov_r_i32(pending, 0);
-                        if (pending != RAX) a_.byte(0xeb), a_.byte(3);
-                        out_.dbg->cleanups.push_back({call_start, end, u32(a_.here())});
+                        u8 type = u8(hi->imm - 1);
+                        bool skip = type || pending != RAX;
+                        if (skip) a_.byte(0xeb), a_.byte(0);
+                        u32 landing = u32(a_.here());
+                        out_.dbg->cleanups.push_back({call_start, end, landing, type});
+                        if (type) {
+                            // RDX holds the selector, zero for cleanup only.
+                            // The ABI guarantees an aligned _Unwind_Exception.
+                            a_.test_rr(RDX, RDX, true);
+                            a_.byte(0x75), a_.byte(4);
+                            a_.alu_ri(Alu::Or, RAX, 1, true);
+                        }
                         if (pending != RAX) a_.mov_rr(pending, RAX, true);
+                        if (skip) a_.code[landing - 1] = u8(a_.here() - landing);
                     }
                     // A SysV callee only defines the low byte(s). FTLC uses
                     // promoted integers internally, including in comparisons.

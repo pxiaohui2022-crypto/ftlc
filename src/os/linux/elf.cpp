@@ -407,7 +407,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
 // source-carrying -c format separate and reject code requiring a fixed address.
 void write_native_object(const char* path, LinkImage& img, const IR::Module& m) {
     enum : u16 { Text = 1, Rodata, Data, Bss, Tdata, Tbss, RelaText, RelaData, EhFrame, RelaEhFrame,
-                 ExceptTable, Symtab, Strtab, Stack, Init, RelaInit, Shstrtab };
+                 ExceptTable, RelaExcept, Symtab, Strtab, Stack, Init, RelaInit, Shstrtab };
     // Optional initializer sections come before the COMDAT groups.
     const u16 group_start = m.native_init ? Shstrtab : Init;
     enum : u32 { Abs64 = 1, Pc32 = 2, Plt32 = 4, GotPcRel = 9, TlsGD = 19 };
@@ -619,6 +619,13 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
     }
     for (auto [at, pos, table] : eh.refs)
         put(frame_rela, u64(at), (u64(table ? table_sym : text_sym) << 32) | Pc32, i64(pos));
+    String except_rela;
+    for (auto [at, type] : eh.types) {
+        String rtti = String("_ZTI") + char(type);
+        auto [it, fresh] = external.try_emplace(rtti, 0);
+        if (fresh) it->second = symbol(rtti, 0x11, 0, 0);
+        put(except_rela, u64(at), (u64(it->second) << 32) | GotPcRel, i64{0});
+    }
     String out("\x7f" "ELF\x02\x01\x01", 7);
     out.resize(16, '\0');
     if (!tls_groups.empty()) out[7] = 3; // ELFOSABI_GNU
@@ -646,6 +653,7 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
     section(".eh_frame", frame, 1, 2, 8);
     section(".rela.eh_frame", frame_rela, 4, 0x40, 8, Symtab, EhFrame, 24);
     section(".gcc_except_table", eh.table, 1, 2, 1);
+    section(".rela.gcc_except_table", except_rela, 4, 0x40, 8, Symtab, ExceptTable, 24);
     section(".symtab", syms, 2, 0, 8, Strtab, first_global, 24);
     section(".strtab", names, 3, 0, 1);
     section(".note.GNU-stack", "", 1, 0, 1);

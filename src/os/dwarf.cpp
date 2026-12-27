@@ -119,26 +119,51 @@ String frame_section(const LinkImage& img, u64 text, NativeEh* eh = nullptr) {
                 out += '\x04';
                 if (!d.cleanups.empty()) {
                     eh->refs.push_back({u32(out.size()), u32(eh->table.size()), true});
-                    String sites;
-                    auto site = [&](u32 start_pc, u32 end_pc, u32 pad) {
+                    String sites, actions;
+                    Vec<u8> types;
+                    auto site = [&](u32 start_pc, u32 end_pc, u32 pad, u8 type) {
                         if (end_pc == start_pc) return;
                         put_le<u32>(sites, start_pc - d.start);
                         put_le<u32>(sites, end_pc - start_pc);
                         put_le<u32>(sites, pad);
-                        sites += '\0'; // Cleanup only, no type filter.
+                        if (!type) sites += '\0';
+                        else {
+                            usize n = 0;
+                            while (n < types.size() && types[n] != type) ++n;
+                            if (n == types.size()) {
+                                types.push_back(type);
+                                put_sleb(actions, i64(n + 1));
+                                actions += '\x01'; // Follow a miss with a cleanup record.
+                                actions += '\0';
+                                actions += '\0';
+                            }
+                            put_uleb(sites, n * 4 + 1);
+                        }
                     };
                     u32 last = d.start;
                     for (auto p : d.cleanups) {
                         if (p.start < last || p.start >= p.end || p.landing >= d.end)
                             fatal("invalid native cleanup site");
-                        site(last, p.start, 0);
-                        site(p.start, p.end, p.landing - d.start);
+                        site(last, p.start, 0, 0);
+                        site(p.start, p.end, p.landing - d.start, p.type);
                         last = p.end;
                     }
-                    site(last, d.end, 0);
-                    eh->table += "\xff\xff\x03"; // Omitted LPStart/type table, udata4 call sites.
-                    put_uleb(eh->table, sites.size());
-                    eh->table += sites;
+                    site(last, d.end, 0, 0);
+                    String body(1, '\x03'); // udata4 call sites.
+                    put_uleb(body, sites.size());
+                    body += sites;
+                    body += actions;
+                    eh->table += '\xff'; // Omitted LPStart.
+                    if (types.empty()) eh->table += '\xff';
+                    else {
+                        eh->table += '\x9b'; // Indirect signed PC-relative type pointers.
+                        put_uleb(eh->table, body.size() + 4 * types.size());
+                    }
+                    eh->table += body;
+                    for (usize k = types.size(); k; --k) {
+                        if (types[k - 1] != 255) eh->types.push_back({u32(eh->table.size()), types[k - 1]});
+                        put_le<u32>(eh->table, 0);
+                    }
                 }
                 put_le<u32>(out, 0);
             }

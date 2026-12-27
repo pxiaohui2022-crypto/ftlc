@@ -113,7 +113,7 @@ struct CfiRow {
     u8 saved;
 };
 struct FuncDebug {
-    struct Cleanup { u32 start, end, landing; };
+    struct Cleanup { u32 start, end, landing; u8 type = 0; };
     Vec<Cleanup> cleanups;
     IR::Function* func = nullptr;
     u32 start = 0, entry = 0, end = 0;
@@ -158,6 +158,7 @@ Vec<Pair<const char*, String>> dwarf_sections(
 struct NativeEh {
     struct Ref { u32 at, offset; bool table; };
     Vec<Ref> refs;
+    Vec<Pair<u32, u8>> types;
     String table;
     u32 personality = 0;
 };

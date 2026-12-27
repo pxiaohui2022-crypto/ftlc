@@ -1379,6 +1379,8 @@ Stmt* Parser::destroy_live(const LiveObj& o) {
         return s;
     }
     if (!o.cleanup) return destroy_var(o.v);
+    if (native_end_catch_ && o.v->cleanup == native_end_catch_)
+        return expr_stmt(call(native_end_catch_, {}, o.v->loc), o.v->loc);
     if (!vla_types_.contains(o.v))
         return expr_stmt(call(o.v->cleanup, {addr_of(var_ref(o.v, o.v->loc))}, o.v->loc), o.v->loc);
     Expr* c = nullptr;
