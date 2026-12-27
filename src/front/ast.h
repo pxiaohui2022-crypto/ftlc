@@ -814,6 +814,7 @@ struct Program {
     UnorderedMap<const Func*, String> native_cxx_names;
     UnorderedMap<const Func*, String> native_cxx_base_names;
     UnorderedMap<const Var*, String> native_data;
+    Func* native_resume = nullptr;
 
     Var* exc_active = nullptr;
     Var* exc_parked = nullptr;

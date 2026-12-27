@@ -113,6 +113,8 @@ struct CfiRow {
     u8 saved;
 };
 struct FuncDebug {
+    struct Cleanup { u32 start, end, landing; };
+    Vec<Cleanup> cleanups;
     IR::Function* func = nullptr;
     u32 start = 0, entry = 0, end = 0;
     bool has_cfi = false;

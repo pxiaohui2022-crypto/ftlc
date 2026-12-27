@@ -204,6 +204,7 @@ struct Image {
             d.end = u32(base + fc.a.code.size());
             for (auto& l : d.lines) l.first += u32(base);
             for (CfiRow& r : d.cfi) r.at += u32(base);
+            for (auto& p : d.cleanups) p.start += u32(base), p.end += u32(base), p.landing += u32(base);
             link.funcs.push_back(std::move(d));
         }
     }
@@ -2479,7 +2480,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         return is_fp(second->ty) ? (fp ? XMM1 : XMM0) : fp ? RAX : RDX;
     }
     Inst* call_hi(Inst* c) const {
-        if (!c->callee || !c->callee->reg_ret) return nullptr;
+        if (!c->callee || (!native_object_ && !c->callee->reg_ret)) return nullptr;
         for (Inst* u : uses_[c->id])
             if (u->op == Op::CallHi) return u;
         return nullptr;
@@ -3500,6 +3501,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
             for (auto& l : out_.dbg->lines) l.first = u32(map(l.first));
             cursor = 0;
             for (CfiRow& r : out_.dbg->cfi) r.at = u32(map(r.at));
+            for (auto& p : out_.dbg->cleanups)
+                p.start = u32(map(p.start)), p.end = u32(map(p.end)), p.landing = u32(map(p.landing));
             cursor = 0;
         }
         for (SymReloc& r : out_.abs) {
@@ -7614,8 +7617,19 @@ class FuncGen : public FuncAlloc<FuncGen> {
                         a_.u32le(0);
                         a_.byte(0x66), a_.byte(0x66), a_.byte(0x48);
                     }
+                    u32 call_start = u32(a_.here());
                     if (indirect) a_.rr({0xFF}, 2, RAX, false);
                     else out_.calls.push_back({a_.call(), i->callee});
+                    if (i->callee->native_cleanup)
+                        out_.dbg->cleanups.push_back({call_start, u32(a_.here()), u32(a_.here())});
+                    if (Inst* hi = native_object_ && f_.has_call_hi ? call_hi(i) : nullptr; hi && hi->imm) {
+                        u32 end = u32(a_.here());
+                        Reg pending = second_ret_reg(i, hi);
+                        a_.mov_r_i32(pending, 0);
+                        if (pending != RAX) a_.byte(0xeb), a_.byte(3);
+                        out_.dbg->cleanups.push_back({call_start, end, u32(a_.here())});
+                        if (pending != RAX) a_.mov_rr(pending, RAX, true);
+                    }
                     // A SysV callee only defines the low byte(s). FTLC uses
                     // promoted integers internally, including in comparisons.
                     switch (i->callee->native_return_bytes) {

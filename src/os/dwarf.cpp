@@ -85,22 +85,17 @@ String line_program(const LinkImage& img, u64 text, Files& files) {
 
 String frame_section(const LinkImage& img, u64 text, NativeEh* eh = nullptr) {
     String out;
-    Vec<u32> pads;
-    if (eh)
-        for (const Reloc& r : img.relocs)
-            if (r.kind == RelocKind::CallRel32 && r.func->native_cleanup) pads.push_back(r.at + 4);
-    std::sort(pads.begin(), pads.end());
-    usize next_pad = 0;
+    bool cleanup = eh && any_of(img.funcs, [](const FuncDebug& d) { return !d.cleanups.empty(); });
     constexpr u8 dw_rsp = 7, dw_ra = 16;
     put_le<u32>(out, 0);
     put_le<u32>(out, eh ? 0 : 0xffffffff);
     out += '\x01';
-    if (eh) out += pads.empty() ? "zR" : "zPLR";
+    if (eh) out += cleanup ? "zPLR" : "zR";
     out += '\0';
     put_uleb(out, 1);
     put_sleb(out, -8);
     out += char(dw_ra);
-    if (eh && !pads.empty()) {
+    if (cleanup) {
         out += "\x07\x9b"; // Indirect PC-relative personality pointer.
         eh->personality = u32(out.size());
         put_le<u32>(out, 0);
@@ -119,10 +114,10 @@ String frame_section(const LinkImage& img, u64 text, NativeEh* eh = nullptr) {
             eh->refs.push_back({u32(out.size()), d.start, false});
             put_le<u32>(out, 0);
             put_le<u32>(out, d.end - d.start);
-            if (pads.empty()) out += '\0';
+            if (!cleanup) out += '\0';
             else {
                 out += '\x04';
-                if (next_pad < pads.size() && pads[next_pad] < d.end) {
+                if (!d.cleanups.empty()) {
                     eh->refs.push_back({u32(out.size()), u32(eh->table.size()), true});
                     String sites;
                     auto site = [&](u32 start_pc, u32 end_pc, u32 pad) {
@@ -133,12 +128,12 @@ String frame_section(const LinkImage& img, u64 text, NativeEh* eh = nullptr) {
                         sites += '\0'; // Cleanup only, no type filter.
                     };
                     u32 last = d.start;
-                    while (next_pad < pads.size() && pads[next_pad] < d.end) {
-                        u32 pad = pads[next_pad++];
-                        if (pad < last + 5 || img.code[pad - 5] != 0xe8) fatal("invalid native cleanup site");
-                        site(last, pad - 5, 0);
-                        site(pad - 5, pad, pad - d.start);
-                        last = pad;
+                    for (auto p : d.cleanups) {
+                        if (p.start < last || p.start >= p.end || p.landing >= d.end)
+                            fatal("invalid native cleanup site");
+                        site(last, p.start, 0);
+                        site(p.start, p.end, p.landing - d.start);
+                        last = p.end;
                     }
                     site(last, d.end, 0);
                     eh->table += "\xff\xff\x03"; // Omitted LPStart/type table, udata4 call sites.

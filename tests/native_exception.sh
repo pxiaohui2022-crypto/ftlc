@@ -75,6 +75,69 @@ for opt in -O0 -O3; do
     "$host" -std=c++20 main.cpp "$opt" -L. -ltrace '-Wl,-rpath,$ORIGIN' -o trace
     ./trace
 done
+# Unwind from host and FTLC callees through live local objects.
+cat > varied.cpp <<'EOF'
+extern "C" void log_cleanup(int);
+struct A { int id; ~A(){ log_cleanup(id); } };
+void host_void(int);
+double host_float(int);
+long host_stack(long,long,long,long,long,long,long,long);
+int local_throw(int n) { A a{2}; if (n<0) throw n; return n; }
+int local(int n) { A b{1}; return local_throw(n)+1; }
+void v(int n) { A b{1}; host_void(n); }
+double d(int n) { A b{1}; return host_float(n)+1.; }
+long s(int n) { A b{1}; return 1+host_stack(1,2,3,4,5,6,7,n); }
+int cb(int(*f)(int),int n) { A b{1}; return 1+f(n); }
+int nested(int n) { A b{1}; if(n<0) throw local_throw(n); return 42; }
+EOF
+cat > variedmain.cpp <<'EOF'
+#include <exception>
+int local(int),cb(int(*)(int),int),nested(int);
+long s(int);
+void v(int);
+double d(int);
+int trace;
+extern "C" void log_cleanup(int x) { trace=trace*10+x+4*std::uncaught_exceptions(); }
+void host_void(int n){if(n<0) throw n;}
+double host_float(int n){host_void(n);return 17.5;}
+long host_stack(long a,long b,long c,long d,long e,long f,long g,long h){host_void(int(h));return a+b+c+d+e+f+g+h;}
+int host_int(int n){host_void(n);return n;}
+int indirect(int n){return cb(host_int,n);}
+int main(){
+ trace=0;
+ if(local(1)!=2 || trace!=21)return 1;
+ trace=0;
+ if(d(1)!=18.5 || trace!=1)return 2;
+ trace=0;
+ if(s(1)!=30||trace!=1)return 3;
+ trace=0;
+ v(2);
+ if(trace!=1)return 4;
+ trace=0;
+ if(indirect(1)!=2||trace!=1)return 5;
+ for(int i=0;i<6;++i){
+   trace=0;
+   try{
+      if(i==0)local(-7);
+      if(i==1)d(-7);
+      if(i==2)s(-7);
+      if(i==3)v(-7);
+      if(i==4)indirect(-7);
+      if(i==5)nested(-7);
+      return 100+i;
+   }catch(int x){
+      if(x!=-7||trace!=((i==0||i==5)?65:5))return 10+i;
+   }
+ }
+}
+EOF
+
+for opt in -O0 -O3; do
+    "$c" --native-link -fnative-cxx "$opt" -c varied.cpp -o varied.o
+    "$host" -shared -Wl,-z,text,--fatal-warnings varied.o -o libvaried.so
+    "$host" -std=c++20 variedmain.cpp "$opt" -L. -lvaried '-Wl,-rpath,$ORIGIN' -o varied
+    ./varied
+done
 for body in 'throw;' 'struct S { int x; }; throw S{4};' 'try {throw 1;} catch(int) {}'; do
     echo "void bad() { $body }" >bad.cpp
     if "$c" --native-link -fnative-cxx -c bad.cpp -o bad.o 2>err; then exit 1; fi

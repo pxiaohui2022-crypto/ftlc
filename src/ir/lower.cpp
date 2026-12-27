@@ -3240,6 +3240,25 @@ class Lowerer {
                 }
                 c->block = cur_;
                 cur_->insts.push_back(c);
+                if (opts_.native_object && prog_.native_resume && e->b && e->b->kind != ExprKind::Int
+                    && !e->fn->runtime && (!e->fn->compiler_helper || e->fn->native_indirect)
+                    && !e->fn->strict_noexcept && e->fn->method != S_dtor) {
+                    if (callee->reg_ret || e->ty->is_aggregate())
+                        fatal(e->loc, "--native-object: aggregate return with exception cleanup is unsupported");
+                    // A second result carries the exception pointer on an
+                    // exceptional edge and zero on the normal return edge.
+                    Inst* pending = emit(Op::CallHi, Ty::I64, {c});
+                    pending->imm = 1;
+                    f_->has_call_hi = true;
+                    Block* cleanup = new_block();
+                    Block* cont = new_block();
+                    cond_br(emit(Op::Ne, Ty::I32, {pending, iconst(0, Ty::I64)}), cleanup, cont);
+                    set_block(cleanup);
+                    value(e->b);
+                    emit(Op::Call, Ty::None, {pending})->callee = func_of(prog_.native_resume);
+                    emit(Op::Unreachable, Ty::None);
+                    set_block(cont);
+                }
                 if (sj_slot) {
                     Inst* top = emit(Op::Load, Ty::I64, {sj_slot});
                     top->mem = Ty::I64;

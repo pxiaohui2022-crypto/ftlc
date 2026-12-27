@@ -241,6 +241,21 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
     if (exc_active_ && fn_ && !no_exc_check_ && !(f->strict_noexcept && !f->nx_defer && !has_coro_)
         && !(decltype_depth_ && no_odr_use_fn_ == fn_))
         e->b = exc_cleanup();
+    if (lex_options.native_object && cxx() && fn_ && !no_exc_check_ && !in_runtime() && !unevaluated()
+        && !f->runtime && (!f->compiler_helper || f->native_indirect) && !f->strict_noexcept
+        && f->method != S_dtor && live_.size() > exc_boundary_) {
+        if (!e->b) e->b = exc_cleanup();
+        if (e->b->kind != ExprKind::Int) {
+            if (!prog_.native_resume) {
+                Func* resume = internal_func(interner().intern("_Unwind_Resume"), void_type, {ptr(void_type)});
+                resume->extern_c = true;
+                resume->attrs |= FnAttr::NoReturn;
+                prog_.native_resume = resume;
+            }
+            fn_->attrs |= FnAttr::NoInline;
+            f->attrs |= FnAttr::NoInline;
+        }
+    }
     const auto& ps = f->ty->params;
     bool user = !f->runtime && !f->cls && f->loc.line && !args.empty() && !library_instance(f);
     for (usize i = 0; f->runtime && cxx() && i < args.size() && i < ps.size(); ++i)
