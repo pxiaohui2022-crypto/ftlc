@@ -247,7 +247,9 @@ Linux x86-64 native objects use the GNU unwinder. A single handler can
 catch supported scalar types, standard exception references or `...`.
 Rethrow with `throw;`. A caught standard exception is opaque and supports
 direct `what()` calls. Direct throws support fundamental types and selected
-`<stdexcept>` types constructed from narrow literals or character pointers.
+`<stdexcept>` types constructed from narrow literals, character pointers or
+supported GNU string expressions with `-fgnu-string-abi`. The latter require
+the x86-64 libstdc++ C++11 string ABI. See `tests/native_std_message.sh`.
 Use `tests/native_exception.sh`, `tests/native_std_catch.sh`,
 `tests/native_container_unwind.sh` and `tests/native_partial_construction.sh`
 to check mixed-language unwind and destruction.

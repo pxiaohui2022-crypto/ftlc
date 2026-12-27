@@ -161,37 +161,46 @@ Expr* Parser::throw_expr(SrcLoc loc) {
         // A direct construction of a standard diagnostic from a narrow
         // string uses libstdc++'s own exception object, RTTI and destructor.
         // Never copy the standalone prelude's error or string layout.
-        String helper;
+        String diagnostic;
+        Tok close = Tok::RParen;
         usize id = 0;
         int q = qual_chain(0, &id);
         if (q == qual_std && peek(id).kind == Tok::Ident &&
-            (peek(id+1).kind == Tok::LParen || peek(id+1).kind == Tok::LBrace)
-            && (peek(id+2).kind == Tok::StrLit || peek(id+2).kind == Tok::Ident)
-            && peek(id+3).kind == (peek(id+1).kind == Tok::LParen ? Tok::RParen : Tok::RBrace)) {
+            (peek(id+1).kind == Tok::LParen || peek(id+1).kind == Tok::LBrace)) {
             const Entry* entry = lookup_q(q, peek(id).sym);
             Type* type = entry && entry->rt && entry->kind == EntryKind::Type ? static_cast<Type*>(entry->p) : nullptr;
             if (type && type->is_class() && type->sd && !type->sd->user_class) {
                 StringView name = interner().name(type->sd->name);
                 if (name != "exception" && contains(native_std_exceptions, name)) {
-                    String fn = "__throw_" + String(name);
-                    helper = "_ZSt" + std::to_string(fn.size()) + fn + "PKc";
+                    diagnostic = String(name);
+                    if (peek(id+1).kind == Tok::LBrace) close = Tok::RBrace;
                     pos_ += id + 2;
                 }
             }
         }
+        Override message(native_message_fn_, diagnostic.empty() ? nullptr : fn_);
         Expr* e = assignment();
-        if (!helper.empty()) {
-            next(); // End of the checked single-argument constructor.
-            e = rvalue(e);
-            if (!e->ty->is_ptr() || e->ty->base != char_type || (e->ty->pcv & Type::cv_volatile))
-                fatal(loc, "--native-object: standard exception requires a narrow character message");
+        String helper;
+        bool gnu = false;
+        if (!diagnostic.empty()) {
+            expect(close);
+            gnu = lex_options.gnu_string_abi && e->ty->is_struct() && e->ty->sd && e->ty->sd->gnu_string && !obj_vol(e);
+            if (!gnu) {
+                e = rvalue(e);
+                if (!e->ty->is_ptr() || e->ty->base != char_type || (e->ty->pcv & Type::cv_volatile))
+                    fatal(loc, "--native-object: standard exception requires a narrow character message or GNU string");
+                String fn = "__throw_" + diagnostic;
+                helper = "_ZSt" + std::to_string(fn.size()) + fn + "PKc";
+            }
         }
         Type* t = Types::unqual(e->ty);
-        if (helper.empty() && (!(t->is_integer() || t->is_float()) || t->is_enum || t->bitw || t->size > 8))
+        if (diagnostic.empty() && (!(t->is_integer() || t->is_float()) || t->is_enum || t->bitw || t->size > 8))
             fatal(loc, "--native-object: unsupported exception type");
-        if (!temps_.empty()) fatal(loc, "--native-object: unsupported exception temporary");
+        for (Var* v : temps_)
+            if (!gnu || !v->ty->is_struct() || !v->ty->sd || !v->ty->sd->gnu_string)
+                fatal(loc, "--native-object: unsupported exception temporary");
         bool handled = fn_ && try_fn_ == fn_;
-        Expr* cleanup = !handled && live_.size() > exc_boundary_ ? exc_cleanup() : nullptr;
+        Expr* cleanup = !gnu && !handled && live_.size() > exc_boundary_ ? exc_cleanup() : nullptr;
         Type* vp = ptr(void_type);
         auto unwind = [&](Expr* seq, Expr* transfer) {
             if (!cleanup) return comma(seq, transfer);
@@ -214,14 +223,37 @@ Expr* Parser::throw_expr(SrcLoc loc) {
         Func* alloc = internal_func(interner().intern("__cxa_allocate_exception"), vp, {ulong_type});
         Func* raise = internal_func(interner().intern("__cxa_throw"), cleanup ? vp : void_type, {vp, vp, vp});
         raise->native_cleanup = cleanup != nullptr;
-        if (handled) raise->compiler_helper = false;
+        if (handled || gnu) raise->compiler_helper = false;
         alloc->extern_c = raise->extern_c = true;
-        String rtti = "_ZTI" + mangle_plain(t);
+        String abi = gnu ? "St" + std::to_string(diagnostic.size()) + diagnostic : mangle_plain(t);
+        String rtti = "_ZTI" + abi;
         Var*& info = native_rtti_[interner().intern(rtti)];
         if (!info) {
             info = new_global(rtti, char_type);
             info->undefined = true;
             prog_.native_data.emplace(info, rtti);
+        }
+        if (gnu) {
+            // In the x86-64 libstdc++ ABI each supported diagnostic is
+            // two words (vptr and message). Only the host accesses them.
+            // Evaluate the message once, before allocating the exception.
+            Var* msg = new_temp(vp, loc);
+            Var* p = new_temp(vp, loc);
+            Expr* seq = assign(var_ref(msg, loc), cast(addr_of(e), vp));
+            seq = comma(seq, assign(var_ref(p, loc), call(alloc, {int_lit(16, ulong_type)}, loc)));
+            Func* ctor = internal_func(interner().intern("_ZN" + abi + "C1ERK" + mangle_plain(t)), void_type, {vp, vp});
+            Func* dtor = internal_func(interner().intern("_ZN" + abi + "D1Ev"), void_type, {vp});
+            Func* release = internal_func(interner().intern("__cxa_free_exception"), void_type, {vp});
+            ctor->extern_c = dtor->extern_c = release->extern_c = true;
+            ctor->compiler_helper = false;
+            Expr* init = call(ctor, {var_ref(p, loc), var_ref(msg, loc)}, loc);
+            // Constructor failure leaves raw exception storage to free.
+            // After __cxa_throw the runtime owns the object and destructor.
+            init->b = comma(call(release, {var_ref(p, loc)}, loc), init->b);
+            enable_native_cleanup(ctor);
+            seq = comma(seq, init);
+            return comma(seq, call(raise, {var_ref(p, loc), cast(addr_of(var_ref(info, loc)), vp),
+                                          cast(func_address(dtor, loc), vp)}, loc));
         }
         // Evaluate the operand first so a nested throw cannot leak the allocation.
         Var* value = new_temp(t, loc);

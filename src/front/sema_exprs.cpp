@@ -252,11 +252,12 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
     if (exc_active_ && fn_ && !no_exc_check_ && !(f->strict_noexcept && !f->nx_defer && !has_coro_)
         && !(decltype_depth_ && no_odr_use_fn_ == fn_))
         e->b = exc_cleanup();
+    bool message_temps = native_message_fn_ && fn_ == native_message_fn_ && !temps_.empty();
     if (native_unwind_context() && cxx() && !no_exc_check_ && !unevaluated()
-        && f->method != S_dtor && (live_.size() > exc_boundary_ || try_fn_ == fn_)
+        && f->method != S_dtor && (live_.size() > exc_boundary_ || try_fn_ == fn_ || message_temps)
         && native_throwing_call(f)) {
         if (!e->b) e->b = exc_cleanup();
-        if (e->b->kind != ExprKind::Int || try_fn_ == fn_) enable_native_cleanup(f);
+        if (e->b->kind != ExprKind::Int || try_fn_ == fn_ || message_temps) enable_native_cleanup(f);
     }
     const auto& ps = f->ty->params;
     bool user = !f->runtime && !f->cls && f->loc.line && !args.empty() && !library_instance(f);

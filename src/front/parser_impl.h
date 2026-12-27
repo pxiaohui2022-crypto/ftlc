@@ -3115,6 +3115,7 @@ class Parser {
     UnorderedMap<u32, Var*> native_rtti_;
     Func* native_end_catch_ = nullptr;
     Func* native_try_fn_ = nullptr;
+    Func* native_message_fn_ = nullptr;
     Var* native_std_caught_ = nullptr;
     Expr* native_std_what(Var* v, SrcLoc loc);
     Stmt* native_try_stmt(SrcLoc loc);
