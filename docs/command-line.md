@@ -107,18 +107,23 @@ or shared library load. Destructors register with the host's `atexit` on success
 construction and run in reverse order on normal termination or glibc library unload.
 Initializers and destructors must use supported native calls. GNU constructor
 and destructor attributes, custom priorities and dynamic initialization of
-inline variables, static data members, variable
-templates and named module variables are unsupported.
+global-module inline variables, global-module static data members and variable templates are unsupported.
 Run `sh tests/native_init.sh ./build/stage1` for examples.
 
 Native objects support C `_Thread_local` and C++ `thread_local` variables with zero or
 constant initializers that need no address relocations. The x86-64 Linux backend
 uses ELF general-dynamic TLS so shared libraries can also be loaded with `dlopen`.
-Use matching declarations in every translation unit. For C++ imports, declare
-`extern constinit thread_local int counter;` (C++20 or later). This excludes
-variables that need a dynamic initialization thunk. Namespace-scope TLS destructors,
-inline variables, static data members and variable templates are unsupported. Run
-`sh tests/native_tls.sh ./build/stage1` for examples.
+Use matching declarations in every translation unit. C++ namespace-scope
+objects can use dynamic initialization when the compiler can verify that
+initialization does not throw. The GNU `_ZTH` symbols for a translation unit
+share one guarded function. Imported variables use the equivalent of an
+inlined `_ZTW` wrapper, checking for an optional initializer before TLS access.
+`extern constinit thread_local int counter;` (C++20 or later) omits this check.
+Objects with nontrivial destructors still need per-thread registration.
+Function-local TLS initialization retries after an exception. Namespace-scope
+inline TLS variables, TLS references, static data members and variable templates
+are unsupported. Run `sh tests/native_tls.sh ./build/stage1` and
+`CXX=g++-16 sh tests/native_dynamic_tls.sh ./build/stage1` for examples.
 
 On glibc, function-local `thread_local` objects in supported non-template C++
 inline functions share one instance per thread across translation units and
@@ -231,8 +236,17 @@ Dynamic-extent `std::span<T>` of supported arithmetic types (including
 `const T`) uses the x86-64 libstdc++ pointer-then-count layout. Keep the
 backing storage alive while a caller or callee uses the span. Fixed extents
 and other span layouts are outside this subset.
-Keep other templates, member pointers, variadic functions and host
+Keep other templates, member pointers, variadic definitions and host
 polymorphic objects off this boundary. This is a subset of the Itanium ABI.
+
+Native x86-64 Linux callers support direct calls to external C variadic
+functions with scalar arguments. The compiler converts the named parameters
+and applies default promotions to the remaining arguments, including
+`float` to `double`. It passes the count of vector argument registers
+in `%al`. This includes host `printf`, `sprintf` and `snprintf`. Variadic
+definitions, passing a `va_list` across the boundary, indirect calls to
+variadic functions and aggregate variadic arguments remain unsupported.
+See `tests/native_variadic.sh`.
 
 In native C++ mode, supported dynamically initialized function statics
 use the host C++ guard routines. Non-template inline C++ functions can
@@ -269,15 +283,54 @@ the host's `std::terminate`. Link prebuilt contract objects with the host C++
 driver or supply `-lstdc++`. Custom contract violation handlers and predicates
 requiring exception handling are unsupported.
 
-### Experimental C++ OpenMP subset
+### Experimental C and C++ OpenMP subset
 
-Pass `--native-link -fopenmp` or `--native-object -fopenmp` in this order. The native
-driver links libgomp unless you explicitly select `-liomp5` or `-lomp`. Choose exactly
-one runtime implementing the GOMP calls. The compiler emits local worker addresses
-and calls the runtime directly. The source is compiled by FTLC. Supply the search path
-for your installation's omp.h if you include it. This subset defines
-`__FTLC_OPENMP_SUBSET__`, not a full OpenMP version in `_OPENMP`. Check any source
-guards that depend on `_OPENMP` before using it.
+On x86-64 Linux, `-fopenmp` selects native objects, with the native C++ ABI
+for C++ sources. For example, compile and link in one command or two steps.
+
+```sh
+ftlc -O3 -fopenmp main.cpp kernel.cpp -o app
+ftlc -O3 -fopenmp -c main.cpp kernel.cpp
+ftlc -fopenmp main.o kernel.o -o app
+```
+
+FTLC compiles each source. The system `cc` links the objects with libgomp
+and `-pthread`. Use exactly one GOMP-compatible runtime. Explicit `-lomp` or
+`-liomp5` selects that runtime instead. For an alternative runtime, supply
+its matching header with `-I` or `-isystem`. If the requested `omp.h` is absent
+from user include paths, FTLC queries the host compiler for its location.
+This keeps the runtime's actual lock layout, declarations and calling convention.
+C sources keep C name lookup, conversions and type rules. The C frontend shares
+the parallel, worksharing and SIMD loop lowering with C++. The current C subset
+supports integer and pointer loops, affine non-rectangular nests, scalar
+reductions, firstprivate and lastprivate, sections, single, critical, ordered,
+master and barriers. Task and taskloop use native libgomp packets, including
+dependencies, task reductions and detach events. Use fixed-size, trivially
+copyable task captures. See `tests/native_omp_c.sh` and `tests/native_omp_c_tasks.sh`
+for mixed GCC links, CMake, data sharing and host OpenMP runtime checks.
+
+Native C variable-length arrays use the host heap and release storage on scope
+exit. Explicit parallel private, firstprivate and lastprivate arrays retain
+the declaring scope's evaluated extents. Variable-size task packets and
+implicit private VLA captures are unsupported. A nonpositive extent, size
+overflow or failed allocation terminates the process. See `tests/native_omp_vla.sh`.
+
+The explicit `--native-link` and `--native-object` modes still work in either
+option order. Pass `-fnative-cxx` with those explicit modes for C++ exports.
+`-fno-openmp` disables parallel directives and automatic runtime linking.
+The last of `-fopenmp` and `-fno-openmp` takes precedence. In isolation
+`-fopenmp-simd` enables only the SIMD constituent and adds no OpenMP runtime.
+
+`-fopenmp` defines `__FTLC_OPENMP_SUBSET__=1`, `_REENTRANT=1` and, by default,
+`_OPENMP=200203` for conditional compilation. This conservative compatibility
+value does not certify full support for the corresponding specification.
+Use `-fopenmp-version=199810` for older feature guards or
+`-fopenmp-version=0` to leave `_OPENMP` undefined. Use `-E -dM` to inspect
+these macros. Both `#pragma omp` and `_Pragma("omp ...")` expand clause macros.
+C++ also accepts `[[omp::directive(...)]]` for supported directives and
+`[[omp::sequence(...)]]` for a parallel region containing a worksharing loop.
+See `tests/native_omp_driver.sh` for split linking, CMake detection, common
+runtime queries and synchronization through ordinary and nested locks.
 
 ```cpp
 int main() {
@@ -318,9 +371,10 @@ type. See `tests/native_math.sh` for examples and special-value checks.
 ## Named module dependency scans
 
 `ftlc -std=c++26 -E -fmodules -fdeps-format=p1689r5 -fdeps-file=unit.json -fdeps-target=unit.o unit.cppm -o unit.ii`
-reports named module interfaces, partitions and imports from the preprocessed
-input. Use one input per scan. This does not build or load module interfaces,
-resolve header units or enable compilation of named modules.
+reports module interfaces, partitions and imports from the preprocessed input.
+Use one input per scan. Named module providers need not exist yet. Build
+imported header units first because their macros can select named imports
+inside conditional directives. Scans never publish module interfaces.
 
 ## Compiling named modules
 
@@ -350,14 +404,94 @@ dependency file lists the interfaces read during compilation.
 
 The experimental subset includes primary interfaces, partitions, implementation
 units and re-exports. It merges visible namespace overloads and preserves
-global fragment ownership when replaying imported declarations. Rebuild
-older interfaces before use. Arbitrary cross-module ODR checks, module
-dynamic initialization, full two-phase lookup and the GCC module mapper
+global fragment ownership when replaying imported declarations.
+Each interface and partition owns a GCC-compatible `_ZGI` initializer. It
+initializes imported units before its own namespace-scope objects, at most
+once per loaded definition. Non-partition implementation units implicitly
+import the primary interface. Link the object for every dependency, including
+those imported only for initialization. Run
+`CXX=g++-16 sh tests/native_module_init.sh ./ftlc` to check mixed objects,
+initialization and shared library unload. Named-module inline variables use
+GNU unique COMDAT storage and dynamic guards. Each object's data and address
+relocations belong to one group. Run
+`CXX=g++-16 sh tests/native_module_reloc.sh ./ftlc` for pointer, reference
+and callback examples. Incompatible container layouts remain unsupported. Imported
+ordinary function definitions retain their definition status for diagnostics
+without exposing their bodies. Run
+`CXX=g++-16 sh tests/native_module_ownership.sh ./ftlc` for examples.
+Named-module non-template classes can define static data members inline or
+in a separate unit of the same module. The owning class supplies the module
+component of the ELF name. Run
+`CXX=g++-16 sh tests/native_module_statics.sh ./ftlc` for mixed definitions.
+Variable templates and static members of class templates with type and
+integral arguments can be instantiated in both the interface and its
+importers. Each specialization shares storage and one initialization guard.
+Run `CXX=g++-16 sh tests/native_module_templates.sh ./ftlc` to check both
+link orders, including a specialization used only in the importer.
+Function templates and members of class templates also share ordinary and
+thread-local statics for supported dependent signatures. Run
+`CXX=g++-16 sh tests/native_module_local.sh ./ftlc` for concurrent first use
+and thread teardown across module boundaries.
+Run `CXX=g++-16 sh tests/native_module_template_odr.sh ./ftlc` to check
+template redeclarations, overloads and per-unit internal linkage.
+Non-inline explicit variable and function specializations are defined by
+their owning object. Run `CXX=g++-16 sh tests/native_module_specializations.sh ./ftlc`
+for examples of shared state and initialization in mixed object files.
+Rebuild older interfaces before use. Arbitrary cross-module ODR checks,
+full two-phase lookup and interactive mapper protocols
 are outside this subset. Run `sh tests/native_modules.sh ./ftlc g++-16`,
 `CXX=g++-16 sh tests/native_modules_abi.sh ./ftlc` and
 `sh tests/native_module_cache.sh ./ftlc` for independent examples.
 
-### User header units
+### CMake and module mapping
+
+For a C++ project with a `CXX_MODULES` file set, CMake 3.28 or later and
+Ninja, configure with the supplied toolchain. The toolchain enables
+`-fmodules`, uses FTLC for both scanning and compilation, and selects
+CMake's GCC-format file mapper.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=/absolute/path/to/ftlc \
+    -DCMAKE_TOOLCHAIN_FILE=/absolute/path/to/docs/cmake/ftlc.cmake
+cmake --build build
+```
+
+`-fmodules-ts` is an alias for `-fmodules`. Use `-fmodule-mapper=FILE` or
+`CXX_MODULE_MAPPER` to supply one module name and path per line. An optional
+first line `$root DIR` sets the base directory for relative paths.
+`FILE?ID` selects lines whose first field is `ID`. Supply mappings for
+the provider and direct imports. Direct mappings override locations saved
+for transitive imports. Program, socket and pipe mappers are unsupported.
+Mapped files contain FTLC interfaces even if a build tool names them
+`.gcm`. Use separate build trees for different compilers. `-fmodule-only`
+builds the interface without generating the provider object. Build the
+object separately before linking. See `tests/native_module_cmake.sh`,
+`tests/native_module_mapper.sh` and `tests/native_module_scan.sh`.
+
+### Two-phase compilation
+
+Use Clang-style commands to build an FTLC interface before generating
+machine code. A `.pcm` produced by `--precompile` contains the provider's
+preprocessed tokens, including its function definitions. Compiling that
+file runs the FTLC frontend and backend without rereading the provider's
+source. Supply dependencies in both phases.
+
+```sh
+ftlc -std=c++26 --precompile math.cppm -o math.pcm
+ftlc -std=c++26 -O3 -c math.pcm -o math.o
+ftlc -std=c++26 -fprebuilt-module-path=. main.cpp math.o -o main
+```
+
+Use `-x c++-module` to specify the input language. For a partition
+`math:detail` use the filename `math-detail.pcm` in the prebuilt
+directory. An explicit `-fmodule-file=NAME=FILE` overrides directory
+lookup. `-fmodule-file=FILE` reads the module identity from the interface.
+For a one-phase build, `-c -fmodule-output` produces an object and a
+`.pcm` named after the source alongside it. These commands use FTLC's
+own file format. Do not mix FTLC interface files with Clang or GCC files.
+See `tests/native_module_precompile.sh`.
+
+### Header units
 
 ```sh
 printf '#define N 42\ninline int answer() { return N; }\n' > numbers.hpp
@@ -367,12 +501,43 @@ ftlc -std=c++26 -fmodules user.cpp -o user
 ./user
 ```
 
-Import the precompiled user header in an ordinary translation unit.
-Its exported macro state becomes visible at the import. Use matching
-interface options and rebuild the header unit after a dependency changes.
-Nested imports, named-module re-exports of header units, builtin system
-headers and non-inline function definitions are outside this subset.
-See `tests/native_header_units.sh`.
+Build dependencies before importers. Header units can import named modules
+and other header units, and a named interface may use `export import "numbers.hpp";`.
+An imported header contributes its final macro definitions at the import.
+Importing a named module never re-exports those macros. Rebuild the header
+unit after a dependency changes. FTLC validates the interfaces on each edge
+of the import graph, including non-exported imports. Non-inline external
+function definitions in a header unit remain unsupported.
+
+```sh
+ftlc -std=c++26 -fmodules -x c++-system-header vector
+printf 'import <vector>;\nint main(){std::vector<int> v{42};return v[0]!=42;}\n' > use.cpp
+ftlc -std=c++26 -fmodules use.cpp -o use
+./use
+```
+
+`-x c++-system-header` and `-x c++-user-header` select angle and quote
+search, respectively. The corresponding options are `-fmodule-header=system`
+and `-fmodule-header=user`. Built-in units refer to the declarations in
+FTLC's embedded library image by name and source hash. They use the same
+standard-library subset as `import std;`.
+They do not load the host's C++ headers or compiled module files.
+
+Use `import std;` for qualified C++ library names, including `std::strlen`,
+and `import std.compat;` for the corresponding global C names. Named
+interfaces propagate this distinction through `export import`. This is
+not full header isolation: FTLC still has an implicit library prelude,
+and explicitly including C headers can expose additional global names.
+Run `sh tests/native_module_std.sh ./ftlc` for the lookup checks.
+
+On x86-64 Linux, native module builds use the GNU vector and string ABI
+subsets described above, including for the header unit and importer.
+Compile non-module FTLC objects sharing those containers with
+`-fgnu-vector-abi -fgnu-string-abi`. Select the corresponding built-in
+layout with `-fno-gnu-vector-abi` or `-fno-gnu-string-abi` consistently
+for every producer and consumer. Rebuild older interface files.
+See `tests/native_header_units.sh`, `tests/native_module_graph.sh` and
+`tests/native_module_system.sh` for command lines and GCC comparisons.
 
 ## C++26 reflection and expansion statements
 

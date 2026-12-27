@@ -31,7 +31,7 @@ Func* Parser::tls_lazy_func(SrcLoc loc) {
     tls_flag_ = new_var(interner().intern("__ftl_tls_inited"), int_type);
     tls_flag_->global = true;
     tls_flag_->tls = true;
-    tls_flag_->lazy_guard = true;
+    tls_flag_->lazy_guard = !lex_options.native_object;
     tls_flag_->data.assign(int_type->size, 0);
     prog_.globals.push_back(tls_flag_);
     Func* f = internal_func(interner().intern("__ftl_tls_lazy"), void_type, {});
@@ -39,6 +39,20 @@ Func* Parser::tls_lazy_func(SrcLoc loc) {
     f->body = mk_stmt(StmtKind::Block, loc);
     f->body->list().push_back(expr_stmt(assign(var_ref(tls_flag_, loc), int_lit(1, int_type, loc)), loc));
     return tls_lazy_ = f;
+}
+
+String Parser::native_tls_name(Var* v) const {
+    StringView name = prog_.native_data.at(v);
+    if (name.starts_with("_Z")) return "_ZTH" + String(name.substr(2));
+    return "_ZTH" + std::to_string(name.size()) + String(name);
+}
+
+void Parser::native_tls_definition(Var* v) {
+    v->tls_dyn = true;
+    if (!lex_options.native_object) return;
+    auto it = prog_.native_data.find(v);
+    if (it == prog_.native_data.end()) fatal(v->loc, "--native-object: missing TLS linkage");
+    if (!it->second.empty()) prog_.native_tls_names.push_back(native_tls_name(v));
 }
 
 void Parser::outer_auto_use(Var* v, SrcLoc loc) {
@@ -52,9 +66,36 @@ void Parser::outer_auto_use(Var* v, SrcLoc loc) {
 }
 
 Expr* Parser::use_var(Var* v, SrcLoc loc) {
+    if (v->tls && lex_options.native_omp && !lx_.omp_threadprivate_names.empty()
+        && !omp_threadprivate_vars_.contains(v)) omp_early_uses_.insert(v);
+    if (v->tls && lex_options.native_omp && !unevaluated())
+        for (usize k = lambdas_.size(); k != 0;) {
+            auto* l = lambdas_[--k];
+            if (l->omp_untied) fatal(loc, "threadprivate variable '{}' used in an untied OpenMP task", interner().name(v->name));
+            if (l->omp != LambdaCtx::Omp::None) break;
+        }
     if (!asm_end_labels_.empty() && contains(asm_end_labels_, v))
         fatal(loc, "file-scope asm: label '{}' marks the end of the data before it: not supported by FTLC yet",
               String(interner().name(v->name)));
+    if (v->tls_undef && lex_options.native_object) {
+        // Emit the GNU TLS wrapper at the access. A constant definition
+        // in another TU has no _ZTH, so its initialization hook is weak.
+        Func*& init = native_tls_imports_[v];
+        if (!init) {
+            init = internal_func(interner().intern(native_tls_name(v)), void_type, {});
+            init->extern_c = init->strict_noexcept = true;
+            init->native_tls_import = !destroy_runs_code(v->ty);
+        }
+        Expr* invoke = call(init, {}, loc);
+        if (init->native_tls_import) {
+            Expr* address = cast(func_address(init, loc), long_type);
+            Expr* exists = bin(ExprKind::Ne, int_type, address, int_lit(0, long_type, loc));
+            invoke = when(exists, invoke, loc);
+        }
+        Expr* e = comma(invoke, var_ref(v, loc));
+        e->lv_comma = true;
+        return e;
+    }
     if (v->tls_dyn || v->tls_undef) {
         Func* lazy = tls_lazy_func(loc);
         Expr* first = bin(ExprKind::Eq, int_type, var_ref(tls_flag_, loc), int_lit(0, int_type, loc));
@@ -70,7 +111,26 @@ Expr* Parser::use_var(Var* v, SrcLoc loc) {
     if (v->bf && !captures_bitfield(v)) return member(use_var(v->bf_obj, loc), *v->bf);
     if (v->const_agg && !v->global && !constexpr_image_of_.empty() && fn_ && !owns_var(fn_, v))
         if (auto it = constexpr_image_of_.find(v); it != constexpr_image_of_.end()) return var_ref(it->second, loc);
-    if (lambdas_.empty() ||v->global || fn_ != lambdas_.back()->fn || owns_var(fn_, v)) return var_ref(v, loc);
+    if (lambdas_.empty() || fn_ != lambdas_.back()->fn || owns_var(fn_, v)) return var_ref(v, loc);
+    if (v->global) {
+        if (!lex_options.native_omp) return var_ref(v, loc);
+        // Only an explicit firstprivate changes how static storage is
+        // accessed. A nested construct must then use the enclosing copy.
+        bool copied = false;
+        for (auto* parent : lambdas_) {
+            using Omp = LambdaCtx::Omp;
+            if (parent->omp == Omp::None) continue;
+            bool named = false;
+            for (auto [ev, ref] : parent->explicit_caps)
+                if (ev == v) named = true, copied |= !ref;
+            if (!named && !copied && !v->tls && !unevaluated()
+                && (parent->omp == Omp::Explicit || parent->omp == Omp::Firstprivate || parent->omp == Omp::Private
+                    || parent->omp == Omp::ParallelPrivate || (parent->omp == Omp::Parallel && !parent->default_ref)))
+                fatal(loc, "'{}' not specified in OpenMP data environment", interner().name(v->name));
+        }
+        if (!copied) return var_ref(v, loc);
+        return captured_ref(v, lambdas_.size() - 1, loc);
+    }
     if (no_capture_fn_ == fn_ && !(v->name == S_this && lambdas_.back()->star_this)
         && !(!vla_types_.empty() && vla_types_.contains(v) && can_capture(v, lambdas_.size() - 1))) {
         if (none_of(lambdas_.back()->caps, [v](const auto& c) { return c.var == v; }))
@@ -112,28 +172,70 @@ Type* Parser::ref_capture_elems(const Var* v, Type* vt, Expr* e) {
     return c ? Types::array(Types::qual(vt->base, vt->base->cv | Type::cv_const), vt->count) : vt;
 }
 
-Expr* Parser::captured_ref(Var* v, usize level, SrcLoc loc) {
+Expr* Parser::captured_ref(Var* v, usize level, SrcLoc loc, bool frozen_bound) {
     LambdaCtx* L = lambdas_[level];
     LambdaCtx::Cap* cap = nullptr;
     for (auto& c : L->caps)
         if (c.var == v) cap = &c;
     if (!cap) {
+        using Omp = LambdaCtx::Omp;
         bool by_ref = L->default_ref;
+        bool named = false;
         for (auto& [ev, r] : L->explicit_caps)
-            if (ev == v) by_ref = r;
+            if (ev == v) by_ref = r, named = true;
+        // A declared VLA carries its frozen extents with it. They are
+        // compiler temporaries, distinct from the user's bound variables.
+        if (frozen_bound && L->omp != Omp::None) by_ref = false, named = true;
         bool is_this = v->name == S_this || v == this_var_;
         if (is_this) by_ref = false;
+        if (L->omp == Omp::Parallel && !L->default_ref && !L->default_val && !named && !is_this
+            && !v->const_init && !v->const_agg && !unevaluated())
+            fatal(loc, "'{}' not specified in OpenMP parallel data environment", interner().name(v->name));
+        Type* vt = unref(v->ty);
+        if (!named && !is_this && (L->omp == Omp::Private || L->omp == Omp::ParallelPrivate)) {
+            for (auto [ev, local] : L->omp_locals)
+                if (ev == v) return var_ref(local, loc);
+            if (vt->vla || vla_types_.contains(v) || vt->elem()->is_owning() || captured_const(v, vt))
+                fatal(loc, "unsupported OpenMP default(private) type for '{}'", interner().name(v->name));
+            Override host(fn_, L->fn);
+            Var* local = new_temp(vt, loc);
+            L->omp_locals.push_back({v, local});
+            return var_ref(local, loc);
+        }
         Expr* init = nullptr;
         for (auto& [iv, ie] : L->init_exprs)
             if (iv == v) init = ie;
         bool init_cap = init;
+        bool outer = level > 0 && !owns_var(lambdas_[level - 1]->fn, v);
+        if (v->global && outer)
+            outer = any_of(std::span(lambdas_.data(), level), [&](LambdaCtx* p) {
+                return any_of(p->caps, [&](const auto& c) { return c.var == v; });
+            });
         if (!init)
-            init = level > 0 && !owns_var(lambdas_[level - 1]->fn, v) ? captured_ref(v, level - 1, loc)
+            init = outer ? captured_ref(v, level - 1, loc, frozen_bound)
                 : v->bf ? member(var_ref(v->bf_obj, loc), *v->bf) : var_ref(v, loc);
         if (v->bf && by_ref)
             fatal(loc, "cannot bind bit-field '{}' to a reference", String(interner().name(v->name)));
         if (L->coro_body && !init_cap && !is_this) by_ref = true;
-        Type* vt = unref(v->ty);
+        if (L->omp != Omp::None && L->omp != Omp::Parallel && L->omp != Omp::ParallelPrivate && !is_this) {
+            if (!named) {
+                if (L->omp == Omp::Explicit)
+                    fatal(loc, "'{}' not specified in OpenMP task data environment", interner().name(v->name));
+                by_ref = L->omp == Omp::Shared || (L->omp == Omp::Target && !vt->is_scalar());
+                // An implicit task capture stays shared only if shared all
+                // the way to the innermost parallel region. Locals in a
+                // worker (including its induction variables) are private.
+                if (L->omp == Omp::Task) {
+                    for (usize k = level; k != 0;) {
+                        auto* parent = lambdas_[--k];
+                        if (owns_var(parent->fn, v)) break;
+                        if (any_of(parent->caps, [&](const auto& c) { return c.var == v && !c.by_ref; })) break;
+                        if (any_of(parent->omp_locals, [&](const auto& p) { return p.first == v; })) break;
+                        if (parent->omp == Omp::Parallel || parent->omp == Omp::ParallelPrivate) { by_ref = true; break; }
+                    }
+                }
+            }
+        }
         if (vt->kind == TypeKind::Func) by_ref = true;
         bool copy_this = L->star_this && v->name == S_this && vt->kind == TypeKind::Ptr;
         const bool made_const = copy_this && in_contract() && !contract_->const_object;
@@ -146,8 +248,21 @@ Expr* Parser::captured_ref(Var* v, usize level, SrcLoc loc) {
             || (copy_this && !made_const && (v->cv & Var::pointee_const));
         Type* et = by_ref ? ref_capture_elems(v, vt, init) : vt;
         Type* ft = by_ref ? ptr(rcv ? Types::qual(et, et->cv | rcv) : et) : vt;
+        // The source closure borrows the original object. Each worker
+        // packet constructs its own copy in place, never by memcpy.
+        bool slot = false;
+        if (L->omp != Omp::None && !by_ref && !is_this) {
+            slot = !trivially_copyable(vt) || full_dtor(vt->elem());
+            if (vt->vla || vla_types_.contains(v) || (slot && (!vt->elem()->is_struct() || vol)))
+                fatal(loc, "unsupported OpenMP firstprivate type for '{}'", interner().name(v->name));
+            if (slot) {
+                const Entry* spec = lookup(interner().intern("__ftl_omp_first"));
+                if (!spec || spec->kind != EntryKind::Template) fatal(loc, "missing OpenMP firstprivate support");
+                ft = instantiate_class(static_cast<TemplateDef*>(spec->p), {{Types::unqual(vt), 0}, {Types::unqual(vt->elem()), 0}});
+            }
+        }
         closure_field(L, v->name, ft, fc, vol && !by_ref);
-        L->caps.push_back({v, u32(L->cls->sd->fields.size() - 1), by_ref, init, {}});
+        L->caps.push_back({v, u32(L->cls->sd->fields.size() - 1), by_ref, init, {}, slot});
         cap = &L->caps.back();
         if (in_contract() && contract_->fn == L->fn && !init_cap) cap->contract = loc;
     } else if (cap->contract.line && !(in_contract() && contract_->fn == L->fn)) {
@@ -156,13 +271,30 @@ Expr* Parser::captured_ref(Var* v, usize level, SrcLoc loc) {
     const Field& fd = L->cls->sd->fields[cap->field];
     Expr* self = var_node(L->self, L->self->ty, loc);
     Expr* m = member(pointee_obj(L->cls, self), fd);
+    if (cap->omp_slot) {
+        Type* t = unref(v->ty);
+        Expr* p = member(m, fd.ty->sd->fields.front());
+        if (fd.is_const) p = cast(p, ptr(Types::qual(t, t->cv | Type::cv_const)));
+        return pointee_obj(t, p);
+    }
     if (v->name == S_this && fd.ty->is_class()) {
         bool c = fd.is_const || (cxx() && L->fn && !L->fn->mutable_lambda);
         return un(ExprKind::Cast, ptr(c ? Types::qual(fd.ty, Type::cv_const) : fd.ty), addr_of(m));
     }
     Expr* r = cap->by_ref ? pointee_obj(fd.ty->base, m) : m;
+    Type* array = nullptr;
     if (!vla_types_.empty())
-        if (auto it = vla_types_.find(v); it != vla_types_.end()) vla_exprs_[r] = vla_in_lambda(it->second, level, loc);
+        if (auto it = vla_types_.find(v); it != vla_types_.end())
+            vla_exprs_[r] = array = vla_in_lambda(it->second, level, loc);
+    if (lex_options.native_omp && !cxx() && r->ty->is_ptr() && has_vla(r->ty->base)) {
+        // Pointer arithmetic uses the pointee type, while sizeof uses the
+        // array metadata. Resolve both against the current worker packet.
+        Type* p = arena().make<Type>();
+        *p = *r->ty;
+        p->ptr_cache = p->unq = p->quals = nullptr;
+        p->base = array ? array->base : vla_in_lambda(r->ty->base, level, loc);
+        r->ty = p;
+    }
     return r;
 }
 
@@ -170,8 +302,11 @@ Type* Parser::vla_in_lambda(Type* t, usize level, SrcLoc loc) {
     if (t->kind != TypeKind::Array) return t;
     Type* c = arena().make<Type>();
     *c = *t;
+    // Never reuse a pointer type whose stride still references the parent.
+    c->ptr_cache = c->unq = c->quals = nullptr;
     c->base = vla_in_lambda(t->base, level, loc);
-    if (t->vla && t->vla->kind == ExprKind::Var && !t->vla->var->global) c->vla = captured_ref(t->vla->var, level, loc);
+    if (t->vla && t->vla->kind == ExprKind::Var && !t->vla->var->global && !owns_var(lambdas_[level]->fn, t->vla->var))
+        c->vla = captured_ref(t->vla->var, level, loc, lex_options.native_omp && !cxx() && t->vla->var->is_temp);
     return c;
 }
 
@@ -267,7 +402,22 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
     Vec<bool> init_refs;
     Vec<usize> init_at;
     while (!accept(Tok::RBrack)) {
-        if (accept(Tok::Assign)) {
+        if (lex_options.native_omp && is(Tok::Ident) && interner().name(peek().sym).starts_with("__ftl_omp_")
+            && interner().name(peek().sym).ends_with("_marker")) {
+            StringView n = interner().name(peek().sym);
+            using Omp = LambdaCtx::Omp;
+            if (n == "__ftl_omp_parallel_marker") L->omp = Omp::Parallel;
+            else if (n == "__ftl_omp_target_marker") L->omp = Omp::Target;
+            else if (n == "__ftl_omp_parallel_private_marker") L->omp = Omp::ParallelPrivate;
+            else if (n == "__ftl_omp_task_marker") L->omp = Omp::Task;
+            else if (n == "__ftl_omp_task_shared_marker") L->omp = Omp::Shared;
+            else if (n == "__ftl_omp_task_firstprivate_marker") L->omp = Omp::Firstprivate;
+            else if (n == "__ftl_omp_task_none_marker") L->omp = Omp::Explicit;
+            else if (n == "__ftl_omp_task_private_marker") L->omp = Omp::Private;
+            else if (n == "__ftl_omp_untied_marker") L->omp_untied = true;
+            else fatal(peek().loc(), "invalid OpenMP data environment");
+            next();
+        } else if (accept(Tok::Assign)) {
             L->default_ref = false;
             L->default_val = true;
         } else if (is(Tok::Amp) && (peek(1).kind == Tok::Comma || peek(1).kind == Tok::RBrack)) {
@@ -331,6 +481,17 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
             } else {
                 const Entry* e = lookup(id.sym);
                 if (e && e->kind == EntryKind::Var) L->explicit_caps.push_back({static_cast<Var*>(e->p), by_ref});
+                else if (L->omp != LambdaCtx::Omp::None && this_var_ && id.sym != S_this) {
+                    // OpenMP also permits unqualified non-static members
+                    // in the data-sharing clauses of a member function.
+                    Vec<Token> member_name{id};
+                    Expr* member = parse_synthetic(member_name, false);
+                    if (!member->is_lvalue() || member->bit_width)
+                        fatal(id.loc(), "expected an addressable OpenMP data item");
+                    init_caps.push_back({id.sym, member});
+                    init_refs.push_back(by_ref);
+                    init_at.push_back(L->explicit_caps.size());
+                }
                 else if (id.sym != S_this && !in_runtime() && !in_template_code()) {
                     StringView n = interner().name(id.sym);
                     fatal_printf(id.loc(), e ? "capture of non-variable '%.*s'" : "use of undeclared identifier '%.*s'",
@@ -355,7 +516,8 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
             L->explicit_caps.insert(L->explicit_caps.begin() + (init_at[ci] + ci), {tv, true});
             continue;
         }
-        Type* t = e->ty->kind == TypeKind::Array ? ptr(e->ty->base) : Types::unqual(e->ty);
+        Type* t = e->ty->kind == TypeKind::Array && L->omp == LambdaCtx::Omp::None
+            ? ptr(e->ty->base) : Types::unqual(e->ty);
         if (e->kind == ExprKind::Str && cxx() && t->is_ptr()) t = ptr(Types::qual(e->ty->base, Type::cv_const));
         if (e->kind == ExprKind::FuncRef) t = ptr(visible_func_type(e->fn));
         else if (t->kind == TypeKind::Func) t = ptr(t);
@@ -455,9 +617,35 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
     for (auto& [sym, tv] : init_vars) declare(sym, EntryKind::Var, tv, 0, loc);
     usize enclosing = lambdas_.size();
     lambdas_.push_back(L);
-    for (auto& [ev, r] : L->explicit_caps)
-        if (!ev->global && (!ev->bf || captures_bitfield(ev))) captured_ref(ev, lambdas_.size() - 1, loc);
+    for (auto& [ev, r] : L->explicit_caps) {
+        if (ev->tls && L->omp != LambdaCtx::Omp::None)
+            fatal(loc, "threadprivate variable '{}' in OpenMP data-sharing clause", interner().name(ev->name));
+        if ((!ev->global || (!r && L->omp != LambdaCtx::Omp::None)) && (!ev->bf || captures_bitfield(ev)))
+            captured_ref(ev, lambdas_.size() - 1, loc);
+    }
     Stmt* body = function_block(depth());
+    // Implicit private names are discovered during semantic analysis.
+    // They live in each worker's frame, never in the shared closure. The
+    // OpenMP structured-block checker forbids exits past these cleanups.
+    for (auto [original, local] : L->omp_locals) {
+        Type* t = local->ty;
+        Type* et = t->elem();
+        if (!et->is_class()) continue;
+        if (implicit_default_ctor_deleted(et)) fatal(loc, "OpenMP default(private) requires a default constructor");
+        Expr* dest = var_ref(local, loc);
+        if (needs_construction(et)) {
+            Vec<Expr*> none;
+            usize mark = temps_.size();
+            Expr* init = t == et ? construct(et, dest, none, loc) : default_construct_elements(dest, false, loc);
+            if (!init) fatal(loc, "cannot default construct OpenMP private variable '{}'", interner().name(original->name));
+            body->list().insert(body->list().begin(), expr_stmt(element_full_expr(init, mark), loc));
+        }
+        if (full_dtor(et)) {
+            Expr* cleanup = t == et ? destroy_any(dest) : call(array_helper(et, true),
+                {cast(addr_of(dest), ptr(et)), int_lit(t->size / et->size, long_type)}, loc);
+            if (cleanup) body->list().push_back(expr_stmt(cleanup, loc));
+        }
+    }
     if (lambdas_.size() > enclosing) lambdas_.resize(enclosing);
     for (auto& c : L->caps)
         if (c.contract.line)
@@ -480,7 +668,10 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
         Expr* m = member(var_ref(tmp, loc), fd);
         if (live_.size() > cap_mark)
             add_elem_cleanup(c.init, cap_mark);
-        init = comma(init, capture_init(m, c.init, c.by_ref, loc));
+        if (c.omp_slot) {
+            Expr* p = member(m, fd.ty->sd->fields.front());
+            init = comma(init, assign(p, cast(addr_of(c.init), p->ty)));
+        } else init = comma(init, capture_init(m, c.init, c.by_ref, loc));
         prev = c.by_ref ? nullptr : m;
     }
     live_.resize(cap_mark);

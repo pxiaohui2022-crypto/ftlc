@@ -92,13 +92,13 @@ for o in -O0 -O3; do
     ./run >actual
     cmp expected actual
 done
-for bad in 'parallel for schedule(guided)' 'parallel num_threads(0)' 'parallel private(x)' \
-           'parallel reduction(*:x)' 'barrier' 'parallel for schedule(static,2)'; do
+for bad in 'parallel for schedule(guided,0)' 'parallel num_threads(0)' 'parallel private(x) shared(x)' \
+           'parallel reduction(*:x) reduction(+:x)' 'barrier nowait' 'parallel for schedule(static,-2)'; do
     printf 'int main(){int x=0;\n#pragma omp %s\nfor(int i=0;i<2;++i){++x;} return x;}\n' "$bad" >bad.cpp
     if "$c" --native-link -fopenmp bad.cpp -o bad 2>err; then exit 1; fi
     grep -q OpenMP err
 done
-for bad in 'for schedule(dynamic)' 'for nowait' 'parallel' 'single nowait' 'barrier nowait'; do
+for bad in 'for schedule(dynamic,0)' 'for nowait nowait' 'parallel nowait' 'single nowait copyprivate(x)' 'barrier nowait'; do
     printf 'int main(){\n#pragma omp parallel\n{\n#pragma omp %s\nfor(int i=0;i<2;++i){}\n}}\n' "$bad" >bad.cpp
     if "$c" --native-link -fopenmp bad.cpp -o bad 2>err; then exit 1; fi
     grep -q OpenMP err

@@ -145,6 +145,13 @@ static bool promote_allocas_impl(Function& f, bool& lifetime_seen, const Vec<Ins
                 if (has_phi[d->id] == p) continue;
                 has_phi[d->id] = p;
                 Inst* phi = f.new_inst(Op::Phi, sl[k].val);
+                // Only this loop's phi for this private variable is a SIMD
+                // reduction. A different loop using the same slot stays strict.
+                for (auto* r = f.simd_sums; r; r = r->next)
+                    if (r->slot == allocas[k] && r->latch == d->terminator()) {
+                        phi->simd_sum = true;
+                        phi->simd_narrow = r->narrow;
+                    }
                 phi->imm = p;
                 phi->block = d;
                 phi->ops.assign(d->preds.size(), nullptr);

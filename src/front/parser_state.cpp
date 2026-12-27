@@ -114,6 +114,8 @@ void Parser::push_static_init(Var* g, Expr* c, SrcLoc loc, bool lazy, bool was_r
     if (lex_options.native_object && !lazy && !prog_.native_data.contains(g))
         fatal(loc, "--native-object: dynamic initialization of static members and variable templates is unsupported");
     global_init_->body->list().push_back(expr_stmt(c, loc));
+    if (native_template_statics_.contains(g))
+        native_template_inits_.emplace(global_init_->body->list().back(), g);
     if (!lazy) return;
     lazy_statics_.push_back({global_init_, global_init_->body->list().size() - 1, g});
     g->referenced = was_referenced;
@@ -573,6 +575,31 @@ bool Parser::std_name_hidden(const Entry* e) const {
     return u && u != e && !u->rt;
 }
 
+bool Parser::standard_using(u32 sym, bool global) const {
+    if (global_lib_usings_.contains(sym) || (!global && (lib_using(sym) || lib_using(S_std)))) return true;
+    for (u32 ns = global ? 0 : cur_ns_;; ns = nss_[ns].parent) {
+        usize at = nss_[ns].using_std_pos;
+        if (at && (at == SIZE_MAX || using_visible(at))) return true;
+        if (!ns) return false;
+    }
+}
+
+bool Parser::hidden_standard_entry(const Entry* e, u32 sym, bool global) const {
+    if (!parse_setup.native_standard_only || (e && (!e->rt || e->depth || e->ns)) || in_runtime()
+        || !parse_setup.native_standard_only(peek().loc()) || standard_using(sym, global)) return false;
+    StringView name = interner().name(sym);
+    // These hooks are also callable without a prelude entry.
+    if (!e) return name == "printf" || name == "scanf";
+    if (e->kind != EntryKind::Type && e->kind != EntryKind::Func && e->kind != EntryKind::Var
+        && !(e->kind == EntryKind::Template && rt_plain(e))) return false;
+    if (name.starts_with('_') || name.starts_with("operator ")) return false;
+    if (e->kind == EntryKind::Func) {
+        for (const Func* f = static_cast<Func*>(e->p); f; f = f->next_overload)
+            if (!f->runtime || f->user_def) return false;
+    }
+    return true;
+}
+
 const Entry* Parser::lookup_q(int q, u32 sym) const {
     need_decl(sym);
     if (q == -2) {
@@ -603,7 +630,9 @@ const Entry* Parser::lookup_q(int q, u32 sym) const {
         }
         return e;
     }
-    return q >= 0 ? lookup_in(u32(q), sym) : lookup(sym);
+    const Entry* e = q >= 0 ? lookup_in(u32(q), sym) : lookup(sym);
+    if (q == 0 && e && e->kind == EntryKind::Type && hidden_standard_entry(e, sym, true)) return nullptr;
+    return e;
 }
 
 u32 Parser::ns_effective(u32 n) const {
@@ -896,6 +925,10 @@ u32 Parser::seq_at(usize pos) const {
 }
 
 void Parser::declare(u32 sym, EntryKind kind, void* p, i64 value, SrcLoc loc) {
+    if (lex_options.reflection && kind == EntryKind::Type && value < 0 && value >= -i64(meta_aliases_.size()))
+        meta_alias_sites_.try_emplace(usize(-value), loc);
+    if (lex_options.reflection && !in_runtime() && depth() == 0 && !class_body_depth_ && !bringing_
+        && kind != EntryKind::Func) note_reflected_declaration(sym, kind, p, value, loc);
     if (((!lx_.asm_labels.empty() && kind == EntryKind::Var) || (sym == anon_decl_name_ && sym))
         && declare_special(sym, kind, p, value, loc)) [[unlikely]]
         return;

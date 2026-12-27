@@ -179,7 +179,8 @@ struct alignas(64) Inst {
     bool crossing : 1 = false;
     bool int_addr : 1 = false;
     bool call_copy : 1 = false;
-    bool spare : 2 = false;
+    bool simd_sum : 1 = false;
+    bool simd_narrow : 1 = false;
     bool fresh = false;
     bool lifetime = false;
     u8 tbaa = 0;
@@ -421,6 +422,8 @@ struct Function {
     bool avx512_target = false;
     u32 decl_line = 0;
     Vec<u8> restrict_params;
+    struct SimdSum { Inst* latch; Inst* slot; SimdSum* next; bool narrow; };
+    SimdSum* simd_sums = nullptr;
     Vec<u32> deref_params;
     u64 asm_impossible_at = 0;
     Vec<Ty> params;
@@ -449,7 +452,9 @@ struct Function {
     bool c_runtime = false;
     bool fnptr_thunk = false;
     bool native_indirect = false;
+    bool native_variadic = false;
     bool native_cleanup = false;
+    bool native_tls_import = false;
     bool native_terminate = false;
     bool fnptr_unchecked = false;
     bool undefined = false;

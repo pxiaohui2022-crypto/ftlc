@@ -149,7 +149,8 @@ EOF
 echo 'import rows;
 int main() { return count()!=1; }' >use.cpp
 ft -fmodules -c api.cpp -o api.o
-if "$c" --native-link -std=c++23 -fmodules -c use.cpp -o use.o 2>err; then exit 1; fi
+"$c" --native-link -std=c++23 -fmodules -c use.cpp -o use.o
+if "$c" --native-link -std=c++23 -fmodules -fno-gnu-vector-abi -c use.cpp -o use.o 2>err; then exit 1; fi
 grep -q 'incompatible module interface' err
 for type in 'std::vector<bool>' 'std::vector<std::vector<double>>' 'std::vector<double,Custom>'; do
     printf '#include <vector>\nstruct Custom {};\nvoid bad(%s&) {}\n' "$type" >bad.cpp

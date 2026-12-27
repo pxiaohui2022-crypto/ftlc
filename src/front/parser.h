@@ -25,9 +25,14 @@ struct ParseSetup {
     // The driver owns the module names until parse() returns. Empty denotes
     // the global module, including declarations before a module declaration.
     StringView (*native_module_at)(SrcLoc) = nullptr;
+    StringView native_module_init;
+    const Vec<String>* native_module_inits = nullptr;
     bool (*native_module_imported)(SrcLoc) = nullptr;
+    bool (*native_module_defined)(SrcLoc) = nullptr;
+    bool (*native_module_unexported)(SrcLoc) = nullptr;
     bool (*native_module_dependency)(SrcLoc, u32) = nullptr;
     bool (*native_module_visible)(SrcLoc, SrcLoc) = nullptr;
+    bool (*native_standard_only)(SrcLoc) = nullptr;
 };
 extern ParseSetup parse_setup;
 String itanium_module(StringView module, bool partition = false);

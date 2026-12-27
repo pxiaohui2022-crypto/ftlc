@@ -46,7 +46,41 @@ int grid(int lo, int hi, int first, int last) {
         }
     return total!=0 || a[n]!=0 || owners[n]!=0;
 }
+// Rows of varying widths can span several workers.
+int triangle(int n, int team) {
+    int a[1000]{}, b[1000]{}, owners[1000]{};
+    int total=0;
+    #pragma omp parallel for collapse(3) num_threads(team) reduction(+:total)
+    for (int i=0; i<n; ++i)
+        for (int j=0; j<=i; ++j)
+            for (int k=j; k>=0; --k) {
+                int id=i*100+j*10+k;
+                ++a[id];
+                owners[id]=omp_get_thread_num();
+                ++total;
+            }
+    if (total != n*(n+1)*(n+2)/6) return 1;
+    int at=0;
+    for (int i=0; i<n; ++i) for (int j=0; j<=i; ++j) for (int k=j; k>=0; --k) {
+        int id=i*100+j*10+k;
+        int q=total/team, r=total%team;
+        int worker=at<(q+1)*r ? at/(q+1) : r+(at-(q+1)*r)/q;
+        if (a[id]!=1 || owners[id]!=worker) return 2;
+        ++at;
+    }
+    #pragma omp parallel for collapse(3) num_threads(team)
+    for (int i=n-1; i>=0; --i) {
+        for (int j=i; j<n; ++j) {
+            for (int k=0; k<3; ++k) b[i*100+j*10+k]++;
+        }
+    }
+    for (int i=0; i<n; ++i) for (int j=0; j<n; ++j) for (int k=0; k<3; ++k)
+        if (b[i*100+j*10+k] != (j>=i)) return 3;
+    return 0;
+}
 int main() {
+    for (int team=1; team<=4; ++team)
+        for (int n=0; n<=10; ++n) if (triangle(n,team)) return 4;
     return grid(-8,9,-4,8) || grid(-1,0,0,0) || grid(1,1,1,4)
         || grid(0,2,2,1) || grid(8,3,6,1);
 }
@@ -60,7 +94,9 @@ for c in gcc ft0 ft3; do
     "$@" -fopenmp -std=c++23 grid.cpp -o grid
     for t in 1 2 4; do OMP_NUM_THREADS=$t ./grid; done
 done
-for inner in 'for(int j=i;j<3;j++){}' 'for(int j=0;j<i;j++){}' \
+for inner in 'for(int j=i*i;j<3;j++){}' 'for(int j=0;j<i*i;j++){}' \
+             'for(int j=0;j<=i;j+=2){}' \
+             'for(long j=0;j<i;++j){}' 'for(int j=0;j<3;j+=i){}' \
              'for(int j=0;j<3;j++){break;}' '++x;'; do
     printf 'int main(){int x=0;\n#pragma omp parallel for collapse(2)\nfor(int i=0;i<3;i++) %s\n}\n' "$inner" > bad.cpp
     if "$cc" --native-link -fopenmp -c bad.cpp -o bad.o 2>err; then exit 1; fi

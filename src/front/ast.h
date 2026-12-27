@@ -721,7 +721,9 @@ struct Func {
     bool dispatcher = false;
     bool fp_thunk = false;
     bool native_indirect = false;
+    bool native_variadic = false;
     bool native_cleanup = false;
+    bool native_tls_import = false;
     bool native_comparator = false;
     bool compiler_helper = false;
     bool vol_locals = false;
@@ -751,6 +753,8 @@ struct Func {
     Var* va = nullptr;
     Vec<Var*> params;
     Vec<Var*> locals;
+    struct SimdSum { Stmt* loop; Var* var; SimdSum* next; Expr* guard; bool narrow; };
+    SimdSum* simd_sums = nullptr;
     Vec<u32> pack_syms;
     ParamCv param_cv;
     Vec<u32> defaults;
@@ -781,6 +785,8 @@ struct Program {
     Vec<Var*> global_aliases;
     Vec<Pair<Func*, Var*>> weak_addrs;
     Func* native_init = nullptr;
+    Func* native_tls_init = nullptr;
+    Vec<String> native_tls_names;
     Vec<Pair<Func*, Var*>> native_workers;
     Vec<Pair<Func*, Var*>> native_callbacks;
     Vec<Pair<Var*, u32>> section_vars;

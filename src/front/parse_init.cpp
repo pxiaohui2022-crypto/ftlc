@@ -623,6 +623,8 @@ void Parser::c_constexpr_exact_check(Type* ty, Expr* init) {
 }
 
 Expr* Parser::check_init(Type* ty, Expr* init, InitKind k) {
+    if (meta_options_type_ && Types::unqual(ty) == meta_options_type_ && init->kind == ExprKind::InitList)
+        return meta_options_init(init);
     if (!cxx() && fold_wide() && init->kind == ExprKind::Var) {
         Vec<u64> l;
         f64 re, im;

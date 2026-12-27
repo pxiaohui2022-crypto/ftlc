@@ -1533,6 +1533,7 @@ struct Preprocessor {
                 int_macro("__cpp_lib_constrained_equality", 202403, true);
                 int_macro("__cpp_lib_saturation_arithmetic", 202603, true);
                 int_macro("__cpp_lib_tuple_like", 202311, true);
+                int_macro("__cpp_lib_type_order", 202506, true);
             } else {
                 int_macro("__cpp_lib_tuple_like", 202207, true);
             }
@@ -1596,6 +1597,9 @@ struct Preprocessor {
         if (lex_options.optimize_size) int_macro("__OPTIMIZE_SIZE__", 1);
         if (!lex_options.optimize) int_macro("__NO_INLINE__", 1);
         if (macros.ldbl != ldbl_kind()) text_macros(x87_long_double ? gnu_ldbl_x87 : gnu_ldbl_double());
+        UnorderedSet<u32> predefined;
+        bool capture = lx.header_first_line && !lx.includes.empty();
+        if (capture) macros.for_each_name([&](u32 sym) { predefined.insert(sym); });
         auto included = [&](const char* h) { return std::ranges::contains(lx.includes, h); };
         if (!lex_options.cxx && included("iso646.h")) text_macros(alt_token_macros);
         if (lex_options.cxx && (included("stdbool.h") || included("cstdbool")))
@@ -1639,6 +1643,9 @@ struct Preprocessor {
         }
         header_gated_macros(included, [&](const char* t) { text_macros(t); }, [&](StringView t) { fn_macros(t); },
                             [&](const char* n, i64 v) { int_macro(n, v); });
+        if (capture) macros.for_each_name([&](u32 sym) {
+            if (!predefined.contains(sym)) lx.header_macros.insert(sym);
+        });
     }
 
     bool at_line_end() const { return in[i].kind == Tok::Eof || in[i].line_start; }
@@ -2016,6 +2023,8 @@ struct Preprocessor {
                 attr_plain_name(colons == String::npos ? StringView(arg) : StringView(arg).substr(colons + 2));
             if (colons != String::npos) {
                 StringView ns = attr_plain_name(StringView(arg).substr(0, colons));
+                if (ns == "omp" && q == "__has_cpp_attribute" && (lex_options.native_omp || lex_options.omp_simd_only))
+                    return a == "directive" || a == "sequence";
                 return (ns == "gnu" || ns == "clang") && known_gnu_attribute(a);
             }
             static const char* const c23_attrs[] = {"nodiscard", "maybe_unused", "deprecated", "fallthrough", "noreturn",
@@ -2543,6 +2552,156 @@ struct Preprocessor {
             diag_report(std::move(g));
         }
     }
+    void pragma_operator(Token t, String text) {
+        t.line_start = false;
+        t.kind = Tok::Ident;
+        t.sym = builtin_syms[BPragma];
+        dst->push_back(t);
+        t.kind = Tok::LParen;
+        dst->push_back(t);
+        t.kind = Tok::StrLit;
+        t.suffix = 0;
+        t.spelling = 0;
+        t.str = u32(lx.strings.size());
+        lx.strings.push_back(std::move(text));
+        dst->push_back(t);
+        t.kind = Tok::RParen;
+        dst->push_back(t);
+    }
+    // A combined loop still has a SIMD constituent in -fopenmp-simd
+    // mode. Strip only whole, balanced clauses belonging to other constructs.
+    Vec<Token> simd_constituent(const Vec<Token>& tokens) {
+        if (!tokens.empty() && spell(tokens[0]) == "scan") return tokens;
+        if (tokens.size() >= 2 && spell(tokens[0]) == "declare" && spell(tokens[1]) == "reduction")
+            return tokens;
+        usize k = 0;
+        while (k < tokens.size() && tokens[k].kind == Tok::Ident
+               && (spell(tokens[k]) == "target" || spell(tokens[k]) == "teams" || spell(tokens[k]) == "distribute"
+                   || spell(tokens[k]) == "parallel")) ++k;
+        if (k < tokens.size() && spell(tokens[k]) == "for") ++k;
+        if (k >= tokens.size() || spell(tokens[k]) != "simd") return {};
+        if (!k) return tokens;
+        Vec<Token> kept{tokens[k++]};
+        while (k < tokens.size()) {
+            if (tokens[k].kind == Tok::Comma) { ++k; continue; }
+            usize start = k++;
+            String name = spell(tokens[start]);
+            if (k < tokens.size() && tokens[k].kind == Tok::LParen) {
+                int depth = 0;
+                do {
+                    Tok t = tokens[k++].kind;
+                    depth += (t == Tok::LParen) - (t == Tok::RParen);
+                } while (k < tokens.size() && depth > 0);
+                if (depth) fatal(tokens[start].loc(), "unterminated OpenMP clause");
+            }
+            static constexpr StringView simd_clauses[] = {"aligned", "collapse", "if", "lastprivate", "linear",
+                "nontemporal", "order", "private", "reduction", "safelen", "simdlen"};
+            if (!contains(simd_clauses, StringView(name))) continue;
+            if (name == "if" && start + 3 < k && tokens[start + 3].kind == Tok::Colon
+                && spell(tokens[start + 2]) != "simd") continue;
+            kept.insert(kept.end(), tokens.begin() + start, tokens.begin() + k);
+        }
+        return kept;
+    }
+    void omp_pragma(Token at, const Vec<Token>& clause, bool expanded_attribute = false) {
+        if (!lex_options.native_omp && !lex_options.omp_simd_only) {
+            if (lex_options.native_object && !lex_options.ignore_omp)
+                fatal(at.loc(), "--native-object: enable OpenMP directives with -fopenmp");
+            return;
+        }
+        Vec<Token> expanded = expanded_attribute ? clause : expand_tokens(clause);
+        if (lex_options.omp_simd_only) {
+            expanded = simd_constituent(expanded);
+            if (expanded.empty()) return;
+        }
+        if (lex_options.omp_preprocess) {
+            String text = "omp";
+            for (const Token& t : expanded) text += " " + spell(t);
+            pragma_operator(at, std::move(text));
+            return;
+        }
+        at.kind = Tok::Ident;
+        at.sym = interner().intern("__ftl.omp.begin");
+        dst->push_back(at);
+        dst->insert(dst->end(), expanded.begin(), expanded.end());
+        at.sym = interner().intern("__ftl.omp.end");
+        dst->push_back(at);
+    }
+    // C++ OpenMP attributes are normal tokens until macro substitution has
+    // finished. Convert them before the parser would skip unknown attributes.
+    void omp_attributes(usize base) {
+        const Vec<Token>& ts = lx.tokens;
+        Vec<Token> result;
+        Vec<Token>* saved = dst;
+        usize copied = 0;
+        auto kind = [&](usize j) { return j < ts.size() ? ts[j].kind : Tok::Eof; };
+        auto word = [&](usize j, StringView n) {
+            return kind(j) == Tok::Ident && attr_plain_name(interner().name(ts[j].sym)) == n;
+        };
+        for (usize j = base; j < ts.size(); ++j) {
+            if (kind(j) != Tok::LBrack || kind(j + 1) != Tok::LBrack) continue;
+            usize k = j + 2;
+            if (word(k, "omp") && kind(k + 1) == Tok::ColonColon) k += 2;
+            else if (kind(k) == Tok::KwUsing && word(k + 1, "omp") && kind(k + 2) == Tok::Colon) k += 3;
+            else continue;
+            Token at = ts[j];
+            auto require = [&](Tok t) {
+                if (kind(k) != t) fatal(at.loc(), "malformed OpenMP attribute");
+                ++k;
+            };
+            Vec<Vec<Token>> directives;
+            auto read = [&](auto&& self, int depth) -> void {
+                if (depth > 32) fatal(at.loc(), "OpenMP attribute sequence nested too deeply");
+                if (depth && word(k, "omp") && kind(k + 1) == Tok::ColonColon) k += 2;
+                bool sequence = word(k, "sequence");
+                if (!sequence && !word(k, "directive")) fatal(at.loc(), "unsupported OpenMP attribute");
+                ++k;
+                require(Tok::LParen);
+                if (sequence) {
+                    for (;;) {
+                        self(self, depth + 1);
+                        if (kind(k) != Tok::Comma) break;
+                        ++k;
+                    }
+                } else {
+                    usize start = k;
+                    int level = 0;
+                    while (kind(k) != Tok::RParen || level) {
+                        if (kind(k) == Tok::Eof) fatal(at.loc(), "unterminated OpenMP directive attribute");
+                        level += (kind(k) == Tok::LParen) - (kind(k) == Tok::RParen);
+                        ++k;
+                    }
+                    if (start == k) fatal(at.loc(), "empty OpenMP directive attribute");
+                    directives.emplace_back(ts.begin() + start, ts.begin() + k);
+                }
+                require(Tok::RParen);
+            };
+            read(read, 0);
+            require(Tok::RBrack);
+            require(Tok::RBrack);
+            result.insert(result.end(), ts.begin() + copied, ts.begin() + j);
+            dst = &result;
+            if (directives.size() == 2 && spell(directives[0][0]) == "parallel" && spell(directives[1][0]) == "for") {
+                // A parallel block containing only this worksharing loop can
+                // share the lowering of a combined parallel for.
+                Vec<Token> combined{directives[0][0], directives[1][0]};
+                usize first = 1;
+                if (directives[1].size() > 1 && spell(directives[1][1]) == "simd") combined.push_back(directives[1][first++]);
+                combined.insert(combined.end(), directives[0].begin() + 1, directives[0].end());
+                combined.insert(combined.end(), directives[1].begin() + first, directives[1].end());
+                omp_pragma(at, combined, true);
+            } else {
+                for (const Vec<Token>& clause : directives) omp_pragma(at, clause, true);
+            }
+            copied = k;
+            j = k - 1;
+        }
+        dst = saved;
+        if (copied) {
+            result.insert(result.end(), ts.begin() + copied, ts.end());
+            lx.tokens.swap(result);
+        }
+    }
     void directive() {
         expansion_line = in[i].line;
         ++i;
@@ -2696,39 +2855,18 @@ struct Preprocessor {
         } else if (d == "pragma" && !at_line_end() && in[i].kind == Tok::Ident && pp_message_pragma()) {
             skip_line();
         } else if (d == "pragma") {
-            if (lex_options.native_object && !at_line_end() && in[i].kind == Tok::Ident
+            if ((lex_options.native_object || lex_options.native_omp || lex_options.omp_simd_only)
+                && !at_line_end() && in[i].kind == Tok::Ident
                 && interner().name(in[i].sym) == "omp") {
-                if (!lex_options.native_omp)
-                    fatal(loc, "--native-object: compile OpenMP directives in the host translation unit");
                 Token marker = in[i++];
-                marker.sym = interner().intern("__ftl.omp.begin");
                 Vec<Token> clause;
                 while (!at_line_end()) clause.push_back(in[i++]);
-                Vec<Token> expanded = expand_tokens(clause);
-                dst->push_back(marker);
-                dst->insert(dst->end(), expanded.begin(), expanded.end());
-                marker.sym = interner().intern("__ftl.omp.end");
-                dst->push_back(marker);
+                omp_pragma(marker, clause);
                 return;
             }
             static const u32 sym_once = interner().intern("once");
             if (program_files && !at_line_end() && in[i].kind == Tok::Ident && in[i].sym == sym_once)
                 once[program_files->id[cur_file]] = 1;
-            auto pragma_operator = [&](Token t, String text) {
-                t.line_start = false;
-                t.kind = Tok::Ident;
-                t.sym = builtin_syms[BPragma];
-                dst->push_back(t);
-                t.kind = Tok::LParen;
-                dst->push_back(t);
-                t.kind = Tok::StrLit;
-                t.suffix = 0;
-                t.str = u32(lx.strings.size());
-                lx.strings.push_back(std::move(text));
-                dst->push_back(t);
-                t.kind = Tok::RParen;
-                dst->push_back(t);
-            };
             static const u32 sym_gcc = interner().intern("GCC"), sym_unroll = interner().intern("unroll");
             if (!at_line_end() && in[i].kind == Tok::Ident && interner().name(in[i].sym) == "pack") {
                 String text;
@@ -3245,6 +3383,25 @@ struct Preprocessor {
     }
     template <class Seq>
     bool pragma_push_pop(const Seq& seq, usize& k) {
+        if ((lex_options.native_omp || lex_options.omp_simd_only) && k + 3 < seq.size() && seq[k + 1].kind == Tok::LParen
+            && seq[k + 2].kind == Tok::Ident) {
+            Vec<Token> raw;
+            usize close = k + 2;
+            int depth = 0;
+            while (close < seq.size() && (depth || seq[close].kind != Tok::RParen)) {
+                depth += (seq[close].kind == Tok::LParen) - (seq[close].kind == Tok::RParen);
+                raw.push_back(seq[close++]);
+            }
+            if (close == seq.size()) return false;
+            Vec<Token> arg = expand_tokens(raw);
+            if (arg.size() == 1 && arg[0].kind == Tok::StrLit) {
+                Vec<Token> op{seq[k], seq[k + 1], arg[0], seq[close]};
+                usize pos = 0;
+                if (!pragma_push_pop(op, pos)) dst->insert(dst->end(), op.begin(), op.end());
+                k = close;
+                return true;
+            }
+        }
         if (k + 3 >= seq.size() || seq[k + 1].kind != Tok::LParen || seq[k + 2].kind != Tok::StrLit
             || seq[k + 3].kind != Tok::RParen)
             return false;
@@ -3253,8 +3410,19 @@ struct Preprocessor {
             while (!s.empty() && (s[0] == ' ' || s[0] == '\t')) s.remove_prefix(1);
         };
         skip_space();
-        if (lex_options.native_object && (s == "omp" || s.starts_with("omp ") || s.starts_with("omp\t")))
-            fatal(seq[k].loc(), "--native-object: compile OpenMP directives in the host translation unit");
+        if ((lex_options.native_object || lex_options.native_omp || lex_options.omp_simd_only)
+            && (s == "omp" || s.starts_with("omp ") || s.starts_with("omp\t"))) {
+            Token at = seq[k];
+            String text(s.substr(3));
+            Vec<Token> raw;
+            RawLexer rl(text, lx, raw);
+            rl.line = at.line;
+            rl.run();
+            if (!raw.empty() && raw.back().kind == Tok::Eof) raw.pop_back();
+            omp_pragma(at, raw);
+            k += 3;
+            return true;
+        }
         if (strict_directives && (s.starts_with("GCC") || s.starts_with("message"))
             && pragma_message_operator(seq[k + 2], seq[k])) [[unlikely]] {
             k += 3;
@@ -3606,16 +3774,53 @@ struct Preprocessor {
         usize end = i+1;
         bool angle = in[end].kind == Tok::Lt;
         String name;
+        Vec<Token> expanded;
         if (angle) {
             for (++end; in[end].kind != Tok::Gt; ++end) {
                 if (in[end].kind == Tok::Eof || in[end].line_start) return false;
                 name += spell(in[end]);
             }
         } else if (in[end].kind == Tok::StrLit) name = lx.strings[in[end].str];
-        else return false;
-        if (in[++end].kind != Tok::Semi) fatal(start.loc(), "expected ';' after header import");
-        String defs = lx.import_header(lx.preprocessed_arg, name, angle, map_file(start.line), start.loc());
+        else if (in[end].kind == Tok::Ident && is_macro_or_builtin(in[end].sym)) {
+            Vec<Token> raw;
+            while (in[end].kind != Tok::Semi) {
+                if (in[end].kind == Tok::Eof || in[end].line_start) return false;
+                if (in[end].kind == Tok::LBrack && in[end+1].kind == Tok::LBrack) break;
+                raw.push_back(in[end++]);
+            }
+            expanded = expand_tokens(raw);
+            if (expanded.size() == 1 && expanded[0].kind == Tok::StrLit)
+                name = lx.strings[expanded[0].str];
+            else if (expanded.size() >= 3 && expanded.front().kind == Tok::Lt && expanded.back().kind == Tok::Gt) {
+                angle = true;
+                for (usize k = 1; k+1 < expanded.size(); ++k) name += spell(expanded[k]);
+            } else {
+                // A named import may also be computed. Don't expand it a
+                // second time (notably for builtins such as __COUNTER__).
+                dst->push_back(start);
+                dst->insert(dst->end(), expanded.begin(), expanded.end());
+                i = end;
+                return true;
+            }
+            --end;
+        } else return false;
+        usize attributes = ++end;
+        while (in[end].kind == Tok::LBrack && in[end+1].kind == Tok::LBrack) {
+            int depth = 0;
+            do {
+                if (in[end].kind == Tok::Eof) fatal(start.loc(), "unclosed import attribute");
+                depth += (in[end].kind == Tok::LBrack) - (in[end].kind == Tok::RBrack);
+                ++end;
+            } while (depth);
+        }
+        if (in[end].kind != Tok::Semi) fatal(start.loc(), "expected ';' after header import");
+        String defs = lx.import_header(lx.import_header_arg, name, angle, map_file(start.line), start.loc());
         dst->push_back(start);
+        if (lx.keep_header_import) {
+            if (expanded.empty()) dst->insert(dst->end(), &in[i+1], &in[attributes]);
+            else dst->insert(dst->end(), expanded.begin(), expanded.end());
+            dst->insert(dst->end(), &in[attributes], &in[end]);
+        }
         dst->push_back(in[end]);
         i = end+1;
         if (defs.empty()) return true;
@@ -3644,7 +3849,9 @@ struct Preprocessor {
     bool run_tokens() {
         while (in[i].kind != Tok::Eof) {
             const Token& t = in[i];
-            if (lx.import_header && t.kind == Tok::Ident && t.line_start && interner().name(t.sym) == "import"
+            if (lx.import_header && t.kind == Tok::Ident && interner().name(t.sym) == "import"
+                && (t.line_start || (i && in[i-1].line_start && in[i-1].kind == Tok::Ident
+                                          && interner().name(in[i-1].sym) == "export"))
                 && import_header()) {
                 if (!Kw && kw_macros) return false;
                 continue;

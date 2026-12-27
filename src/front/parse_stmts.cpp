@@ -1378,6 +1378,43 @@ Expr* Parser::vla_elems_call(Var* v, bool destroy, SrcLoc loc) {
     return call(array_helper(ty->elem(), destroy), {cast(var_ref(v, loc), ptr(ty->elem())), n}, loc);
 }
 
+Expr* Parser::native_vla_call(StringView name, Type* ret, Vec<Expr*> args, SrcLoc loc) {
+    Vec<Type*> params;
+    for (Expr* arg : args) params.push_back(arg->ty);
+    Func* f = internal_func(interner().intern(name), ret, params);
+    f->extern_c = f->strict_noexcept = true;
+    if (name == "abort") f->attrs |= FnAttr::NoReturn;
+    return call(f, std::move(args), loc);
+}
+
+Expr* Parser::native_vla_init(Var* v, Type* ty, u32 align, SrcLoc loc) {
+    // Both ends of a native VLA lifetime use the host heap. The extents
+    // have already been evaluated and frozen in declaration order.
+    auto number = [&](i64 n) { return int_lit(n, ulong_type, loc); };
+    auto guard = [&](Expr* bad) {
+        return select(void_type, bad, native_vla_call("abort", void_type, {}, loc), cast(number(0), void_type), loc);
+    };
+    if (!ty->elem()->size) fatal(loc, "native variable-length array requires a nonzero element size");
+    u32 mask = align > 16 ? align - 1 : 0;
+    Expr* pre = nullptr;
+    Expr* n = number(ty->elem()->size);
+    for (Type* d = ty; d->kind == TypeKind::Array; d = d->base) {
+        Expr* extent = d->vla ? cast(d->vla, ulong_type) : number(d->count);
+        Expr* limit = bin(ExprKind::Div, ulong_type, number(INT64_MAX - mask), n);
+        pre = comma(pre, guard(bin(ExprKind::Eq, cmp_type(), extent, number(0))));
+        pre = comma(pre, guard(bin(ExprKind::Gt, cmp_type(), extent, limit)));
+        n = bin(ExprKind::Mul, ulong_type, n, extent);
+    }
+    Type* vp = ptr(void_type);
+    Expr* storage = nullptr;
+    if (mask) {
+        n = bin(ExprKind::BitAnd, ulong_type, bin(ExprKind::Add, ulong_type, n, number(mask)), number(~i64(mask)));
+        storage = native_vla_call("aligned_alloc", vp, {number(align), n}, loc);
+    } else storage = native_vla_call("malloc", vp, {n}, loc);
+    pre = comma(pre, assign(var_ref(v, loc), cast(storage, v->ty)));
+    return comma(pre, guard(bin(ExprKind::Eq, cmp_type(), var_ref(v, loc), int_lit(0, v->ty, loc))));
+}
+
 Stmt* Parser::destroy_live(const LiveObj& o) {
     if (!o.cleanup && o.v->dtor_flag && o.v->is_temp) {
         Stmt* s = destroy_var(o.v);
@@ -1396,7 +1433,10 @@ Stmt* Parser::destroy_live(const LiveObj& o) {
         Expr* d = vla_elems_call(o.v, true, o.v->loc);
         c = comma(c, o.v->dtor_flag ? if_flag(o.v->dtor_flag, d, o.v->loc) : d);
     }
-    return expr_stmt(comma(c, rt_call("free", {cast(var_ref(o.v, o.v->loc), ptr(void_type))}, o.v->loc)), o.v->loc);
+    Expr* p = cast(var_ref(o.v, o.v->loc), ptr(void_type));
+    Expr* release = lex_options.native_object && !cxx() && !in_runtime()
+        ? native_vla_call("free", void_type, {p}, o.v->loc) : rt_call("free", {p}, o.v->loc);
+    return expr_stmt(comma(c, release), o.v->loc);
 }
 
 void Parser::emit_destroys(u32 above, bool pop, Vec<Stmt*>& out) {
@@ -1607,6 +1647,7 @@ void Parser::bind_names(Var* obj, const Vec<u32>& listed, Vec<Stmt*>& out, SrcLo
                 if (!global) register_live(r);
                 else d->expr = register_static_dtor(r, d->expr, loc);
             }
+            if (lex_options.reflection && !in_runtime()) meta_bindings_.insert(d->var);
             out.push_back(global ? expr_stmt(d->expr, loc) : d);
         }
         return;
@@ -1677,6 +1718,7 @@ void Parser::bind_names(Var* obj, const Vec<u32>& listed, Vec<Stmt*>& out, SrcLo
                 if (cxx() && (obj_vol(o) || (by_ref ? (obj->ty->pcv & Type::cv_volatile) : (obj->cv & Var::obj_vol))))
                     add |= Type::cv_volatile;
                 if (add) b->sb_decl_ty = Types::qual(f.ty, f.ty->cv | add);
+                if (lex_options.reflection && !in_runtime()) meta_bindings_.insert(b);
                 declare(names[i], EntryKind::Var, b, 0, loc);
                 continue;
             }
@@ -1687,6 +1729,7 @@ void Parser::bind_names(Var* obj, const Vec<u32>& listed, Vec<Stmt*>& out, SrcLo
             fatal(loc, "cannot decompose '{}'", Types::display(o->ty));
         }
         Var* r = add_local(names[i], ref_cv(m->ty, cxx() && obj_const(m) ? Type::cv_const : 0), loc);
+        if (lex_options.reflection && !in_runtime()) meta_bindings_.insert(r);
         bool mut = o->ty->is_struct() && o->ty->sd->fields[i].is_mutable;
         bool ocv = cxx() && ((!mut && (obj_const(m) || named_const))
                              || (o->ty->is_struct() && o->ty->sd->fields[i].is_const));
@@ -1891,6 +1934,11 @@ Stmt* Parser::local_decl() {
         }
         usize dpos = pos_;
         Type* ty = declarator(ds, &name, nullptr);
+        usize decl_end = pos_;
+        Override tls(ds.is_tls, ds.is_tls || (lex_options.native_omp && (ds.is_static || ds.is_extern)
+                                            && omp_tls_declaration(name)));
+        if (ds.is_extern || ty->kind == TypeKind::Func)
+            meta_forbid_annotations(spec_from, decl_end, "annotation on a declaration targeting a different scope");
         if (anon_u) name = anon_decl_name_ = anon_u, anon_u = 0;
         u8 dcv = decl_cv_;
         if (cxx() && ds.is_constexpr && !ds.is_constinit && !ds.is_auto && !in_runtime() && ty->kind != TypeKind::Ref
@@ -1951,8 +1999,10 @@ Stmt* Parser::local_decl() {
             if (lex_options.native_object && !in_runtime()) {
                 if (g->tls != ds.is_tls)
                     fatal(dloc, "--native-object: conflicting TLS declarations for '{}'", interner().name(name));
-                if (g->tls && cxx() && g->undefined && !ds.is_constinit && !constinit_vars_.contains(g))
-                    fatal(dloc, "--native-object: external C++ TLS requires constinit");
+                if (g->tls && cxx() && g->undefined) {
+                    if (ds.is_constinit) constinit_vars_.insert(g);
+                    g->tls_undef = !constinit_vars_.contains(g) || destroy_runs_code(g->ty);
+                }
             }
             {
                 Type *a = Types::unqual(g->ty), *b = Types::unqual(ty);
@@ -2067,6 +2117,8 @@ Stmt* Parser::local_decl() {
                 return group;
             }
             if (has_vla(ty)) {
+                if (lex_options.native_omp && !cxx() && !lambdas_.empty() && fn_ == lambdas_.back()->fn)
+                    ty = vla_in_lambda(ty, lambdas_.size() - 1, dloc);
                 Expr* pre = nullptr;
                 for (Type* t = ty; t->kind == TypeKind::Array; t = t->base)
                     if (t->vla && t->vla->kind != ExprKind::Int
@@ -2090,10 +2142,14 @@ Stmt* Parser::local_decl() {
                 u32 al = ds.align;
                 for (Type* t = ty; t; t = t->kind == TypeKind::Array ? t->base : nullptr)
                     al = max<u32>(al, t->align);
-                Expr* n = cast(bytes, long_type);
-                Expr* storage = al > 16 ? rt_call("__ftl_alloc_aligned", {int_lit(al, long_type, dloc), n}, dloc)
-                                        : rt_call(HookId::rt_alloc, {n}, dloc);
-                d->expr = comma(pre, assign(var_ref(v, dloc), cast(storage, pt)));
+                if (lex_options.native_object && !cxx() && !in_runtime())
+                    d->expr = comma(pre, native_vla_init(v, ty, al, dloc));
+                else {
+                    Expr* n = cast(bytes, long_type);
+                    Expr* storage = al > 16 ? rt_call("__ftl_alloc_aligned", {int_lit(al, long_type, dloc), n}, dloc)
+                                            : rt_call(HookId::rt_alloc, {n}, dloc);
+                    d->expr = comma(pre, assign(var_ref(v, dloc), cast(storage, pt)));
+                }
                 if (accept(Tok::Assign)) {
                     expect(Tok::LBrace);
                     if (!is(Tok::RBrace))
@@ -2163,6 +2219,7 @@ Stmt* Parser::local_decl() {
             bool init_parens = false;
             usize init_from = pos_ + 1, init_last = 0;
             if (accept(Tok::Assign)) {
+                if (lex_options.native_omp && is(Tok::Ident) && interner().name(peek().sym) == "__ftl.omp.first") next();
                 init_parens = paren_init(ds.decltype_auto);
                 init = initializer();
                 init_last = pos_ - 1;
@@ -2186,6 +2243,13 @@ Stmt* Parser::local_decl() {
             finish_local({ds, ty, dcv, init, args, paren, spec_from, init_from, init_last, tmark, prv_mark, arr_rb, early, group,
                           auto_first, name, dloc, init_parens, c_const});
         }
+        if (!lx_.annotation_tokens.empty() && !ds.is_typedef && ty->kind != TypeKind::Func && !in_runtime())
+            if (const Entry* e = lookup(name); e && e->kind == EntryKind::Var) {
+                MetaEntity subject{MetaKind::Variable, void_type};
+                subject.variable = static_cast<Var*>(e->p);
+                subject.function = fn_;
+                meta_named_annotations(subject, name, spec_from, decl_end);
+            }
         bool set_cv = dcv && cxx(), set_cleanup = ds.cleanup && !ds.is_static && !ds.is_extern;
         if ((set_cv || ds.align || set_cleanup) && !ds.is_typedef && ty->kind != TypeKind::Func)
             if (const Entry* e = lookup(name); e && e->kind == EntryKind::Var) {
@@ -2401,6 +2465,8 @@ void Parser::finish_local(const LocalDeclarator& ld) {
     placeholder_declarator(ty, dloc);
     if (ds.is_auto || ty->kind == TypeKind::Dep)
         declared_type(ds, ty, dcv, init, args, paren, ld.auto_first, name, dloc, init_last != 0, init_parens);
+    if (meta_options_type_ && Types::unqual(ty) == meta_options_type_ && !init && !paren)
+        init = int_lit(0, meta_options_type_, dloc);
     if (meta_info_ && !in_runtime() && (!ds.is_constexpr || ds.is_constinit) && !consteval_depth_
         && (!fn_ || fn_->constexpr_kind != 3) && consteval_only_type(ty))
         fatal(dloc, "variable with a consteval-only type must be declared 'constexpr'");
@@ -2536,6 +2602,8 @@ void Parser::finish_local(const LocalDeclarator& ld) {
         extend_prvalue_refs(target, prv_mark, tmark);
         if (il_ref && last_il_array_) extend_il_arrays({last_il_array_}, tmark), il_nested_.clear();
         Var* v = add_local(name, ty, dloc);
+        if (lex_options.native_omp && target->kind == ExprKind::Var && target->var->global && !target->var->tls)
+            omp_static_refs_.insert(v);
         d->var = v;
         Expr* ve = var_node(v, ty, dloc);
         d->expr = bin(ExprKind::Assign, ty, ve, p);
@@ -2598,6 +2666,14 @@ void Parser::finish_local(const LocalDeclarator& ld) {
         }
         group->list().push_back(d);
         if (!(ds.is_constexpr && v->const_agg)) register_live(v);
+    } else if (lex_options.native_omp && init && ty->kind == TypeKind::Array && toks_[init_from].kind == Tok::Ident
+               && interner().name(toks_[init_from].sym) == "__ftl.omp.first") {
+        if (!same_type(init->ty, ty)) fatal(dloc, "incompatible OpenMP firstprivate array type");
+        Var* v = early ? early : add_local(name, ty, dloc);
+        d->var = v;
+        d->expr = copy_array(var_ref(v, dloc), init, dloc, true);
+        group->list().push_back(d);
+        register_live(v);
     } else if (cxx() && ty->kind == TypeKind::Array && ty->base->kind == TypeKind::Array && !init && [&] {
                    Type* t = ty->elem();
                    return t->is_struct() && needs_construction(t);
@@ -3863,10 +3939,177 @@ Stmt* Parser::list_expansion() {
     return close_scope_after(prefix, loc);
 }
 
+// Only expand_omp emits these unspellable statement markers. Keep C lookup
+// and conversions while reusing capture analysis and native worker relocations.
+Stmt* Parser::omp_c_statement() {
+    Token marker = next();
+    SrcLoc loc = marker.loc();
+    StringView op = interner().name(marker.sym);
+    expect(Tok::LParen);
+    if (op == "__ftl.omp.c.copy") {
+        Expr* dst = assignment();
+        expect(Tok::Comma);
+        Expr* src = assignment();
+        expect(Tok::RParen);
+        expect(Tok::Semi);
+        Type* dynamic = vla_type_of(dst);
+        if (!dynamic) dynamic = vla_type_of(src);
+        if (dynamic) {
+            auto address = [&](Expr* e) { return cast(e->ty->kind == TypeKind::Array ? addr_of(e) : e, ptr(void_type)); };
+            Vec<Expr*> args{address(dst), address(src), size_expr(dynamic)};
+            return expr_stmt(lex_options.native_object ? native_vla_call("memcpy", ptr(void_type), std::move(args), loc)
+                                                        : rt_call("memcpy", std::move(args), loc), loc);
+        }
+        return expr_stmt(dst->ty->kind == TypeKind::Array ? copy_array(dst, src, loc, true) : assign(dst, src), loc);
+    }
+    if (op == "__ftl.omp.c.ref") {
+        // Bind a reduction to the runtime's per-thread slot.
+        Token id = expect(Tok::Ident);
+        expect(Tok::Comma);
+        Expr* slot = assignment();
+        expect(Tok::RParen);
+        expect(Tok::Semi);
+        if (!slot->ty->is_ptr()) fatal(loc, "invalid OpenMP task reduction slot");
+        Var* ref = add_local(id.sym, Types::ref(slot->ty->base), loc);
+        Stmt* bind = decl_stmt(ref, loc);
+        bind->expr = assign(var_node(ref, slot->ty, loc), slot);
+        return bind;
+    }
+
+    bool loop = op == "__ftl.omp.c.taskloop";
+    bool detach = op == "__ftl.omp.c.detach";
+    bool task = detach || op == "__ftl.omp.c.task";
+    Vec<Expr*> options;
+    for (unsigned k = 0; k < (loop ? 4 : task ? 5 : 2); ++k) {
+        options.push_back(decay(assignment()));
+        expect(Tok::Comma);
+    }
+    if (!loop && !task && !options[0]->ty->is_integer()) fatal(loc, "expected an integral OpenMP thread count");
+    Expr* closure = lambda(loc);
+    expect(Tok::RParen);
+    expect(Tok::Semi);
+    Expr* data = comma_last(closure);
+    if (!data->ty->is_struct() || !data->ty->sd || data->ty->sd->methods.empty() || !trivially_copyable(data->ty))
+        fatal(loc, "invalid OpenMP worker closure");
+    Func* worker = data->ty->sd->methods[0];
+    if (worker->ty->base != void_type || worker->ty->params.size() != 1)
+        fatal(loc, "invalid OpenMP worker signature");
+    auto check_field = [&](usize k, StringView name) {
+        const auto& fields = data->ty->sd->fields;
+        if (k >= fields.size() || fields[k].offset != 8*k || fields[k].ty->size != 8
+            || interner().name(fields[k].name) != name)
+            fatal(loc, "invalid OpenMP task packet layout");
+    };
+    if (loop) {
+        check_field(0, "__ftl_b");
+        check_field(1, "__ftl_e");
+    } else if (detach) check_field(0, "__ftl_event");
+    worker->attrs |= FnAttr::Internal;
+    if (op == "__ftl.omp.c.first" || loop) {
+        // Parallel workers share one source packet. Taskloop may reuse a
+        // packet for several chunks. Give each invocation its own snapshot.
+        Override host(fn_, worker);
+        Var* local = new_temp(data->ty, loc);
+        Var* self = worker->params[0];
+        Stmt* init = decl_stmt(local, loc);
+        init->expr = assign(var_ref(local, loc), deref(var_ref(self, loc), loc));
+        Stmt* rebind = expr_stmt(assign(var_ref(self, loc), addr_of(var_ref(local, loc))), loc);
+        auto& statements = worker->body->list();
+        statements.insert(statements.begin(), rebind);
+        statements.insert(statements.begin(), init);
+    }
+    use(worker);
+    Var* address = new_global("__ftl_worker." + std::to_string(global_serial_++), int_type);
+    prog_.native_workers.push_back({worker, address});
+    Type* vp = ptr(void_type);
+    Vec<Expr*> args{cast(addr_of(var_ref(address, loc)), vp), cast(addr_of(data), vp)};
+    if (task || loop) {
+        // C packets are trivially copyable. libgomp owns the deferred copy.
+        args.push_back(int_lit(0, vp, loc));
+        args.push_back(int_lit(max(1u, data->ty->size), long_type, loc));
+        args.push_back(int_lit(data->ty->align, long_type, loc));
+    }
+    if (loop) {
+        args.push_back(cast(options[0], uint_type));
+        args.push_back(cast(options[1], ulong_type));
+        args.push_back(cast(options[2], int_type));
+        args.push_back(int_lit(0, ulong_type, loc));
+        args.push_back(cast(options[3], ulong_type));
+        args.push_back(int_lit(1, ulong_type, loc));
+    } else if (task) {
+        args.push_back(cast(options[0], bool_type));
+        args.push_back(cast(options[1], uint_type));
+        args.push_back(cast(options[2], ptr(vp)));
+        args.push_back(cast(options[3], int_type));
+        args.push_back(cast(options[4], vp));
+    } else {
+        args.push_back(cast(options[0], uint_type));
+        args.push_back(cast(options[1], uint_type));
+    }
+    Vec<Type*> params;
+    for (Expr* arg : args) params.push_back(arg->ty);
+    StringView name = loop ? "GOMP_taskloop_ull" : task ? "GOMP_task" : "GOMP_parallel";
+    Func* launch = internal_func(interner().intern(name), void_type, params);
+    launch->extern_c = launch->strict_noexcept = true;
+    return expr_stmt(comma(closure, call(launch, std::move(args), loc)), loc);
+}
+
 Stmt* Parser::statement_inner() {
     const Token& t = peek();
     SrcLoc loc = t.loc();
     u8 unroll = t.suffix;
+    if (!cxx() && (lex_options.native_omp || lex_options.omp_simd_only) && t.kind == Tok::Ident
+        && interner().name(t.sym).starts_with("__ftl.omp.c."))
+        return omp_c_statement();
+    if (lex_options.native_omp && t.kind == Tok::Ident) {
+        if (omp_threadprivate()) return mk_stmt(StmtKind::Empty, loc);
+        StringView op = interner().name(t.sym);
+        if (op == "__ftl.omp.item" || op == "__ftl.omp.copyin" || op == "__ftl.omp.copyprivate"
+            || op == "__ftl.omp.workshared" || op == "__ftl.omp.referenced") {
+            next();
+            const Token& id = expect(Tok::Ident);
+            const Entry* e = lookup(id.sym);
+            expect(Tok::Semi);
+            if (e && e->kind == EntryKind::Var) {
+                auto* v = static_cast<Var*>(e->p);
+                if (op == "__ftl.omp.copyin") {
+                    if (!v->tls) fatal(loc, "OpenMP copyin requires a threadprivate variable");
+                } else if (op == "__ftl.omp.copyprivate") {
+                    bool priv = !v->global && contains(fn_->locals, v) && !omp_static_refs_.contains(v);
+                    if (!priv && !lambdas_.empty()) {
+                        auto* l = lambdas_.back();
+                        priv = any_of(l->caps, [&](const auto& c) { return c.var == v && !c.by_ref; })
+                            || any_of(l->omp_locals, [&](const auto& p) { return p.first == v; });
+                    }
+                    if (!v->tls && !priv)
+                        fatal(loc, "OpenMP copyprivate requires a private or threadprivate variable");
+                } else {
+                    if (v->tls) fatal(loc, "threadprivate variable in OpenMP data-sharing clause");
+                    // A nested shared or firstprivate clause references
+                    // the enclosing variable even if its body never does.
+                    if (op == "__ftl.omp.referenced") use_var(v, loc);
+                    if (op == "__ftl.omp.workshared") {
+                        // Orphaned worksharing routines can receive a
+                        // reference to a shared object from their caller.
+                        bool shared = v->global || (v->ty->kind == TypeKind::Ref
+                            && (lambdas_.empty() || (contains(fn_->locals, v) && omp_static_refs_.contains(v))));
+                        if (!shared && !lambdas_.empty() && !contains(fn_->locals, v)) {
+                            auto* l = lambdas_.back();
+                            shared = l->default_ref && l->omp == LambdaCtx::Omp::Parallel;
+                            for (auto [ev, ref] : l->explicit_caps) if (ev == v) shared = ref;
+                        }
+                        if (!shared) fatal(loc, "OpenMP firstprivate or lastprivate variable is private in outer context");
+                    }
+                }
+            } else if (this_var_) {
+                Vec<Token> member_name{id};
+                Expr* member = parse_synthetic(member_name, false);
+                if (!member->is_lvalue() || member->bit_width)
+                    fatal(loc, "expected an addressable OpenMP data item");
+            } else fatal(loc, "expected a variable in OpenMP data-sharing clause");
+            return mk_stmt(StmtKind::Empty, loc);
+        }
+    }
     if (lex_options.cxx26 && t.kind == Tok::KwTemplate && peek(1).kind == Tok::KwFor)
         return list_expansion();
     if (consteval_block()) return mk_stmt(StmtKind::Empty, loc);
@@ -4054,6 +4297,26 @@ Stmt* Parser::statement_inner() {
             next();
             Stmt* s = mk_stmt(StmtKind::For, loc);
             s->unroll = unroll;
+            Expr* simd_guard = nullptr;
+            if (peek().kind == Tok::Ident && interner().name(peek().sym) == "__ftl.omp.simd.guard") {
+                next();
+                simd_guard = rvalue(primary());
+            }
+            i64 width = 8;
+            if (peek().kind == Tok::Ident && interner().name(peek().sym) == "__ftl.omp.simd.width") {
+                next();
+                if (!constant_int(rvalue(primary()), &width) || width <= 0) width = 0;
+                if (width > 8) width = 8;
+            }
+            while (peek().kind == Tok::Ident && interner().name(peek().sym) == "__ftl.omp.simd.sum") {
+                next();
+                const Entry* e = lookup(expect(Tok::Ident).sym);
+                if (!fn_ || !e || e->kind != EntryKind::Var) continue;
+                Var* v = static_cast<Var*>(e->p);
+                if (!v->global && v->ty->is_float() && v->ty->size * width >= 16)
+                    fn_->simd_sums = arena().make<Func::SimdSum>(
+                        Func::SimdSum{s, v, fn_->simd_sums, simd_guard, v->ty->size * width < 32});
+            }
             expect(Tok::LParen);
             push_scope();
             auto range_for_decl = [&]() -> Stmt* {

@@ -243,6 +243,25 @@ void Parser::enable_native_cleanup(Func* callee) {
     callee->attrs |= FnAttr::NoInline;
 }
 
+// The internal va_list is not a SysV va_list. For an external call the
+// promoted argument types give us the complete ABI for this call site.
+Func* Parser::native_variadic_target(String name, Type* result, const Vec<Expr*>& args, SrcLoc loc) {
+    Vec<Type*> params;
+    for (Expr* a : args) {
+        Type* t = a->ty;
+        bool scalar = (t->is_integer() && t->size <= 8 && !t->bitw)
+            || (t->kind == TypeKind::Float && t->size == 4 && !t->alt)
+            || (t->kind == TypeKind::Double && t->size == 8 && !t->alt)
+            || (t->kind == TypeKind::Ptr && !t->mem_of);
+        if (!scalar) fatal(loc, "unsupported native variadic argument type '{}'", Types::display(t));
+        params.push_back(t);
+    }
+    Func* host = internal_func(interner().intern("<native variadic:" + name + ">"), result, params);
+    host->extern_c = host->native_variadic = true;
+    prog_.native_cxx_names.emplace(host, std::move(name));
+    return host;
+}
+
 Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
     use(f);
     Expr* e = mk(ExprKind::Call, f->ty->base, loc);
@@ -293,7 +312,20 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
                 }
         args[i] = i < ps.size() ? convert_arg(args[i], ps[i]) : promote_vararg(args[i]);
     }
-    if (packs_varargs(f) && !unevaluated()) args = pack_varargs(std::move(args), ps.size(), loc);
+    if (packs_varargs(f) && !unevaluated() && lex_options.native_object && !in_runtime()) {
+        StringView name = interner().name(f->name);
+        bool external = !f->runtime && !f->body && !f->hidden && !f->cls && !f->native_indirect
+                     && !f->dispatcher && !(f->attrs & FnAttr::Internal) && (f->extern_c || !cxx());
+        bool format = f->c_runtime && !f->user_def && !f->cls && !f->ns
+                   && (name == "printf" || name == "sprintf" || name == "snprintf");
+        if (external || format) {
+            e->fn = native_variadic_target(String(name), f->ty->base, args, loc);
+            e->fn->strict_noexcept = format || f->strict_noexcept;
+            e->fn->native_cleanup = f->native_cleanup;
+            e->fn->strict_noexcept = f->strict_noexcept || format;
+            use(e->fn);
+        } else args = pack_varargs(std::move(args), ps.size(), loc);
+    } else if (packs_varargs(f) && !unevaluated()) args = pack_varargs(std::move(args), ps.size(), loc);
     if (e->b && !temps_.empty()) {
         note_exc_first();
         usize outer = 0, from = 0;
@@ -363,6 +395,18 @@ Expr* Parser::immediate_call(Expr* e) {
     if (in_pattern_ || soft_depth > 0 || consteval_depth_ || unevaluated() || (fn_ && fn_->constexpr_kind == 3)) return e;
     Type* t = e->ty;
     bool strict = !fn_ || fn_->constexpr_kind == 1 || (fn_->constexpr_kind == 0 && !fn_->cls && !fn_->tmpl_inst);
+    if (lex_options.reflection && t->is_ptr() && !t->mem_of) {
+        // A consteval wrapper may return a pointer into a promoted object.
+        // Preserve the symbol and byte offset without lowering its body.
+        ConstVal value = const_value(e);
+        if (value.kind == ConstVal::Sym && value.var && value.var->global && !value.var->tls
+            && value.i >= 0 && u64(value.i) <= value.var->ty->size) {
+            Expr* a = addr_of(var_ref(value.var, e->loc));
+            if (value.i) a = bin(ExprKind::Add, char_ptr_type, cast(a, char_ptr_type), int_lit(value.i, long_type, e->loc));
+            return cast(a, t);
+        }
+        if (value.kind == ConstVal::Int && !value.i) return int_lit(0, t, e->loc);
+    }
     if (!escalated_.empty() && escalated_.contains(e->fn)) {
         if (i64 v; (t->is_integer() || t->kind == TypeKind::Bool) && const_eval(e, &v))
             return int_lit(v, t, e->loc);
@@ -494,6 +538,10 @@ Expr* Parser::addr_of(Expr* e) {
                                         : func_address(e->fn, e->loc);
     if (e->kind == ExprKind::Deref) {
         Expr* r = e->a;
+        // A deferred extraction needs its reference result type to select
+        // the appropriate overload when constant evaluation reaches it.
+        if (r->kind == ExprKind::Reflection && r->ty->kind == TypeKind::Ref)
+            return un(ExprKind::AddrOf, ptr(e->ty), e);
         if (r->ty->kind == TypeKind::Ref || r->kind == ExprKind::Var) {
             r = mk(e->a->kind, e->a->ty, e->a->loc);
             *r = *e->a;
@@ -2679,7 +2727,8 @@ bool Parser::has_effects(Expr* e) {
         case ExprKind::Member:
         case ExprKind::Sqrt:
         case ExprKind::FRound: return has_effects(e->a);
-        case ExprKind::Reflection: return has_effects(e->a) || (e->b && has_effects(e->b));
+        case ExprKind::Reflection: return interner().name(u32(e->ival)) == "define_aggregate"
+            || has_effects(e->a) || (e->b && has_effects(e->b));
         case ExprKind::Comma:
         case ExprKind::Ovf: return has_effects(e->a) || has_effects(e->b);
         default: return true;

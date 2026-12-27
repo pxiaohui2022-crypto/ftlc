@@ -2808,8 +2808,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool is_imm32(Inst* v) const { return v->op == Op::Const && fits_i32(v->imm); }
     static constexpr i32 sym_placeholder = INT32_MAX;
     bool native_data_addr(Inst* i) const {
-        return native_object_ && i->op == Op::GlobalAddr && i->imm >= 0 && !is_tls_addr(i)
-            && !mod_.native_workers.contains(i32(i->imm));
+        if (!native_object_) return false;
+        // A SIB byte cannot combine an index with RIP. Materialize an
+        // address before folding any indexed use, including literal pools.
+        if (i->op == Op::StrAddr || (i->op == Op::GlobalAddr && i->imm < 0))
+            return any_of(uses_[i->id], [](const Inst* use) { return use->op == Op::Add; });
+        return i->op == Op::GlobalAddr && !is_tls_addr(i) && !mod_.native_workers.contains(i32(i->imm));
     }
     bool is_sym_imm(Inst* v) const {
         if (native_object_) return false; // Materialize addresses with RIP-relative LEA.
@@ -6780,15 +6784,19 @@ class FuncGen : public FuncAlloc<FuncGen> {
             return;
         }
         switch (i->op) {
+            case Op::StrAddr:
             case Op::GlobalAddr: {
                 Reg d = dest(i, STmp);
                 if (native_data_addr(i)) {
                     // Bind interposable objects through the GOT. Materialize
                     // the base before applying any index or field offset.
                     MemRef mr;
-                    mr.sym = i32(i->imm);
+                    mr.is_string = i->op == Op::StrAddr;
+                    mr.local = !mr.is_string && i->imm < 0;
+                    mr.sym = i32(mr.local ? -1 - i->imm : i->imm);
                     with_mem(mr, [&](const Mem& m) {
-                        if (mod_.globals[i->imm].native_public || mod_.native_callbacks.contains(i32(i->imm))) a_.mov_rm(d, m, true);
+                        if (!mr.local && !mr.is_string
+                            && (mod_.globals[i->imm].native_public || mod_.native_callbacks.contains(i32(i->imm)))) a_.mov_rm(d, m, true);
                         else a_.lea(d, m);
                     });
                     return finish(i, d);
@@ -7526,7 +7534,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                         if (dbg_) [[unlikely]] cfi_frame(framed_);
                         return;
                     }
-                    if (native_object_ && i->callee->undefined && i->callee->name == "printf")
+                    if (native_object_ && i->callee->undefined && i->callee->native_variadic)
                         a_.mov_ri(RAX, fi, false);
                     out_.calls.push_back({a_.jmp(), i->callee});
                     if (dbg_) [[unlikely]] cfi_frame(framed_);
@@ -7612,7 +7620,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     out_.calls.push_back({a_.last_abs_disp, i->callee, true});
                 } else {
                     // SysV variadic calls pass the vector register count in AL.
-                    if (native_object_ && i->callee->undefined && i->callee->name == "printf")
+                    if (native_object_ && i->callee->undefined && i->callee->native_variadic)
                         a_.mov_ri(RAX, fi, false);
                     // The psABI TLSGD sequence has fixed prefixes so the linker can
                     // relax the LEA + resolver call to an executable's local access.

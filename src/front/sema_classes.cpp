@@ -197,20 +197,35 @@ void Parser::define_pending_var_templates() {
     }
 }
 
-Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
+Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc, Vec<TArg>* given, bool declaration_only) {
     tree_lossy_ = true;
     usize var_init = td->var_init;
     TemplateDef* ooc = var_init ? nullptr : member_var_template_ooc(td, &var_init);
-    Vec<TArg> targs = template_args(td, parse_template_arg_list(td));
+    Vec<TArg> targs = template_args(td, given ? std::move(*given) : parse_template_arg_list(td));
     if (!var_init && (in_runtime() || !td->owner || !td->owner->is_struct() || any_dependent(targs)))
         fatal(loc, "static member variable template '{}' is used before its definition",
               String(interner().name(td->name)));
     auto tkey = [&](const char* kind) { return kind + std::to_string(reinterpret_cast<uptr>(td)) + ":" + targ_key(targs); };
     u32 obj_align = 0;
+    String native;
+    bool internal = td->is_static && !td->owner && !native_template_module(td).empty();
+    bool strong = false, imported = false;
+    usize init_mark = 0;
+    if (parse_setup.native_module_at && !td->runtime && !in_pattern_ && !any_dependent(targs))
+        if (String raw = native_template_id(td, targs, loc); !raw.empty()) native = native_template_symbol(raw, loc);
     auto new_object = [&](Type* t) {
         Var* g = new_global("__vtmpl" + std::to_string(var_tmpl_objects_.size()), t);
         g->loc = loc;
         g->align = u16(max<u32>(g->align, obj_align));
+        if (strong) {
+            prog_.native_data[g] = native;
+            g->undefined = imported;
+        } else if (internal) prog_.native_data.try_emplace(g);
+        else if (!native.empty()) {
+            native_inline_storage(g, loc);
+            native_template_statics_.insert(g);
+            prog_.native_data[g] = native;
+        }
         return g;
     };
     if (vtmpl_any_pending_ && var_init && !any_dependent(targs))
@@ -264,6 +279,11 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
     Vec<TArg> out;
     if (TemplateDef* ps = any_dep ? nullptr : pick_partial(primary, targs, out)) {
         td = ps;
+        if (!native.empty() && native_strong_specs_.contains(ps)) {
+            strong = true;
+            imported = parse_setup.native_module_imported(toks_[ps->args_pos].loc());
+            if (imported) init_mark = global_init_func()->body->list().size();
+        }
         b.clear();
         pair_params(ps->params, out, b);
     }
@@ -271,6 +291,7 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
     auto done = [&](Var* g) {
         pop_scope();
         restore(st);
+        if (imported) global_init_->body->list().resize(native_init_start(init_mark));
         if (vtmpl_any_extern_ && !g->undefined)
             if (auto it = var_tmpl_objects_.find(tkey("extern:")); it != var_tmpl_objects_.end() && it->second->undefined) {
                 Var* ev = it->second;
@@ -320,6 +341,14 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
     }
     bool ref_decl = is(Tok::Amp) || is(Tok::AmpAmp);
     bool rref_decl = is(Tok::AmpAmp);
+    if (declaration_only) {
+        // Substitution checks the declaration, without evaluating a variable
+        // template's initializer or adding it to the startup sequence.
+        bool valid = deduced || (vt && vt->kind != TypeKind::Void && vt->kind != TypeKind::Func);
+        pop_scope();
+        restore(st);
+        return valid ? int_lit(1, bool_type, loc) : nullptr;
+    }
     pos_ = td == primary ? var_init : td->var_init;
     if (vds.is_extern && is(Tok::Semi) && !any_dep) {
         Var*& g = var_tmpl_objects_[tkey("extern:")];
@@ -350,6 +379,9 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
         }
         pos_ = td == primary ? var_init : td->var_init;
     }
+    // Keep the shared startup function even if this is the first
+    // non-local initializer in the importing translation unit.
+    if (internal || !native.empty()) global_init_func();
     struct InitRedirect {
         Func*& slot;
         Func* saved;
@@ -552,6 +584,7 @@ parse_init:
     if (is_const) {
         vtmpl_const_expr_ = r;
         if (!any_dep) vtmpl_const_key_ = memo ? memo_key : tkey("");
+        if (!native.empty()) native_vtmpl_const_.try_emplace(vtmpl_const_key_, std::move(native));
     }
     return r;
 }
@@ -567,6 +600,10 @@ Expr* Parser::vtmpl_object(Expr* e, SrcLoc loc) {
             write_const(v, e->ty, e, 0);
         }
         v->has_init = v->is_const = v->const_agg = v->ro_image = true;
+        if (auto it = native_vtmpl_const_.find(vtmpl_const_key_); it != native_vtmpl_const_.end()) {
+            native_inline_storage(v, loc);
+            prog_.native_data[v] = it->second;
+        }
         g = v;
     }
     return var_ref(g, loc);
@@ -660,6 +697,7 @@ LexResult::AttrRec Parser::attrs_in(usize from, usize to) const {
             continue;
         r.at = it->at;
         r.fn |= it->fn;
+        r.nothrow |= it->nothrow;
         r.align = max(r.align, it->align);
         r.nonnull |= it->nonnull;
         r.isa |= it->isa;
@@ -672,11 +710,16 @@ LexResult::AttrRec Parser::attrs_in(usize from, usize to) const {
 }
 
 u16 Parser::declaration_attrs(Func* f, usize from, usize to) {
+    if (lex_options.reflection && !in_runtime() && !meta_function_sites_[f].name.line)
+        meta_function_sites_[f].name = meta_name_site(f->cls ? f->method : f->name, from, to);
     if (pragma_weak(f->name) && !in_runtime()) f->attrs |= FnAttr::Weak, made_weak(f);
     if (lx_.attrs.empty() || in_runtime()) return 0;
+    if (!lx_.annotation_tokens.empty()) meta_named_annotations(reflected_function(f), f->cls ? f->method : f->name, from, to);
     LexResult::AttrRec a = attrs_in(from, to);
     if (!a.at) return 0;
     if (a.fn & FnAttr::AlwaysInline) f->always_inline = true;
+    // GNU omp.h uses __attribute__((__nothrow__)) in C and throw() in C++.
+    if (!cxx() && a.nothrow) f->strict_noexcept = true;
     f->attrs |= u16(a.fn & ~FnAttr::AlwaysInline);
     if (a.format) format_attr_[f] = a.format;
     if (a.msg && (a.fn & (FnAttr::NoDiscard | FnAttr::Deprecated))) attr_msg_[f] = &lx_.attr_texts[a.msg - 1];
@@ -2073,6 +2116,7 @@ Type* Parser::class_body(Type* st, u32 name) {
     };
     if (accept(Tok::Colon)) {
         do {
+            usize base_at = pos_;
             bool is_virt = false;
             u8 hide = hidden ? 2 : 0;
             while (is_ident(S_public) || is_ident(S_private) || is_ident(S_protected) || is_ident(S_virtual)) {
@@ -2127,6 +2171,12 @@ Type* Parser::class_body(Type* st, u32 name) {
             if (b->sd->is_final && cxx()) [[unlikely]]
                 fatal(toks_[spec_at].loc(), "cannot derive from 'final' base '{}' in derived type '{}'",
                       Types::display(b), Types::display(st));
+            if (lex_options.reflection && !in_runtime()) {
+                auto& sites = meta_type_sites_[st].bases;
+                sites.resize(bases.size() + 1);
+                sites.back() = toks_[base_at].loc();
+            }
+            if (!lx_.annotation_tokens.empty()) meta_declaration_annotations({MetaKind::Base, st, bases.size()}, base_at);
             bases.push_back(b);
             flags.push_back({is_virt, hide, dep});
         } while (accept(Tok::Comma));
@@ -2263,7 +2313,30 @@ Type* Parser::class_body(Type* st, u32 name) {
     sd->std_array = !sd->user_class && sd->tmpl && sd->tmpl->runtime && is_hook(sd->tmpl->name, HookId::lib_array);
     sd->std_span = !sd->user_class && sd->tmpl && sd->tmpl->runtime && interner().name(sd->tmpl->name) == "span";
     sd->local_class = fn_ != nullptr;
+    usize meta_mark = 0;
     auto flush_access = [&] {
+        if (lex_options.reflection && sd->user_class) {
+            auto& order = meta_members_[sd];
+            for (usize i = meta_mark; i < order.size(); ++i)
+                if (order[i].function) order[i].function->access = acc;
+            for (usize i = mark_nested; i < sd->nested.size(); ++i)
+                order.push_back(nested_entity(st, sd->nested[i].first, sd->nested[i].second));
+            for (usize i = mark_fields; i < sd->fields.size(); ++i)
+                if (!sd->fields[i].anon_of) order.push_back({MetaKind::Member, st, i});
+            for (usize i = mark_statics; i < sd->statics.size(); ++i) {
+                MetaEntity m{MetaKind::Variable, st};
+                m.variable = sd->statics[i].second;
+                order.push_back(m);
+            }
+            for (usize i = mark_methods; i < sd->methods.size(); ++i)
+                if (!sd->methods[i]->tmpl_inst) order.push_back(reflected_function(sd->methods[i]));
+            for (usize i = mark_tmpls; i < sd->member_templates.size(); ++i)
+                if (!friend_tmpls_.contains(sd->member_templates[i]))
+                    order.push_back({MetaKind::Template, void_type, 0, sd->member_templates[i]});
+            for (usize i = mark_ntmpls; i < sd->nested_templates.size(); ++i)
+                order.push_back({MetaKind::Template, void_type, 0, sd->nested_templates[i].second});
+            meta_mark = order.size();
+        }
         if (acc && sd->user_class) {
             for (usize i = mark_fields; i < sd->fields.size(); ++i) sd->nonpub.push_back({sd->fields[i].name, acc});
             for (usize i = mark_statics; i < sd->statics.size(); ++i) sd->nonpub.push_back({sd->statics[i].first, acc});
@@ -2286,6 +2359,9 @@ Type* Parser::class_body(Type* st, u32 name) {
     bool nx_deferrable = cxx() && !sd->polymorphic && implicit_instance(sd) && !in_pattern_;
     usize nx_first = nx_defer_.size();
     while (!accept(Tok::RBrace)) {
+        // Once the parser separates fields, methods and nested declarations
+        // their interleaved source order cannot be recovered from the layout.
+        if (lex_options.reflection && sd->user_class) flush_access();
         decl_types_lazy_ = false;
         if (peek().kind == Tok::Ident && peek(1).kind == Tok::Colon) {
             u32 a = peek().sym;
@@ -2298,6 +2374,7 @@ Type* Parser::class_body(Type* st, u32 name) {
             }
         }
         if (accept(Tok::Semi)) continue;
+        if (lex_options.native_omp && omp_threadprivate(sd)) continue;
         if (pos_ < user_start_ && lib_attr_ahead()) {
             lib_fn_attributes();
             continue;
@@ -2994,6 +3071,8 @@ Type* Parser::class_body(Type* st, u32 name) {
                     break;
                 }
                 if (is_friend) {
+                    if (!is(Tok::LBrace) && !is(Tok::LazyBody))
+                        meta_forbid_annotations(member_from, decl_end, "annotation on a non-defining friend declaration");
                     bool qualified = false;
                     for (usize k = decl_from; k < decl_end && toks_[k].kind != Tok::LParen && !qualified; ++k)
                         qualified = toks_[k].kind == Tok::ColonColon;
@@ -3058,8 +3137,11 @@ Type* Parser::class_body(Type* st, u32 name) {
                 break;
             }
             if (is_static || ds.is_static) {
-                if (lex_options.native_object && ds.is_tls && !in_runtime())
-                    fatal(dloc, "--native-object: TLS static data members are unsupported");
+                Override tls(ds.is_tls, ds.is_tls || (lex_options.native_omp && omp_tls_declaration(fname)));
+                bool native_tls = lex_options.native_object && ds.is_tls && !in_runtime();
+                if (native_tls && (is_inline || ds.is_inline || ds.is_constexpr || is_constexpr
+                    || ft->kind == TypeKind::Ref || sd->local_class))
+                    fatal(dloc, "--native-object: unsupported inline, local or reference TLS member");
                 Var* g = arena().make<Var>();
                 String full = String(interner().name(sd->name)) + "::" + String(interner().name(fname));
                 g->name = interner().intern(full);
@@ -3071,12 +3153,30 @@ Type* Parser::class_body(Type* st, u32 name) {
                 if (cxx() && !in_runtime() && ft->kind != TypeKind::Ref)
                     g->cv = dcv | (ds.is_constexpr || is_constexpr ? Var::obj_const : 0);
                 g->loc = dloc;
+                bool module_static = !sd->local_class && native_class_modules_.contains(sd)
+                    && (!sd->ns || ns_prefix(sd->ns).find("(anonymous") == String::npos);
+                usize init_start = 0;
+                if (module_static || native_tls) {
+                    // The class carries any module component; its static member
+                    // adds just one source name to the nested encoding.
+                    String scope = mangle_plain(st);
+                    if (scope.starts_with('N')) scope = scope.substr(1, scope.size()-2);
+                    StringView field = interner().name(fname);
+                    String raw = "N" + scope + std::to_string(field.size()) + String(field) + "E";
+                    if (sd->ns && ns_prefix(sd->ns).find("(anonymous") != String::npos)
+                        prog_.native_data.try_emplace(g);
+                    else prog_.native_data[g] = sd->tmpl ? native_template_symbol(raw, dloc) : "_Z" + raw;
+                    if (sd->tmpl) native_template_statics_.insert(g);
+                    g->undefined = !(is_inline || ds.is_inline || is_constexpr || ds.is_constexpr);
+                    if (native_tls) g->tls_undef = !constinit_vars_.contains(g) || destroy_runs_code(ft);
+                    init_start = global_init_func()->body->list().size();
+                }
                 struct InitRedirect {
                     Func*& slot;
                     Func* saved;
                     ~InitRedirect() { slot = saved; }
                 } redirect{global_init_, global_init_};
-                if (g->tls && cxx() && !in_runtime() && !fn_) {
+                if (g->tls && !g->undefined && cxx() && !in_runtime() && !fn_) {
                     Func* ti = tls_lazy_func(dloc);
                     g->tls_dyn = true;
                     redirect.saved = global_init_;
@@ -3092,7 +3192,15 @@ Type* Parser::class_body(Type* st, u32 name) {
                 auto add_static = [&] {
                     prog_.globals.push_back(g);
                     name_static();
+                    if (!lx_.annotation_tokens.empty()) {
+                        MetaEntity subject{MetaKind::Variable, st};
+                        subject.variable = g;
+                        meta_named_annotations(subject, fname, member_from, decl_end);
+                    }
                     note_section(g, member_from, decl_end);
+                    if (module_static && g->undefined && init && !(g->is_const && g->ty->is_integer() && g->const_init))
+                        fatal(dloc, "invalid in-class initializer for non-inline static member '{}'", interner().name(fname));
+                    if (module_static && !g->undefined) native_inline_storage(g, dloc);
                     if (init || is_inline || ds.is_inline)
                         static_dtor_only(g, static_objs_.size(), dloc, lazy_inst, false);
                 };
@@ -3106,11 +3214,18 @@ Type* Parser::class_body(Type* st, u32 name) {
                     usize mark;
                     bool on;
                     SrcLoc loc;
+                    Var* member;
+                    usize start;
                     void (Parser::*flush)(usize, SrcLoc) = &Parser::global_temps;
                     ~TempFlush() {
                         if (on) (p->*flush)(mark, loc);
+                        if (member) start = p->native_init_start(start);
+                        if (!member || p->global_init_->body->list().size() <= start) return;
+                        if (parse_setup.native_module_imported(loc))
+                            p->global_init_->body->list().resize(start);
+                        else if (member->native_inline_local) p->native_inline_init(member, start, loc);
                     }
-                } temp_flush{this, temps_.size(), dyn, dloc};
+                } temp_flush{this, temps_.size(), dyn, dloc, module_static && !sd->tmpl ? g : nullptr, init_start};
                 Type* sv_cls = cur_class_;
                 Var* sv_this = this_var_;
                 auto restore_scope = [&] {
@@ -3330,6 +3445,13 @@ Type* Parser::class_body(Type* st, u32 name) {
                 add_static();
                 continue;
             }
+            if (fname && lex_options.reflection && sd->user_class) {
+                auto& sites = meta_type_sites_[st].members;
+                sites.resize(sd->fields.size() + 1);
+                sites.back() = meta_name_site(fname, decl_from, decl_end);
+            }
+            if (fname && !lx_.annotation_tokens.empty())
+                meta_named_annotations({MetaKind::Member, st, sd->fields.size()}, fname, member_from, decl_end);
             auto bad_width = [&](SrcLoc wloc, const char* what) {
                 StringView n = interner().name(fname);
                 fatal_printf(wloc, what, int(n.size()), n.data());
@@ -3446,6 +3568,11 @@ Type* Parser::class_body(Type* st, u32 name) {
                         union_size = max(union_size, fname || target_bitfields_aapcs ? ft->size : layout_add(0, (u64{w} + 7) / 8));
                 }
                 if (fname && w) sd->fields.back().bit_group = bit_group;
+                if (lex_options.reflection && sd->user_class && !fname) {
+                    flush_access();
+                    meta_members_[sd].push_back({MetaKind::UnnamedBitField, st, meta_unnamed_.size()});
+                    meta_unnamed_.push_back({ft, bit_pos - w, w, acc, dloc});
+                }
                 if (fname && bpos) sd->fields.back().init_pos = bpos, sd->fields.back().uses_this = true;
                 off = layout_add(0, (bit_pos + 7) / 8);
                 continue;
@@ -4364,6 +4491,10 @@ void Parser::member_tail_rest(Func* f, Vec<Var*>& params, bool listed) {
                 && none_of(f->cls->sd->methods.vec, [](const Func* m) { return m->is_ctor && m->req_pos && m->ty->params.size() == 1u; })) {
                 deleted_default_ctors_.insert(f->cls->sd);
                 if (reason) deleted_special_reasons_.push_back({f, SmCtor});
+            }
+            if (lex_options.reflection && !in_runtime()) {
+                meta_deleted_.insert(f);
+                meta_members_[f->cls->sd].push_back(reflected_function(f));
             }
             std::erase(f->cls->sd->methods.vec, f);
             if (StringView mn = interner().name(f->method); !in_runtime() && mn.starts_with("operator ")
@@ -7592,6 +7723,10 @@ bool Parser::find_field_any(Type* cls, u32 name) {
 }
 
 void Parser::out_of_class_body(Type* cls, u32 name, Type* fty, Vec<Var*>& params, usize decl_from, bool is_inline) {
+    if (parse_setup.native_module_at && cls->sd && !in_runtime())
+        if (auto it = native_class_modules_.find(cls->sd); it != native_class_modules_.end()
+            && primary_module(it->second) != primary_module(native_module_at(peek().loc())))
+            fatal(peek().loc(), "definition of '{}' conflicts with a different module", interner().name(name));
     Func* target = nullptr;
     bool exact = false;
     ParamCv pcv = param_cv(fty, params);
@@ -7668,6 +7803,7 @@ void Parser::out_of_class_body(Type* cls, u32 name, Type* fty, Vec<Var*>& params
     if (is_inline && !target->declared_inline)
         target->declared_inline = target->inline_out_of_class = true;
     add_hidden_params(params, target->cls && !target->is_static ? cls : nullptr, target->ty->base);
+    if (!lx_.annotation_tokens.empty() && !in_runtime()) meta_parameter_annotations(target, params);
     for (usize i = 0; i < params.size(); ++i)
         if (params[i]->dflt_pos && i >= target->hidden) {
             if (target->defaults.size() <= i - target->hidden) target->defaults.resize(i - target->hidden + 1, 0);
@@ -8036,6 +8172,37 @@ static Type* native_vector_element(Type* t) {
     return elem;
 }
 
+String Parser::mangle_template_arg(const TArg& a) {
+    auto literal = [&](Type* vty, i64 value) {
+        Type* vt = vty && vty->is_integer() ? vty : int_type;
+        String l = "L" + mangle_plain(vt);
+        if (vt->is_unsigned()) l += std::to_string(u64(value));
+        else l += (value < 0 ? "n" : "") + std::to_string(value < 0 ? 0 - u64(value) : u64(value));
+        return l + "E";
+    };
+    if (is_arg_pack(a.ty)) {
+        String r = "J";
+        for (Type* e : a.ty->params) r += e->ntv ? literal(e->base, e->count) : mangle_plain(e);
+        return r + "E";
+    } else {
+        auto named = [&](u32 sym, const Func* f) {
+            StringView nm = interner().name(sym);
+            String q;
+            for (usize at = 0, c = 0; c != StringView::npos; at = c + 2) {
+                c = nm.find("::", at);
+                StringView s = nm.substr(at, c == StringView::npos ? c : c - at);
+                q += std::to_string(s.size()) + String(s);
+            }
+            if (nm.contains("::")) q = "N" + q + "E";
+            if (!f) return "L_Z" + q + "E";
+            for (usize i = f->hidden; i < f->ty->params.size(); ++i) q += mangle_plain(f->ty->params[i]);
+            return "XadL_Z" + q + (f->ty->variadic ? "z" : f->hidden >= f->ty->params.size() ? "v" : "") + "EE";
+        };
+        return a.ty ? mangle_plain(a.ty) : a.fn ? named(a.fn->name, a.fn) : a.obj && a.ref ? named(a.obj->name, nullptr)
+                                                                                  : literal(a.vty, a.value);
+    }
+}
+
 String Parser::mangle_plain(Type* t) {
     if (t->cv) return String(t->cv & Type::cv_volatile ? "V" : "") + (t->cv & Type::cv_const ? "K" : "") + mangle_plain(t->unq);
     if (t->is_enum)
@@ -8087,6 +8254,10 @@ String Parser::mangle_plain(Type* t) {
         }
     }
     switch (t->vkind()) {
+        case TypeKind::TParam:
+            if (!t->pack && t->count >= 0)
+                return t->count == 0 ? "T_" : "T" + std::to_string(t->count-1) + "_";
+            return Types::str(t);
         case TypeKind::Void: return "v";
         case TypeKind::Bool: return "b";
         case TypeKind::Char: return t->alt ? "a" : "c";
@@ -8125,7 +8296,9 @@ String Parser::mangle_plain(Type* t) {
             if (is_function_wrapper(t))
                 return (move_only_wrappers_.contains(t->sd) ? "St18move_only_functionI" : "St8functionI")
                      + mangle_plain(t->base) + "E";
-            StringView n = interner().name(t->sd->tmpl ? t->sd->tmpl->name : t->sd->linkage_name ? t->sd->linkage_name : t->sd->name);
+            TemplateDef* source = t->sd->tmpl;
+            if (!source && t->sd->spec_of && native_class_modules_.contains(t->sd)) source = t->sd->spec_of;
+            StringView n = interner().name(source ? source->name : t->sd->linkage_name ? t->sd->linkage_name : t->sd->name);
             if (n == "__ftl_i128" || n == "__ftl_u128") return n[6] == 'i' ? "n" : "o";
             if (is_sf(t)) {
                 static const char* const codes[] = {"e", "DF128_", "DF16_", "DF16b"};
@@ -8217,7 +8390,7 @@ String Parser::mangle_plain(Type* t) {
                 return "Z" + fe + "E" + std::to_string(n.size()) + String(n) + disc;
             }
             if (Type* o = t->sd->outer; o && !lib_class(t))
-                if (String om = mangle_plain(o); om.starts_with('N') || std::isdigit(u8(om[0]))) {
+                if (String om = mangle_plain(o); om.starts_with('N') || om.starts_with('W') || std::isdigit(u8(om[0]))) {
                     r = om.starts_with('N') ? om.substr(1, om.size() - 2) : om;
                     nested = true;
                 }
@@ -8225,39 +8398,10 @@ String Parser::mangle_plain(Type* t) {
                 if (auto it = native_class_modules_.find(t->sd); it != native_class_modules_.end())
                     r += itanium_module(it->second);
             r += r == "S" ? String(n) : std::to_string(n.size()) + String(n);
-            if (t->sd->tmpl) {
+            if (source) {
                 r += "I";
-                auto literal = [&](Type* vty, i64 value) {
-                    Type* vt = vty && vty->is_integer() ? vty : int_type;
-                    String l = "L" + mangle_plain(vt);
-                    if (vt->is_unsigned()) l += std::to_string(u64(value));
-                    else l += (value < 0 ? "n" : "") + std::to_string(value < 0 ? 0 - u64(value) : u64(value));
-                    return l + "E";
-                };
-                for (auto& b : t->sd->primary_args.empty() ? t->sd->bindings : t->sd->primary_args) {
-                    const TArg& a = b.second;
-                    if (a.ty && a.ty->kind == TypeKind::TParam && a.ty->pack && a.ty->count == Type::unknown_count) {
-                        r += "J";
-                        for (Type* e : a.ty->params) r += e->ntv ? literal(e->base, e->count) : mangle_plain(e);
-                        r += "E";
-                    } else {
-                        auto named = [&](u32 sym, const Func* f) {
-                            StringView nm = interner().name(sym);
-                            String q;
-                            for (usize at = 0, c = 0; c != StringView::npos; at = c + 2) {
-                                c = nm.find("::", at);
-                                StringView s = nm.substr(at, c == StringView::npos ? c : c - at);
-                                q += std::to_string(s.size()) + String(s);
-                            }
-                            if (nm.contains("::")) q = "N" + q + "E";
-                            if (!f) return "L_Z" + q + "E";
-                            for (usize i = f->hidden; i < f->ty->params.size(); ++i) q += mangle_plain(f->ty->params[i]);
-                            return "XadL_Z" + q + (f->ty->variadic ? "z" : f->hidden >= f->ty->params.size() ? "v" : "") + "EE";
-                        };
-                        r += a.ty ? mangle_plain(a.ty) : a.fn ? named(a.fn->name, a.fn) : a.obj && a.ref ? named(a.obj->name, nullptr)
-                                                                                                  : literal(a.vty, a.value);
-                    }
-                }
+                for (auto& b : t->sd->primary_args.empty() ? t->sd->bindings : t->sd->primary_args)
+                    r += mangle_template_arg(b.second);
                 r += "E";
             }
             return nested ? "N" + r + "E" : r;
@@ -8295,6 +8439,10 @@ struct ItaniumSubst {
         if (bad || i >= p.size()) return bad = true, p.size();
         char c = p[i];
         if (std::strchr("vbcahstijlmxyfdnoewz", c)) return i + 1;
+        if (c == 'T') {
+            while (++i < p.size() && std::isdigit(u8(p[i]))) {}
+            return i < p.size() && p[i] == '_' ? i + 1 : (bad = true, p.size());
+        }
         if (c == 'D') return p.substr(i, 3) == "DoF" ? skip(i + 2) : i + 2;
         if (c == 'K' || c == 'V' || c == 'P' || c == 'R' || c == 'O' || c == 'C') return skip(i + 1);
         if (c == 'M') return skip(skip(i + 1));
@@ -8391,6 +8539,11 @@ struct ItaniumSubst {
             i = e;
             return ref_of(usize(k));
         }
+        if (c == 'T') {
+            i = e;
+            table.push_back(key);
+            return String(key);
+        }
         String r;
         if (c == 'Z') {
             ++i;
@@ -8473,6 +8626,84 @@ struct ItaniumSubst {
         return nested ? (k_const ? "NK" : "N") + r + "E" : r;
     }
 };
+}
+
+String Parser::native_template_symbol(StringView raw, SrcLoc loc, StringView types, StringView quals) {
+    ItaniumSubst s{raw};
+    usize i = 0;
+    String name = s.name(i, raw.size(), true);
+    auto bad = [&] { fatal(loc, "--native-object: cannot encode template data symbol"); };
+    if (s.bad || i != raw.size() || name.empty()) bad();
+    if (!quals.empty()) name.insert(1, quals);
+    s.p = types;
+    for (i = 0; !s.bad && i < types.size();) name += s.type(i);
+    if (s.bad || i != types.size()) bad();
+    return "_Z" + name;
+}
+
+String Parser::native_template_id(TemplateDef* td, const Vec<TArg>& args, SrcLoc loc) {
+    StringView module = native_template_module(td);
+    if (module.empty() || td->runtime || (td->is_static && !td->owner)) return {};
+    String scope;
+    if (td->owner) {
+        scope = mangle_plain(td->owner);
+        if (scope.starts_with('N')) scope = scope.substr(1, scope.size() - 2);
+    } else {
+        for (u32 ns = td->ns; ns && !module_root(ns); ns = nss_[ns].parent) {
+            StringView part = interner().name(nss_[ns].sym);
+            if (part.empty() || part.starts_with("(anonymous")) return {};
+            scope = std::to_string(part.size()) + String(part) + scope;
+        }
+    }
+    StringView name = interner().name(td->name);
+    String raw = scope.empty() ? "" : "N" + scope;
+    if (!td->owner) raw += itanium_module(module);
+    raw += std::to_string(name.size()) + String(name) + "I";
+    for (const TArg& a : args) {
+        if (a.obj || a.fn || a.tt || (a.vty && !a.vty->is_integer()))
+            fatal(loc, "--native-object: unsupported module template argument");
+        raw += mangle_template_arg(a);
+    }
+    raw += scope.empty() ? "E" : "EE";
+    return raw;
+}
+
+String Parser::native_template_scope(Func* f, SrcLoc loc) {
+    String name, types, quals;
+    Type* sig = f->ty;
+    usize first = f->hidden;
+    if (TemplateDef* td = f->inst_of) {
+        Vec<TArg> args;
+        if (auto it = native_explicit_funcs_.find(f); it != native_explicit_funcs_.end())
+            args = it->second;
+        else {
+            if (!f->lazy || f->lazy->bindings.size() != td->params.size()) return {};
+            for (auto& [id, a] : f->lazy->bindings) args.push_back(a);
+        }
+        name = native_template_id(td, args, loc);
+        if (name.empty()) return {};
+        // The ABI uses the original dependent signature, with a return
+        // type, even if the concrete specialization has no parameters.
+        signature_pattern(td);
+        sig = td->pattern;
+        if (!sig || sig->kind != TypeKind::Func) return {};
+        first = 0;
+        static const char* const deduction[] = {"", "Da", "Dc", "RDa", "ODa"};
+        if (u8 written = written_auto(f)) types = deduction[written];
+        else types = mangle_plain(sig->base);
+    } else {
+        String scope = mangle_plain(f->cls);
+        if (scope.starts_with('N')) scope = scope.substr(1, scope.size() - 2);
+        StringView id = interner().name(f->method);
+        name = "N" + scope + std::to_string(id.size()) + String(id) + "E";
+    }
+    if (f->vol_method) quals += 'V';
+    if (f->const_method) quals += 'K';
+    if (f->ref_qual) quals += f->ref_qual == 2 ? 'O' : 'R';
+    for (usize i = first; i < sig->params.size(); ++i) types += mangle_plain(sig->params[i]);
+    if (sig->variadic) types += 'z';
+    else if (first == sig->params.size()) types += 'v';
+    return native_template_symbol(name, loc, types, quals);
 }
 
 String Parser::native_cxx_name(Func* f, bool local_scope) {
@@ -8939,14 +9170,19 @@ void Parser::flex_storage(Var* g, Type* ty, Expr* init) {
 }
 
 void Parser::native_inline_local(Var* g, u32 name, SrcLoc loc) {
-    if (!lex_options.native_object || in_runtime() || !fn_ || (fn_->attrs & FnAttr::Internal)
-        || !(fn_->declared_inline || fn_->in_class || fn_->tmpl_inst || fn_->constexpr_kind >= 2)) return;
+    if (!lex_options.native_object || in_runtime() || !fn_ || (fn_->attrs & FnAttr::Internal)) return;
+    if (!fn_->declared_inline && fn_->constexpr_kind < 2 && native_explicit_funcs_.contains(fn_)) return;
+    bool module_template = fn_->inst_of
+        ? !native_template_module(fn_->inst_of).empty()
+        : fn_->cls && fn_->cls->sd && fn_->cls->sd->tmpl && native_class_modules_.contains(fn_->cls->sd);
+    if (!(fn_->declared_inline || fn_->in_class || fn_->tmpl_inst || fn_->constexpr_kind >= 2 || module_template)) return;
     if (fn_->ns && ns_prefix(fn_->ns).find("(anonymous") != String::npos) return;
-    if (!g->tls && (!cxx() || fn_->tmpl_inst || fn_->extern_c)) return;
+    bool unsupported = !cxx() || (fn_->tmpl_inst && !module_template) || fn_->extern_c;
+    if (!g->tls && unsupported) return;
     // Itanium local name: Z <function encoding> E <entity name> [discriminator].
-    if (!cxx() || fn_->extern_c || fn_->tmpl_inst || fn_->is_ctor || fn_->method == S_dtor || g->ty->kind == TypeKind::Ref)
+    if (unsupported || fn_->is_ctor || fn_->method == S_dtor || g->ty->kind == TypeKind::Ref)
         fatal(loc, "--native-object: unsupported inline {} scope", g->tls ? "TLS" : "static");
-    String scope = native_cxx_name(fn_, true);
+    String scope = module_template ? native_template_scope(fn_, loc) : native_cxx_name(fn_, true);
     if (scope.empty()) fatal(loc, "--native-object: cannot encode inline {} scope", g->tls ? "TLS" : "static");
     scope.erase(0, 2);
     String id(interner().name(name));
@@ -8955,6 +9191,11 @@ void Parser::native_inline_local(Var* g, u32 name, SrcLoc loc) {
     for (const auto& s : fn_statics_)
         if (s.fn == fn_ && s.name == name && s.var != g) ++ordinal;
     if (ordinal) sym += ordinal <= 10 ? "_" + std::to_string(ordinal - 1) : "__" + std::to_string(ordinal - 1) + "_";
+    native_inline_storage(g, loc);
+    prog_.native_data[g] = std::move(sym);
+}
+
+void Parser::native_inline_storage(Var* g, SrcLoc loc) {
     // FTLC containers have a different representation from libstdc++.
     // Never coalesce their storage or guard with a foreign definition.
     auto owns = [](auto& self, Type* t) -> bool {
@@ -8966,7 +9207,6 @@ void Parser::native_inline_local(Var* g, u32 name, SrcLoc loc) {
     if (owns(owns, g->ty)) fatal(loc, "--native-object: incompatible container layout in inline {}",
                                  g->tls ? "TLS" : "static");
     g->native_inline_local = true;
-    prog_.native_data[g] = std::move(sym);
 }
 
 Expr* Parser::native_local_destructor(Var* g, SrcLoc loc) {
@@ -9006,7 +9246,7 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
     g->tls = guard->tls = tls;
     note_section(g, ds.from, pos_);
     if (ds.is_constinit) constinit_vars_.insert(g);
-    guard->lazy_guard = tls;
+    guard->lazy_guard = tls && !lex_options.native_object;
     if (!static_seq_) static_seq_ = new_global("__ftl_static_seq", long_type);
     declare(name, EntryKind::Var, g, 0, loc);
     fn_statics_.push_back({fn_, name, g});
@@ -9174,7 +9414,7 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
         }
     Type* et = ty->elem();
     bool observable_dtor = destroy_runs_code(ty);
-    bool native_dtor = native_guard || g->native_inline_local;
+    bool native_dtor = native_guard || g->native_inline_local || (tls && lex_options.native_object && !in_runtime());
     if (native_dtor && elem_needs_dtor(et)) observable_dtor = true;
     if (in_runtime() && et->is_class() && derives_from_named(et, "basic_streambuf")) observable_dtor = false;
     bool constexpr_obj = is_const && !no_ptr_int && et == ty;
@@ -9208,7 +9448,7 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
     // Register only after successful construction, before publishing the
     // guard. The host owns destruction at thread exit or DSO unload.
     if (native_dtor && observable_dtor) c = comma(c, native_local_destructor(g, loc));
-    if (g->native_inline_local && tls) {
+    if (native_dtor && tls) {
         s->body = expr_stmt(comma(c, assign(var_ref(guard, loc), int_lit(1, long_type, loc))), loc);
         s->body->likely = -1;
         return s;

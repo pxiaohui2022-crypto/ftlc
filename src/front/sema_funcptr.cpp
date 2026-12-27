@@ -116,7 +116,9 @@ Expr* Parser::func_address(Func* f, SrcLoc loc) {
     // Use an address operand that the ELF writer binds to its local text.
     if (lex_options.native_omp && fn_ && fn_->tmpl_inst && f->tmpl_inst && !in_runtime()
         && interner().name(fn_->name).starts_with("__ftl_omp_run") && vt->base == void_type
-        && vt->params.size() == 1 && vt->params[0]->kind == TypeKind::Ptr && vt->params[0]->base == void_type
+        && (vt->params.size() == 1 || (vt->params.size() == 2 && interner().name(f->name).starts_with("__ftl_omp_worker_construct")
+            && vt->params[1]->kind == TypeKind::Ptr && vt->params[1]->base == void_type))
+        && vt->params[0]->kind == TypeKind::Ptr && vt->params[0]->base == void_type
         && interner().name(f->name).starts_with("__ftl_omp_worker")) {
         use(f);
         Var* address = new_global("__ftl_worker." + std::to_string(global_serial_++), int_type);
@@ -414,6 +416,8 @@ Expr* Parser::member_pointer(SrcLoc loc) {
     return r;
 }
 Expr* Parser::member_pointer_at(SrcLoc loc) {
+    if (lex_options.reflection && is(Tok::LBrack) && peek(1).kind == Tok::Colon)
+        return reflected_member_pointer(reflection_splice(), loc);
     if (is(Tok::ColonColon) && peek(1).kind == Tok::Ident && peek(2).kind == Tok::ColonColon) next();
     if (!is(Tok::Ident)) return nullptr;
     usize start = pos_;

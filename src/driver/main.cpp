@@ -28,6 +28,7 @@ extern char** environ;
 namespace Ftl {
 extern const char* const runtime_source;
 extern const char* const prelude_source;
+extern const unsigned long long lib_source_hash;
 extern const char lib_image[];
 extern const unsigned long lib_image_size;
 }
@@ -240,7 +241,8 @@ struct Options {
     Vec<Lang> input_langs;
     String facts;
     String p1689_file, p1689_target;
-    String module_output, module_dir = ".ftlc-modules";
+    String module_output, module_dir = ".ftlc-modules", module_mapper;
+    Vec<String> prebuilt_dirs, module_files;
     UnorderedMap<String, String> module_paths;
     String plugin_out;
     String profile, pgo_train;
@@ -248,7 +250,10 @@ struct Options {
     u32 quote_count = 0;
     u32 system_from = 0;
     bool modules = false;
+    bool module_only = false, cxx_header = false;
+    bool precompile = false, pcm_input = false, pcm_output = false;
     bool header_unit = false;
+    bool system_header_unit = false, user_header_unit = false, builtin_unit = false;
     bool level_default = false;
     bool deps_only = false;
     Lang lang = Lang::ByExtension;
@@ -274,6 +279,9 @@ struct Options {
     bool gnu_vector_abi = false;
     bool gnu_string_abi = false;
     bool native_omp = false;
+    bool omp_specified = false;
+    bool omp_simd = false;
+    String omp_version = "200203";
     bool reflection = false;
     bool output_set = false;
     bool deps = false;
@@ -410,8 +418,11 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "  -fnative-cxx\taccept simple Itanium C++ free functions and methods in native mode\n"
      "  -fgnu-vector-abi\tuse the libstdc++ vector layout for supported scalar elements\n"
      "  -fgnu-string-abi\tuse the GNU C++11 std::string subset in native objects\n"
+     "  -fno-gnu-{vector,string}-abi\tdisable a default GNU layout in module mode\n"
      "--native-link\tcompile C ABI sources with FTLC and link native inputs using system cc (first option)\n"
-     "  -fopenmp\tenable a subset of C++ parallel and parallel for in the native modes\n"
+     "  -fopenmp\tcompile C++ OpenMP using native objects and link the host runtime\n"
+     "  -fno-openmp\tdisable OpenMP parallel regions and implicit runtime linking\n"
+     "  -fopenmp-version=N\t_OPENMP compatibility value (200203, 199810 or 0 to omit)\n"
      "-g\tadd debug information (-O0 unless -O is given)\n"
      "-E\tpreprocess only, to standard output\n"
      "-P\twith -E: no line markers\n"
@@ -450,6 +461,11 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-fcontracts\tC++26 contracts (experimental)\n"
      "-freflection\tExperimental C++26 type, member and enumerator reflection\n"
      "-fmodules\tbuild or import named C++ modules (x86-64 Linux)\n"
+     "-fmodules-ts\talias for -fmodules\n"
+     "-fmodule-mapper=FILE\tread a GCC-format module mapping file\n"
+     "-fmodule-only\tbuild the module interface without an object\n"
+     "--precompile\twrite a two-phase FTLC interface for a later object build\n"
+     "-fprebuilt-module-path=DIR\tsearch DIR for FTLC .pcm files\n"
      "-fmodule-header\tbuild a C++ header unit for import (experimental)\n"
      "-fmodules-cache-path=DIR\tstore and find FTLC module interfaces in DIR\n"
      "-fmodule-output=FILE\twrite a compiled interface to FILE\n"
@@ -891,6 +907,7 @@ Options parse_args(int argc, char** argv) {
     bool verbose = false;
     bool level_given = false;
     bool ssp_given = false;
+    bool vector_abi_set = false, string_abi_set = false;
     i64 cxx_year = 0;
     for (int i = 1; i < argc; ++i) {
         String a = argv[i];
@@ -941,9 +958,11 @@ Options parse_args(int argc, char** argv) {
         else if (a == "-dM") o.dump_macros = true;
         else if (a == "-S") o.assembly = true;
         else if (a == "--native-object") o.native_object = true;
-        else if (a == "-fnative-cxx" && o.native_object) o.native_cxx = true;
-        else if (a == "-fgnu-vector-abi") o.gnu_vector_abi = true;
-        else if (a == "-fgnu-string-abi") o.gnu_string_abi = true;
+        else if (a == "-fnative-cxx") o.native_cxx = true;
+        else if (a == "-fgnu-vector-abi" || a == "-fno-gnu-vector-abi")
+            o.gnu_vector_abi = a == "-fgnu-vector-abi", vector_abi_set = true;
+        else if (a == "-fgnu-string-abi" || a == "-fno-gnu-string-abi")
+            o.gnu_string_abi = a == "-fgnu-string-abi", string_abi_set = true;
         else if (a == "-fsyntax-only") o.syntax_only = true;
         else if (a.starts_with("-j") && (a.size() > 2 || i + 1 < argc)) {
             const char* n = a.size() > 2 ? a.c_str() + 2 : argv[++i];
@@ -960,21 +979,43 @@ Options parse_args(int argc, char** argv) {
             o.preprocess = o.deps = o.deps_only = true, o.user_deps = a == "-MM";
         else if (a.starts_with("-fdeps-file=")) o.p1689_file = a.substr(12);
         else if (a.starts_with("-fdeps-target=")) o.p1689_target = a.substr(14);
-        else if (a == "-fmodules") o.modules = true;
-        else if (a == "-fmodule-header") o.header_unit = o.modules = true;
+        else if (a == "-fmodules" || a == "-fmodules-ts") o.modules = true;
+        else if (a == "-fmodule-only") o.module_only = o.modules = true;
+        else if (a == "--precompile") o.precompile = o.module_only = o.modules = true;
+        else if (a == "-fmodule-output") o.pcm_output = o.modules = true;
+        else if (a.starts_with("-fprebuilt-module-path=")) {
+            if (a.size() == 23) option_error("empty prebuilt module path");
+            o.prebuilt_dirs.push_back(a.substr(23));
+            o.modules = true;
+        }
+        else if (a == "-fmodule-header" || a == "-fmodule-header=system" || a == "-fmodule-header=user") {
+            o.header_unit = o.modules = true;
+            o.system_header_unit |= a.ends_with("=system");
+            o.user_header_unit |= a.ends_with("=user");
+        }
         else if (a.starts_with("-fmodule-output=")) {
             if (a.size() == 16 || !o.module_output.empty()) option_error("expected a single -fmodule-output=FILE");
             o.module_output = a.substr(16);
+            o.modules = true;
         }
         else if (a.starts_with("-fmodules-cache-path=")) o.module_dir = a.substr(21);
         else if (a.starts_with("-fmodule-file=")) {
+            o.modules = true;
             usize eq = a.find('=', 14);
+            if (eq == String::npos && a.size() > 14) {
+                o.module_files.push_back(a.substr(14));
+                continue;
+            }
             if (eq == String::npos || eq == 14 || eq + 1 == a.size()
                 || !o.module_paths.emplace(a.substr(14, eq - 14), a.substr(eq + 1)).second)
                 option_error("expected a unique -fmodule-file=NAME=PATH");
         }
-        else if (a == "-fmodules-ts" || a == "-fdeps-format=p1689r5" || a.starts_with("-fmodule-mapper="))
-            continue;
+        else if (a.starts_with("-fmodule-mapper=")) {
+            if (a.size() == 16 || !o.module_mapper.empty()) option_error("expected a single -fmodule-mapper=FILE");
+            o.module_mapper = a.substr(16);
+            o.modules = true;
+        }
+        else if (a == "-fdeps-format=p1689r5") continue;
         else if (a.starts_with("-fdeps-format=")) option_error("'%s': expected p1689r5", a.c_str());
         else if (Ftl::target_os_macos && a == "-arch" && i + 1 < argc) {
             if (StringView(argv[++i]) != "arm64")
@@ -1088,9 +1129,16 @@ Options parse_args(int argc, char** argv) {
             usize n = a[10] == 'g' ? 18 : 13;
             if (a.size() > n && a[n] != '=') option_error("unrecognized command-line option '%s'", a.c_str());
             o.profile = a.size() > n ? a.substr(n + 1) : String();
-        } else if (a == "-fopenmp" && o.native_object) {
-            o.native_omp = true;
-            o.predefs += "#define __FTLC_OPENMP_SUBSET__ 1\n#include <limits>\n";
+        } else if (a == "-fopenmp" || a == "-fno-openmp") {
+            o.omp_specified = true;
+            o.native_omp = a == "-fopenmp";
+        } else if (a == "-fopenmp-simd" || a == "-fno-openmp-simd") {
+            o.omp_specified = true;
+            o.omp_simd = a == "-fopenmp-simd";
+        } else if (a.starts_with("-fopenmp-version=")) {
+            o.omp_version = a.substr(17);
+            if (o.omp_version != "0" && o.omp_version != "199810" && o.omp_version != "200203")
+                option_error("'%s': expected OpenMP compatibility value 0, 199810 or 200203", a.c_str());
         } else if (a.starts_with("-f")) {
             if (a == "-fno-omit-frame-pointer" || a == "-fomit-frame-pointer") o.link.frame_pointer = a[2] == 'n';
             const AcceptedOption* e = accepted_f_option(a);
@@ -1099,9 +1147,8 @@ Options parse_args(int argc, char** argv) {
                 o.pic = a[2] == 'n' ? 0 : p[1] == 'I' ? 2 : 1, o.pie = p[2] == 'e' || p[2] == 'E' ? o.pic : 0;
                 if (o.pic && !o.native_object) note_no_effect(a + " has no effect: FTLC's executables load at a fixed address");
             }
-            if (a == "-fopenmp-simd" || a == "-fno-openmp-simd") continue;
-            if (a == "-fopenmp" || a == "-fopenacc" || a.starts_with("-fopenmp-"))
-                option_error("'%s': FTLC does not support OpenMP or OpenACC", a.c_str());
+            if (a == "-fopenacc" || a.starts_with("-fopenmp-") || a.starts_with("-fopenmp="))
+                option_error("'%s': unsupported OpenMP or OpenACC option", a.c_str());
             if (!e)
                 option_error("'%s': not an option FTLC knows (FTLC accepts the -f options it implements and those that "
                              "change nothing in its output)", a.c_str());
@@ -1125,7 +1172,16 @@ Options parse_args(int argc, char** argv) {
         else if (a.starts_with("-x") && (a.size() > 2 || i + 1 < argc)) {
             String l = a.size() > 2 ? a.substr(2) : String(argv[++i]);
             if (l == "c" || l == "c-header" || l == "cpp-output") o.lang = Options::Lang::C;
-            else if (l == "c++" || l == "c++-header" || l == "c++-cpp-output") o.lang = Options::Lang::Cxx;
+            else if (l == "c++-system-header" || l == "c++-user-header") {
+                o.lang = Options::Lang::Cxx;
+                o.header_unit = o.modules = true;
+                o.system_header_unit |= l == "c++-system-header";
+                o.user_header_unit |= l == "c++-user-header";
+            }
+            else if (l == "c++" || l == "c++-header" || l == "c++-cpp-output" || l == "c++-module") {
+                o.lang = Options::Lang::Cxx;
+                o.cxx_header |= l == "c++-header";
+            }
             else if (l == "none") o.lang = Options::Lang::ByExtension;
             else if (l == "assembler") o.lang = Options::Lang::Asm;
             else if (l == "assembler-with-cpp") o.lang = Options::Lang::AsmCpp;
@@ -1280,23 +1336,53 @@ Options parse_args(int argc, char** argv) {
         }
         else o.inputs.push_back(argv[i]), o.input_langs.push_back(o.lang);
     }
-    if (o.header_unit) {
-        if (o.inputs.size() != 1 || o.preprocess || o.native_object || o.assembly || o.syntax_only)
-            option_error("-fmodule-header requires a single C++ header input");
+    if (o.inputs.size() == 1 && StringView(o.inputs[0]).ends_with(".pcm")) {
+        if (o.module_only || o.header_unit || o.preprocess || !o.module_output.empty() || o.pcm_output)
+            option_error("expected a native object build for a precompiled module");
+        o.input_langs[0] = Options::Lang::Cxx;
+        o.pcm_input = o.modules = true;
+    }
+    if (o.pcm_output || (o.precompile && !o.output_set)) {
+        if (o.inputs.size() != 1 || !o.module_output.empty() || (o.module_only && o.output_set))
+            option_error("conflicting module outputs");
+        String dir = o.output_set ? o.output.substr(0, o.output.rfind('/')+1) : String{};
+        o.module_output = dir + source_stem(o.inputs[0]) + ".pcm";
+    }
+    if (o.modules && o.module_mapper.empty())
+        if (const char* env = std::getenv("CXX_MODULE_MAPPER")) o.module_mapper = env;
+    o.header_unit |= o.modules && o.cxx_header;
+    if (o.system_header_unit && o.user_header_unit) option_error("ambiguous header unit search mode");
+    if (o.header_unit || o.module_only) {
+        if (o.inputs.size() != 1 || o.native_object || o.assembly || o.syntax_only)
+            option_error("module-only compilation requires a single C++ input");
         if (o.input_langs[0] == Options::Lang::ByExtension) o.input_langs[0] = Options::Lang::Cxx;
-        if (o.output_set) {
+        if (o.input_langs[0] != Options::Lang::Cxx) option_error("module-only compilation requires C++");
+        if (!o.preprocess && o.output_set) {
             if (!o.module_output.empty()) option_error("specify only one of -o and -fmodule-output");
             o.module_output = o.output;
             o.output.clear();
             o.output_set = false;
         }
-        o.syntax_only = true;
+        if (!o.preprocess) o.syntax_only = true;
     }
+    if (o.native_omp) {
+        // Feature macros precede command-line -D/-U and forced includes.
+        String defs = "#define __FTLC_OPENMP_SUBSET__ 1\n#define _REENTRANT 1\n";
+        if (o.omp_version != "0") defs += "#define _OPENMP " + o.omp_version + "\n";
+        o.predefs.insert(0, defs);
+    }
+    if (o.native_cxx && !o.native_object && !o.syntax_only && !o.preprocess && !o.header_unit)
+        option_error("-fnative-cxx requires native C++ mode");
     if (o.modules && !o.preprocess && !o.native_object && !o.syntax_only)
         option_error("-fmodules requires the native driver");
     if (o.modules && o.native_object) o.native_cxx = true;
-    if (o.gnu_vector_abi && !o.native_cxx && !o.header_unit) option_error("-fgnu-vector-abi requires native C++ mode");
-    if (o.gnu_string_abi && !o.native_object && !o.header_unit) option_error("-fgnu-string-abi requires native C++ mode");
+    if (o.gnu_vector_abi && !o.native_cxx && !o.header_unit && !o.preprocess && !o.syntax_only) option_error("-fgnu-vector-abi requires native C++ mode");
+    if (o.gnu_string_abi && !o.native_object && !o.header_unit && !o.preprocess && !o.syntax_only) option_error("-fgnu-string-abi requires native C++ mode");
+    // Keep the same library layout in interfaces, header units and importers.
+    if (o.modules && Ftl::target_is_x64 && Ftl::target_os_linux) {
+        if (!vector_abi_set) o.gnu_vector_abi = true;
+        if (!string_abi_set) o.gnu_string_abi = true;
+    }
     if (!o.modules && (!o.module_output.empty() || !o.module_paths.empty() || o.module_dir != ".ftlc-modules"))
         option_error("module file options require -fmodules");
     if (o.module_dir.empty()) option_error("empty module cache path");
@@ -2087,7 +2173,8 @@ Unit unit_from_source(const Options& opt, const char* path, const Vec<String>* d
     u.no_warnings = Ftl::diag_no_warnings();
     u.path = canonical_path(path);
     u.shown = std::strcmp(path, "-") == 0 ? "<stdin>" : path;
-    u.src = read_source(path);
+    // Built-in units refer to the compiler's library image.
+    if (!opt.builtin_unit && !opt.pcm_input) u.src = read_source(path);
     u.predefs = opt.predefs;
     if (dirs) u.include_dirs = *dirs;
     else
@@ -2880,9 +2967,10 @@ void link_again(const Ftl::Program& prog, const Vec<Ftl::IR::UndefinedUse>& unde
                    args[0].c_str() + link_want_flag.size(), std::strerror(errno));
 }
 
-// Scan named-module directives in the preprocessed user token stream. This
-// reports build dependencies only; it neither reads nor creates module BMIs.
-String p1689_rule(const Vec<Ftl::Token>& ts, usize first, StringView target) {
+// Named interfaces need not exist yet. Header units have already contributed
+// their macros to the preprocessed stream and are reported separately.
+String p1689_rule(const Vec<Ftl::Token>& ts, usize first, StringView target,
+                  const Vec<String>& headers, String header_unit) {
     using namespace Ftl;
     String owner, provides;
     bool interface = false;
@@ -2944,6 +3032,8 @@ String p1689_rule(const Vec<Ftl::Token>& ts, usize first, StringView target) {
             interface = exported;
         } else require(std::move(name)); // A primary implementation implicitly imports its interface.
     }
+    for (const String& name : headers) require(name);
+    if (!header_unit.empty()) provides = std::move(header_unit), interface = true;
     String out = "{\"rules\":[{\"primary-output\":" + Plugin::json_string(target);
     if (!provides.empty()) {
         out += ",\"provides\":[{\"logical-name\":" + Plugin::json_string(provides) + ",\"is-interface\":";
@@ -2959,11 +3049,31 @@ String p1689_rule(const Vec<Ftl::Token>& ts, usize first, StringView target) {
 
 #include "driver/modules.cpp"
 
+// Ask the host driver for one file only, lazily after user include directories.
+// The host does not receive the source, compiler arguments or preprocessed text.
+static String host_omp_header() {
+#if defined(__linux__) && defined(__x86_64__)
+    static String path = []() -> String {
+        for (const char* name : {"cc", "gcc"}) {
+            String tool = Ftl::Upgrade::find_tool(name), out;
+            if (tool.empty() || Ftl::Upgrade::run_child(tool, {name, "-print-file-name=include/omp.h"}, &out)) continue;
+            while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+            if (out.starts_with('/') && out.ends_with("/omp.h") && file_exists(out)) return out;
+        }
+        return {};
+    }();
+    return path;
+#else
+    return {};
+#endif
+}
+
 int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Vec<Unit>* front_units = object && units && units->size() == 1 ? nullptr : units;
     using namespace Ftl;
     Ftl::loop_stats_on = opt.time_phases;
     Ftl::lex_options.reflection = opt.reflection;
+    Ftl::lex_options.omp_simd_only = opt.omp_simd && !opt.native_omp;
     auto stamp = [timed = opt.time_phases || opt.time_json] { return timed ? Clock::now() : Clock::time_point{}; };
     auto loops = [&opt] { return opt.time_phases ? Ftl::loop_stats() : Ftl::LoopStats{}; };
     Ftl::LoopStats l0 = loops();
@@ -2973,6 +3083,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     front_end_cache_group(true);
     Vec<u8> main_lines, foreign_main_lines;
     IncludeFiles inc{opt.include_dirs, opt.quote_count};
+    // The public API in <omp.h> can be referenced by a consumer or a
+    // separately built BMI even if this translation unit lowers no pragmas.
+    if (opt.omp_specified || opt.modules || opt.native_object) inc.omp_header = host_omp_header;
     diag_set_system_dirs(Vec<String>(opt.include_dirs.begin() + opt.system_from, opt.include_dirs.end()));
     Vec<String> deps;
     StringSet system_deps;
@@ -3069,16 +3182,18 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         parse_setup.main_lines = &main_lines;
         parse_setup.foreign_lines = &foreign_main_lines;
     } else {
-        src = units ? (*units)[0].src : read_source(opt.input);
+        src = units ? (*units)[0].src : (opt.builtin_unit || opt.pcm_input) ? String{} : read_source(opt.input);
         Ftl::lex_options.cxx26 = opt.cxx26, Ftl::lex_options.contracts = opt.contracts;
         Ftl::lex_options.native_object = opt.native_object;
         Ftl::lex_options.gnu_string_abi = opt.gnu_string_abi;
         Ftl::lex_options.native_omp = opt.native_omp;
+        Ftl::lex_options.ignore_omp = opt.omp_specified && !opt.native_omp;
+        Ftl::lex_options.omp_preprocess = opt.preprocess;
         if (warn_requested(Warn::Include)) main_text = src, hygiene = true;
         code_flags(opt);
         cxx = input_lang(opt, opt.input) == Options::Lang::Cxx;
         if (opt.gnu_string_abi && !cxx) fatal("-fgnu-string-abi requires C++");
-        if (opt.native_omp && !cxx) fatal("native OpenMP currently requires C++");
+        if (opt.native_omp && cxx && !opt.preprocess) opt.predefs += "#include <limits>\n";
         u64 macro_isa = pragma_target_isa(src, opt.isa);
         opt.isa &= macro_isa;
         if (opt.strict_ansi & (cxx ? 2 : 1)) opt.predefs.insert(0, "#define __STRICT_ANSI__ 1\n");
@@ -3136,6 +3251,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
 
     LexResult lx;
     PreludeSelection sel = prelude_selection(src, spliced_known ? &spliced : nullptr, cxx || mixed);
+    if (opt.builtin_unit) {
+        sel.headers.push_back(opt.input);
+        lx.includes.emplace_back(opt.input);
+    }
     if (opt.gnu_vector_abi) sel.headers.push_back("@gnu-vector");
     sel.all |= every_header || (opt.modules && !opt.preprocess);
     auto [img, img_size] = library_image();
@@ -3195,9 +3314,13 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     lx.scoped_plugins = sel.scan.unsure ? nullptr : &sel.scan.scoped;
     PreprocessedText pp_text;
     NativeModules modules{opt, deps};
-    if (opt.modules && !opt.preprocess) {
+    if (opt.modules && (cxx || !opt.preprocess)) {
         if (!cxx) fatal("-fmodules requires C++");
-        if (opt.header_unit) lx.header_first_line = 1 + u32(std::ranges::count(opt.predefs, '\n'));
+        if (!opt.module_mapper.empty()) NativeModules::read_mapper(opt, deps);
+        for (const String& file : opt.module_files) modules.index_file(opt, file);
+        if (opt.header_unit && !opt.preprocess) lx.header_first_line = 1 + u32(std::ranges::count(opt.predefs, '\n'));
+        lx.import_header_arg = &modules;
+        lx.keep_header_import = opt.preprocess;
         lx.import_header = [](void* arg, StringView name, bool angle, StringView file, SrcLoc at) {
             return static_cast<NativeModules*>(arg)->import_header(name, angle, file, at);
         };
@@ -3250,6 +3373,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         if (cache_session) cache_session->wrote('f', to, std::move(rule));
     };
     if (opt.preprocess) {
+        if (!modules.header_imports.empty()) {
+            Vec<Token> unused;
+            for (const auto& [line, name] : modules.header_imports)
+                modules.load(name, lx, unused, true, false, {line, 1});
+        }
         if (opt.dump_macros) pp_text.out = macro_definitions(lx);
         if (opt.deps_only) {
             if (opt.dep_file.empty()) opt.dep_file = opt.output_set ? opt.output : "-";
@@ -3265,7 +3393,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             if (target.empty())
                 target = (opt.output_set && opt.output != "-" ? drop_ext(opt.output) : source_stem(opt.input)) + ".o";
             usize first = from_image ? load.user_start : user_start;
-            write_whole(opt.p1689_file, p1689_rule(lx.tokens, cxx ? first : lx.tokens.size(), target));
+            String header;
+            if (opt.header_unit) header = NativeModules::scan_name(opt.builtin_unit ? modules.header_id() : String(opt.input));
+            write_whole(opt.p1689_file, p1689_rule(lx.tokens, cxx ? first : lx.tokens.size(), target,
+                                                  modules.scan_headers, std::move(header)));
         }
         diag_summary();
         return diag_errors() ? 1 : 0;
@@ -3337,11 +3468,14 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                    object);
     };
     if (opt.syntax_only) {
-        if (opt.header_unit) {
+        if (opt.header_unit || opt.module_only) {
+            if (!opt.header_unit && !modules.interface && !modules.partition)
+                fatal("-fmodule-only requires a module interface or partition");
             modules.publish();
             if (opt.deps) {
                 String out = modules.output_path();
-                write_deps((opt.dep_target.empty() ? make_quote(out) : opt.dep_target) + ": " + make_quote(opt.input),
+                write_deps((opt.dep_target.empty() ? make_quote(out) : opt.dep_target) + ": "
+                               + (opt.builtin_unit ? String{} : make_quote(opt.input)),
                            deps, out);
             }
             diag_summary();
@@ -3409,6 +3543,15 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             if (f->user_def || f->ns || f->method || f->hidden || f->va
                 || t->variadic || t->noproto) return false;
             const Type* ret = t->base;
+            if (name == "abs" && t->params.size() == 1 && t->params.front() == ret) {
+                // The C++ overload name alone does not identify a C ABI.
+                const char* symbol = ret == Types::int_type ? "abs" : ret == Types::long_type ? "labs"
+                                   : ret == Types::llong_type ? "llabs" : ret == Types::double_type ? "fabs"
+                                   : ret == Types::float_type ? "fabsf" : nullptr;
+                if (!symbol) return false;
+                prog.native_cxx_names.emplace(f, symbol);
+                return true;
+            }
             if (ret->is_integer() && ret->size == 8 && t->params.size() == 1) {
                 const Type* arg = t->params[0];
                 if (arg->alt || arg->bitw) return false;
@@ -3493,7 +3636,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             bool host_libc = f->c_runtime && !f->user_def && !f->ns && !f->method
                 && (name == "malloc" || name == "calloc" || name == "realloc" || name == "free"
                     || name == "aligned_alloc" || name == "posix_memalign" || name == "malloc_usable_size"
-                    || name == "strlen");
+                    || name == "puts" || name == "putchar" || name == "strlen" || name == "strcmp" || name == "strncmp" || name == "strcpy"
+                    || name == "strncpy" || name == "strcat" || name == "strncat" || name == "strchr"
+                    || name == "strrchr" || name == "strstr" || name == "strspn" || name == "strcspn"
+                    || name == "strpbrk" || name == "labs" || name == "llabs");
             if (host_libc || name == "memset" || name == "memcpy" || name == "memmove" || name == "memcmp"
                 || name == "qsort" || name == "bsearch" || name == "atexit" || native_math(f, name)) {
                 f->body = nullptr;
@@ -3921,19 +4067,41 @@ static void catch_crashes(const Vec<const char*>& inputs) {
 #endif
 }
 
+// Recognize both -lfoo and a shared object resolved by a build system.
+static StringView omp_library(StringView arg, bool short_name = false) {
+    if (!short_name && arg.starts_with("-l")) arg.remove_prefix(2), short_name = true;
+    StringView file = arg.substr(arg.rfind('/') + 1);
+    for (StringView lib : {"gomp", "omp", "iomp5"}) {
+        if (short_name && arg == lib) return lib;
+        if (short_name || arg.starts_with('-') || !file.starts_with("lib") || !file.substr(3).starts_with(lib)) continue;
+        StringView ext = file.substr(3 + lib.size());
+        if (ext == ".so" || ext == ".a" || ext.starts_with(".so.")) return lib;
+    }
+    return {};
+}
+
 // Compile each translation unit in its own FTLC process. Reserve its original
 // argument position so archive search and --as-needed retain their ordering.
-int native_link(int argc, char** argv) {
+int native_link(int argc, char** argv, bool automatic_omp = false) {
     using namespace Ftl;
 #if defined(__linux__) && defined(__x86_64__)
     if constexpr (!target_is_x64 || !target_os_linux) fatal("--native-link requires x86-64 Linux");
     Vec<String> compile_args{argv[0], "--native-object"}, link_args{"cc"};
     Vec<usize> sources;
-    bool compile_only = false, output_set = false, inputs = false, dep = false, omp = false;
+    Vec<String> languages;
+    String language;
+    bool compile_only = false, output_set = false, inputs = false, omp = false;
+    bool dep = false, dep_file = false, dep_target = false;
     bool cxx_link = false;
+    StringView runtime;
     String output;
     for (int i = 2; i < argc; ++i) {
         StringView a(argv[i]);
+        StringView lib = a == "-l" && i + 1 < argc ? omp_library(argv[i + 1], true) : omp_library(a);
+        if (!lib.empty()) {
+            if (!runtime.empty() && runtime != lib) fatal("cannot mix OpenMP runtimes in one link");
+            runtime = lib;
+        }
         auto value = [&]() -> String {
             if (++i == argc) option_error("missing argument after '%s'", argv[i-1]);
             return argv[i];
@@ -3942,68 +4110,123 @@ int native_link(int argc, char** argv) {
             output = a == "-o" ? value() : String(a.substr(2));
             if (output.empty()) fatal("--native-link: empty output path");
             output_set = true;
-        } else if (a == "-fopenmp") {
-            omp = true;
+        } else if (a == "-fopenmp" || a == "-fno-openmp") {
+            omp = a == "-fopenmp";
+            compile_args.emplace_back(a);
         } else if (a == "-c") {
             compile_only = true;
         } else if (a == "-l" || a == "-L" || a == "-Xlinker") {
             link_args.emplace_back(a);
             link_args.push_back(value());
-        } else if (a == "-shared" || a == "-pie" || a == "-no-pie" || a == "-rdynamic"
+        } else if (a == "-shared" || a == "-pie" || a == "-no-pie" || a == "-rdynamic" || a == "-v"
+                   || a == "-static" || a == "-static-pie" || a == "-static-libgcc" || a == "-static-libstdc++"
                    || a.starts_with("-l") || a.starts_with("-L") || a.starts_with("-Wl,")
                    || a.starts_with("-fuse-ld=")) {
             link_args.emplace_back(a);
+        } else if (a.starts_with("-x")) {
+            language = a == "-x" ? value() : String(a.substr(2));
+            if (language == "none") language.clear();
+            else if (language != "c" && language != "c++" && language != "c++-cpp-output" && language != "c++-module")
+                option_error("--native-link: unsupported language '%s'", language.c_str());
         } else if (a == "-E" || a == "-S" || a == "-fsyntax-only" || a == "--native-link"
-                   || a == "--native-object" || a == "-" || a == "--" || a == "-x") {
+                   || a == "--native-object" || a == "--") {
             option_error("--native-link: unsupported option '%s'", argv[i]);
-        } else if (a.starts_with("-")) {
+        } else if (a.starts_with("-") && a != "-") {
             if (a == "-pthread") link_args.emplace_back(a);
-            if (a == "-fnative-cxx" || a == "-fmodules" || a == "-fgnu-string-abi") cxx_link = true;
-            if (a == "-MD" || a == "-MMD" || a == "-MF") dep = true;
+            if (a == "-fnative-cxx" || a == "-fmodules" || a == "-fmodules-ts" || a == "-fgnu-string-abi"
+                || a.starts_with("-fmodule-") || a.starts_with("-fprebuilt-module-path=")) cxx_link = true;
+            if (a.starts_with("-MF")) dep_file = true;
+            if (a.starts_with("-MT") || a.starts_with("-MQ")) dep_target = true;
+            if (a == "-MD" || a == "-MMD") dep = true;
             compile_args.emplace_back(a);
             if (takes_value(a)) compile_args.push_back(value());
         } else {
+            if (a == "-" && language.empty()) fatal("--native-link: use -x c or -x c++ for standard input");
             StringView file = a.substr(a.rfind('/') + 1);
             usize ver = file.rfind(".so.");
             bool versioned = ver != StringView::npos && ver + 4 < file.size()
                 && file.find_first_not_of("0123456789.", ver + 4) == StringView::npos;
-            if (!is_object_path(a) && !a.ends_with(".so") && !versioned) {
+            if (!language.empty() || (!is_object_path(a) && !a.ends_with(".so") && !versioned)) {
                 sources.push_back(link_args.size());
-                if (!cxx_link) cxx_link = input_lang(Options{}, a) == Options::Lang::Cxx;
+                languages.push_back(language);
+                if (!cxx_link) cxx_link = a.ends_with(".pcm") || language.starts_with("c++") || (language.empty() && input_lang(Options{}, a) == Options::Lang::Cxx);
             } else inputs = true;
             link_args.emplace_back(a);
         }
     }
     if (sources.empty() && !inputs) fatal("--native-link: missing input");
-    if (compile_only && (sources.size() != 1 || inputs || link_args.size() != 2 + usize(contains(link_args, "-pthread"))))
-        fatal("--native-link -c requires a single source without linker inputs");
-    if (dep && !compile_only) fatal("--native-link: use -c for dependency generation");
+    if (compile_only && (sources.empty() || inputs || (sources.size() > 1 && (output_set || dep_file))))
+        fatal("--native-link -c requires a single source with -o or -MF and no linker inputs");
+    if ((dep_file || dep_target) && !dep) fatal("--native-link: dependency options require -MD or -MMD");
+    if (!compile_only && dep && sources.size() != 1)
+        fatal("--native-link: use -c to generate separate dependencies for multiple sources");
     if (sources.empty() && compile_args.size() > 2) {
-        bool modules = contains(compile_args, "-fmodules");
+        bool modules = contains(compile_args, "-fmodules") || contains(compile_args, "-fmodules-ts");
+        // No source language is available for a split OpenMP link. Select
+        // the C++ runtime as for a C++ driver, with --as-needed on Linux.
+        if (omp || automatic_omp) cxx_link = true;
         for (usize i = 2; i < compile_args.size(); ++i) {
             const String& arg = compile_args[i];
-            if (modules && (arg == "-fmodules" || arg.starts_with("-fmodules-cache-path=")
+            if (arg == "-fopenmp" || arg == "-fno-openmp" || arg == "-fopenmp-simd" || arg == "-fno-openmp-simd") continue;
+            if ((omp || automatic_omp) && (arg == "-pthread" || arg == "-pipe" || arg == "-fPIC" || arg == "-fpic"
+                    || arg == "-fPIE" || arg == "-fpie" || arg == "-fcontracts" || arg == "-fno-contracts"
+                    || arg == "-g" || arg == "-g0" || arg == "-m64" || arg.starts_with("-O") || arg.starts_with("-W")
+                    || arg.starts_with("-march=") || arg.starts_with("-mtune=") || arg.starts_with("-std=")
+                    || arg.starts_with("-D") || arg.starts_with("-U") || arg.starts_with("-I")
+                    || arg.starts_with("-isystem") || arg.starts_with("-fopenmp-version="))) {
+                if (takes_value(arg)) ++i;
+                continue;
+            }
+            // Build systems pass their configuration flags through the
+            // final link even when all inputs are already native objects.
+            if (modules && (arg == "-O" || arg == "-Ofast" || arg == "-Og" || arg == "-Os" || arg == "-Oz"
+                            || (arg.size() == 3 && arg.starts_with("-O") && arg[2] >= '0' && arg[2] <= '3'))) continue;
+            if (modules && (arg.starts_with("-D") || arg.starts_with("-U") || arg.starts_with("-I"))) {
+                if (arg.size() == 2) ++i;
+                continue;
+            }
+            if (modules && (arg == "-fmodules" || arg == "-fmodules-ts" || arg.starts_with("-fmodules-cache-path=")
                             || arg.starts_with("-fmodule-file="))) continue;
             if (cxx_link && (arg == "-fnative-cxx" || arg == "-fgnu-string-abi" || arg == "-fgnu-vector-abi"
+                             || arg == "-fno-gnu-string-abi" || arg == "-fno-gnu-vector-abi"
                              || (arg.starts_with("-std=") && arg.contains("++") && std_version(arg.substr(5)) > 0))) continue;
             fatal("--native-link: compile options require a source input");
         }
     }
-    if (omp) compile_args.push_back("-fopenmp");
-    auto build = [&](usize slot, const String& dest) {
+    auto build = [&](usize k, const String& dest) {
         Vec<String> cmd = compile_args;
-        cmd.push_back(link_args[slot]);
+        const String& src = link_args[sources[k]];
+        if (!compile_only && dep) {
+            // The temporary object name must not leak into a persistent rule.
+            if (!dep_file) {
+                cmd.push_back("-MF");
+                cmd.push_back((output_set ? drop_ext(output) : "a-" + source_stem(src)) + ".d");
+            }
+            if (!dep_target) {
+                cmd.push_back("-MQ");
+                cmd.push_back(output_set ? output : source_stem(src) + ".o");
+            }
+        }
+        if (!languages[k].empty()) cmd.push_back("-x"), cmd.push_back(languages[k]);
+        if (automatic_omp && (languages[k].starts_with("c++") || (languages[k].empty() && input_lang(Options{}, src) == Options::Lang::Cxx)))
+            cmd.push_back("-fnative-cxx");
+        cmd.push_back(src);
         if (!dest.empty()) cmd.push_back("-o"), cmd.push_back(dest);
         return Run::exit_status(Run::spawn(cmd, -1, -1, -1, 0, "/proc/self/exe"));
     };
-    if (compile_only) return build(sources[0], output);
+    if (compile_only) {
+        for (usize k = 0; k < sources.size(); ++k)
+            if (int status = build(k, output)) return status;
+        return 0;
+    }
     String dir = temp_root() + "/ftlc-link-XXXXXX";
     if (!mkdtemp(dir.data())) fatal("--native-link: cannot create temporary directory: {}", std::strerror(errno));
     int status = 0;
     Vec<String> objects;
-    for (usize slot : sources) {
+    for (usize k = 0; k < sources.size(); ++k) {
+        usize slot = sources[k];
         objects.push_back(dir + "/" + std::to_string(slot) + ".o");
-        status = build(slot, objects.back());
+        status = build(k, objects.back());
         if (status) break;
         link_args[slot] = objects.back();
     }
@@ -4014,8 +4237,8 @@ int native_link(int argc, char** argv) {
             if (!contains(link_args, "-lstdc++")) link_args.push_back("-lstdc++");
             if (!contains(link_args, "-lm")) link_args.push_back("-lm");
         }
-        if (omp && !contains(link_args, "-liomp5") && !contains(link_args, "-lomp") && !contains(link_args, "-lgomp"))
-            link_args.push_back("-lgomp");
+        if (omp && runtime.empty()) link_args.push_back("-lgomp");
+        if (omp && !contains(link_args, "-pthread")) link_args.push_back("-pthread");
         if (output_set) link_args.push_back("-o"), link_args.push_back(output);
         status = Run::exit_status(Run::spawn(link_args, -1, -1, -1, 0));
         if (status == 127) diag_driver_message(true, "--native-link: could not run system cc");
@@ -4024,7 +4247,7 @@ int native_link(int argc, char** argv) {
     rmdir(dir.c_str());
     return status;
 #else
-    static_cast<void>(argc), static_cast<void>(argv);
+    static_cast<void>(argc), static_cast<void>(argv), static_cast<void>(automatic_omp);
     fatal("--native-link requires an x86-64 Linux host");
 #endif
 }
@@ -4033,26 +4256,54 @@ int main_on_large_stack(int argc, char** argv) {
     using namespace Ftl;
     auto [rsp_argc, rsp_argv] = expand_response_files(argc, argv);
     argc = rsp_argc, argv = rsp_argv;
-    if (argc >= 2 && StringView(argv[1]) == "--native-link") return native_link(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "run") == 0) return Run::main(argc, argv, 2, false);
     // Compiling named modules needs separate machine-code objects. Keep
     // dependency scans and syntax-only invocations on the frontend path.
-    bool named_modules = false, frontend_only = false;
+    bool named_modules = false, frontend_only = false, omp_requested = false;
+    bool native_object = false, explicit_link = false;
     for (int i = 1; i < argc; ++i) {
         StringView a(argv[i]);
         if (a == "--") break;
-        if (a == "-fmodules") named_modules = true;
-        if (a == "-fmodule-header") frontend_only = true;
-        if (a == "--native-object" || a == "-E" || a == "-M" || a == "-MM" || a == "-fsyntax-only")
+        if (a == "-fmodules" || a == "-fmodules-ts" || a.starts_with("-fmodule-") ||
+            a.starts_with("-fprebuilt-module-path=") || (!a.starts_with("-") && a.ends_with(".pcm"))) named_modules = true;
+        if (a == "--precompile" || a == "-fmodule-only" || a == "-fmodule-header" || a.starts_with("-fmodule-header="))
+            frontend_only = true;
+        if (a == "-fopenmp") omp_requested = true;
+        // Build systems can pass just a resolved runtime path at link time.
+        if (!omp_library(a).empty() || (a == "-l" && i + 1 < argc && !omp_library(argv[i + 1], true).empty()))
+            omp_requested = true;
+        if (a == "--native-link") explicit_link = true;
+        if (a == "--native-object") native_object = true;
+        if (a.starts_with("-x")) {
+            StringView lang = a == "-x" && i+1 < argc ? StringView(argv[i+1]) : a.substr(2);
+            if (lang == "c++-header" || lang == "c++-system-header" || lang == "c++-user-header") frontend_only = true;
+        }
+        if (a == "-E" || a == "-M" || a == "-MM" || a == "-fsyntax-only" || a == "--version"
+            || a == "--help" || a == "-h" || a == "-dumpmachine" || a == "-dumpversion")
             frontend_only = true;
         if (takes_value(a)) ++i;
     }
-    if (named_modules && !frontend_only) {
+    if (native_object && explicit_link) fatal("--native-link and --native-object are mutually exclusive");
+    if (!native_object && !frontend_only && (explicit_link || named_modules || omp_requested)) {
         Vec<char*> args{argv[0], const_cast<char*>("--native-link")};
-        args.insert(args.end(), argv + 1, argv + argc);
-        return native_link(argc + 1, args.data());
+        for (int i = 1; i < argc; ++i) {
+            if (StringView(argv[i]) == "--native-link") continue;
+            args.push_back(argv[i]);
+            if (takes_value(argv[i]) && i + 1 < argc) args.push_back(argv[++i]);
+        }
+        return native_link(int(args.size()), args.data(), omp_requested && !explicit_link);
+    }
+    if (frontend_only && (native_object || explicit_link)) {
+        int n = 1;
+        for (int i = 1; i < argc; ++i) {
+            StringView a(argv[i]);
+            if (a == "--native-object" || a == "--native-link") continue;
+            argv[n++] = argv[i];
+            if (takes_value(a) && i + 1 < argc) argv[n++] = argv[++i];
+        }
+        argc = n;
     }
     if (argc >= 2 && std::strcmp(argv[1], "help") == 0) help(argc > 2 ? argv[2] : nullptr);
-    if (argc >= 2 && std::strcmp(argv[1], "run") == 0) return Run::main(argc, argv, 2, false);
     if (argc >= 2 && std::strcmp(argv[1], "upgrade") == 0)
         return argc > 2 && (!std::strcmp(argv[2], "--help") || !std::strcmp(argv[2], "-h")) ? Upgrade::help()
                                                                                          : Upgrade::main(argc, argv);
@@ -4074,6 +4325,14 @@ int main_on_large_stack(int argc, char** argv) {
     }
     WpArgs wp = expand_wp_options(argc, argv);
     Options opt = parse_args(wp.argc, wp.argv);
+    String resolved_header;
+    if (opt.system_header_unit || opt.user_header_unit) {
+        IncludeFiles search{opt.include_dirs, opt.quote_count};
+        resolved_header = search.resolve_include(opt.input, opt.system_header_unit, "");
+        if (!resolved_header.empty()) opt.inputs[0] = opt.input = resolved_header.c_str();
+        else if (Ftl::builtin_header(opt.input, true)) opt.builtin_unit = true;
+        else fatal("cannot find header unit '{}'", opt.input);
+    }
 #if defined(__ftl_windows__)
     if (opt.output_set && !opt.compile_only && !opt.assembly && !opt.preprocess && !opt.syntax_only
         && opt.output.find('.', opt.output.rfind('/') + 1) == String::npos && !opt.output.starts_with("/dev/")

@@ -141,6 +141,7 @@ struct IncludeFiles {
     usize quote_dirs = 0;
     UnorderedMap<String, String> exists_cache{};
     UnorderedMap<String, String> canon_cache{};
+    String (*omp_header)() = nullptr;
     String resolve_include(StringView name, bool angle, const String& dir, int from = -1, int* at = nullptr) {
         String n(name);
         if (at) *at = -1;
@@ -153,6 +154,15 @@ struct IncludeFiles {
                 if (at) *at = int(k);
                 return path;
             }
+        // Use the selected host runtime's lock ABI. Never add its compiler
+        // include directory to the search path for unrelated system headers.
+        if (omp_header && name == "omp.h" && from <= int(dirs.size())) {
+            String path = omp_header();
+            if (!path.empty() && exists(path)) {
+                if (at) *at = int(dirs.size());
+                return path;
+            }
+        }
         return "";
     }
     const String& id_of(const String& p) {

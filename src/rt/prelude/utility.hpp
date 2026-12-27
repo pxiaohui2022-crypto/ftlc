@@ -54,6 +54,14 @@ template <class T> struct numeric_limits {
   static constexpr T denorm_min() noexcept { return __ftl_numeric_limits<T>::denorm_min(); }
 };
 template <class T> requires(is_const_v<T> || is_volatile_v<T>) struct numeric_limits<T> : numeric_limits<remove_cv_t<T>> {};
+template <class T, class U> struct type_order {
+  using value_type = strong_ordering;
+  static constexpr value_type value = __builtin_ftl_type_order<T, U>;
+  constexpr operator value_type() const noexcept { return value; }
+  constexpr value_type operator()() const noexcept { return value; }
+};
+template <class T, class U> inline constexpr strong_ordering type_order_v = __builtin_ftl_type_order<T, U>;
+
 struct compare_three_way {
   using is_transparent = void;
   template <class A, class B> requires(!is_array_v<A> && !is_array_v<B>) auto operator()(const A& a, const B& b) const { return a <=> b; }

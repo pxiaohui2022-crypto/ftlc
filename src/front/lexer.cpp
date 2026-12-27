@@ -785,7 +785,9 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
     if (!out.plugin_uses.empty()) prepend_support(out, raw);
     TokenSpan in =
         store.empty() ? TokenSpan(raw) : TokenSpan(reinterpret_cast<const Token*>(store.data()), store.size());
-    bool has_directives = !out.includes.empty() || lex_options.unit_langs || out.import_header;
+    bool omp_attributes = !lazy_bodies && lex_options.cxx && !lex_options.omp_preprocess
+        && (lex_options.native_omp || lex_options.omp_simd_only);
+    bool has_directives = !out.includes.empty() || lex_options.unit_langs || out.import_header || omp_attributes;
     static const u32 sym_line = interner().intern("__LINE__");
     for (usize k = 0; k < in.size() && !has_directives; ++k) {
         const Token& t = in[k];
@@ -834,6 +836,7 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
         pp.strict_directives = !lazy_bodies;
         if (lex_options.files && !lazy_bodies) pp.start_program_files(lex_options.files);
         pp.run();
+        if (omp_attributes) pp.omp_attributes(base);
         if (ProgramFiles* pf = pp.program_files) {
             stable_sort(out.line_marks,
                              [](const LexResult::LineMark& a, const LexResult::LineMark& b) { return a.from < b.from; });
@@ -856,7 +859,8 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
     } else {
         out.tokens.insert(out.tokens.end(), in.p, in.p + in.size());
     }
-    if (lex_options.native_omp && !lazy_bodies) expand_omp(out, base);
+    if ((lex_options.native_omp || lex_options.omp_simd_only) && !lex_options.omp_preprocess && !lazy_bodies)
+        expand_omp(out, base);
     if (out.providers && lex_options.cxx && (interner().find("__import") >= 0 || interner().find("__import_type") >= 0))
         out.providers(out.providers_arg, out, base);
     if (out.preprocessed && out.preprocessed(out.preprocessed_arg, out, base)) return;

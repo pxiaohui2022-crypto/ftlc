@@ -592,6 +592,9 @@ class Lowerer {
                 mod.host_exports.push_back({fn, it == prog.native_cxx_names.end() ? fn->name : it->second});
                 if (auto base = prog.native_cxx_base_names.find(f); base != prog.native_cxx_base_names.end())
                     mod.host_exports.push_back({fn, base->second});
+                if (f == prog.native_tls_init)
+                    for (usize k = 1; k < prog.native_tls_names.size(); ++k)
+                        mod.host_exports.push_back({fn, prog.native_tls_names[k]});
             }
         if (prog.exc_active) mod.exc_flag = prog.exc_active->id;
         mod.fn_ids = prog.fn_ids;
@@ -799,7 +802,9 @@ class Lowerer {
         if (f->dispatcher) irf->dispatch_arg = i8(f->fp_id);
         irf->fnptr_thunk = f->fp_thunk;
         irf->native_indirect = f->native_indirect;
+        irf->native_variadic = f->native_variadic;
         irf->native_cleanup = f->native_cleanup;
+        irf->native_tls_import = f->native_tls_import;
         if (f->dispatcher && f->body && !f->body->clist().empty() && f->body->clist()[0]->kind == StmtKind::Switch)
             irf->dispatch_targets =
                 u16(std::min<usize>(0xffff, f->body->clist()[0]->clist().size()));
@@ -1592,7 +1597,8 @@ class Lowerer {
             case StmtKind::While: loop(s->unroll, s->expr, nullptr, s->body, false); break;
             case StmtKind::For:
                 if (s->init) stmt(s->init);
-                loop(s->unroll, s->expr, s->step, s->body, false);
+                if (!src_->simd_sums || !guarded_simd_loop(s))
+                    loop(s->unroll, s->expr, s->step, s->body, false, s);
                 break;
             case StmtKind::DoWhile: loop(s->unroll, s->expr, nullptr, s->body, true); break;
             case StmtKind::Return:
@@ -1709,7 +1715,37 @@ class Lowerer {
         cond(c, t, f);
         in_loop_cond_ = was;
     }
-    void loop(u8 unroll, Expr* c, Expr* step, Stmt* body, bool is_do) {
+    bool guarded_simd_loop(Stmt* s) {
+        Expr* guard = nullptr;
+        for (auto* r = src_->simd_sums; r; r = r->next)
+            if (r->loop == s) { guard = r->guard; break; }
+        if (!guard) return false;
+        // Parse the body only once. Version straight-line loops in IR so
+        // labels, static locals and nested control flow cannot be duplicated.
+        auto simple = [&](auto&& self, Stmt* part) -> bool {
+            if (part->kind == StmtKind::Expr || part->kind == StmtKind::Empty) return true;
+            if (part->kind != StmtKind::Block) return false;
+            for (Stmt* child : part->clist()) if (!self(self, child)) return false;
+            return true;
+        };
+        if (!simple(simple, s->body)) {
+            loop(s->unroll, s->expr, s->step, s->body, false);
+            return true;
+        }
+        Block* packed = new_block();
+        Block* scalar = new_block();
+        Block* done = new_block();
+        cond(guard, packed, scalar);
+        set_block(packed);
+        loop(s->unroll, s->expr, s->step, s->body, false, s);
+        br(done);
+        set_block(scalar);
+        loop(s->unroll, s->expr, s->step, s->body, false);
+        br(done);
+        set_block(done);
+        return true;
+    }
+    void loop(u8 unroll, Expr* c, Expr* step, Stmt* body, bool is_do, Stmt* source = nullptr) {
         Block* body_b = new_block();
         Block* latch = new_block();
         Block* exit = new_block();
@@ -1731,6 +1767,14 @@ class Lowerer {
         if (c) loop_cond(c, body_b, exit);
         else br(body_b);
         if (Inst* t = cur_->terminator(); unroll && t && t->op == Op::CondBr) set_imm(t, unroll);
+        if (source && src_->simd_sums) {
+            for (auto* r = src_->simd_sums; r; r = r->next) if (r->loop == source) {
+                if (usize(r->var->id) >= slots_.size() || src_->locals[r->var->id] != r->var) continue;
+                Inst* slot = slots_[r->var->id];
+                if (slot) f_->simd_sums = arena().make<Function::SimdSum>(
+                    Function::SimdSum{cur_->terminator(), slot, f_->simd_sums, r->narrow});
+            }
+        }
         set_block(exit);
     }
 

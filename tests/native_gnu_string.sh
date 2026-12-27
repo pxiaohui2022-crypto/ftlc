@@ -151,7 +151,8 @@ echo 'export module text; export int f(){return 1;}' >text.cpp
 echo 'import text; int main(){return f()!=1;}' >import.cpp
 "$c" --native-link -fmodules -fgnu-string-abi -c text.cpp -o text.o
 "$c" --native-link -fmodules -fgnu-string-abi -c import.cpp -o import.o
-if "$c" --native-link -fmodules -c import.cpp -o bad.o 2>err; then exit 1; fi
+"$c" --native-link -fmodules -c import.cpp -o import-default.o
+if "$c" --native-link -fmodules -fno-gnu-string-abi -c import.cpp -o bad.o 2>err; then exit 1; fi
 grep -q 'incompatible module interface' err
 cat >default.cpp <<'EOF'
 #include <string>
@@ -159,5 +160,7 @@ static_assert(sizeof(std::string)==24);
 EOF
 "$c" -fsyntax-only default.cpp
 if "$c" -fgnu-string-abi -fsyntax-only default.cpp 2>err; then exit 1; fi
-grep -q -- '-fgnu-string-abi' err
+grep -q 'static assertion' err
+sed 's/==24/==32/' default.cpp >gnu.cpp
+"$c" -fgnu-string-abi -fsyntax-only gnu.cpp
 echo 'native GNU string tests passed'

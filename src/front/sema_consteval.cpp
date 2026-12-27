@@ -60,6 +60,7 @@ struct ConstEval {
         bool heap = false;
         bool lasting = false;
         bool named = false;
+        bool literal = false;
         bool partial = false;
         bool referent = false;
         u8 ended = 0;
@@ -81,6 +82,8 @@ struct ConstEval {
     bool raw_read = false;
     bool addr_ints = false;
     bool no_reads = false;
+    bool allow_injection = false;
+    bool injected = false;
     bool identity = false;
     u32 hit_gen = ++p->ce_hit_gen_;
     usize top = 0;
@@ -747,6 +750,7 @@ struct ConstEval {
         std::memcpy(data(b), s.data(), s.size());
         mem[b].written = true;
         mem[b].named = true;
+        mem[b].literal = true;
         strs[idx] = b;
         str_contents[h] = {idx, b};
         return ptr_of(b, 0);
@@ -791,6 +795,7 @@ struct ConstEval {
             mem[b].written = true;
             mem[b].named = true;
             mem[b].frozen = true;
+            if (p->meta_literal_objects_.contains(v)) mem[b].literal = true;
             globals[v] = b;
             if (!relocate(v, b)) return 0;
             return ptr_of(b, 0);
@@ -936,6 +941,50 @@ struct ConstEval {
             else store(base + off, et, eval(a));
         }
     }
+    #include "front/reflection_arrays.cpp"
+
+    i64 reflect_aggregate(Expr* e, i64 value) {
+        Type* t = Types::unqual(e->a->ty);
+        u64 b = blk_of(value);
+        if (b >= mem.size() || value != ptr_of(u32(b)) || mem[b].size != t->size || !at(value, t->size, false))
+            return hard_fail(), 0;
+        // A reflection outlives this interpreter frame. Decode all pointers before
+        // interning the same object image used for template arguments.
+        Vec<u32> offsets;
+        Var* v = p->nttp_global(t, nullptr, 0);
+        v->loc = e->loc;
+        if (!p->pointer_offsets(t, 0, offsets)
+            || !p->image_relocs(*this, u32(b), t, v, offsets, v->data, v->relocs))
+            return hard_fail(), 0;
+        return p->reflect_constant_object(p->intern_nttp_object(v), e->loc)->ival;
+    }
+    i64 reflect_address(Expr* e, StringView op, i64 value) {
+        Type* t = Types::unqual(e->a->ty);
+        u64 b = blk_of(value);
+        Var* v = b < mem.size() && value == ptr_of(u32(b)) && !mem[b].dead ? block_var(b) : nullptr;
+        if (v && (!v->global || v->tls || v->is_temp || p->meta_literal_objects_.contains(v))) return hard_fail(), 0;
+        if (op == "#object") {
+            if (!v || !p->same_type(v->ty, t->base)) return hard_fail(), 0;
+            return p->reflect_object_var(v, e->loc)->ival;
+        }
+        if (op == "#function" || (t->base->kind == TypeKind::Func && value)) {
+            Func* f = nullptr;
+            if (v) {
+                for (auto [target, slot] : p->prog_.native_callbacks)
+                    if (slot == v) f = target;
+            } else {
+                for (auto [id, block] : fn_blocks)
+                    if (value == ptr_of(block)) value = id;
+                f = p->func_of_id(value);
+            }
+            if (!f || f->dispatcher || f->constexpr_kind == 3) return hard_fail(), 0;
+            if (op == "#function") return p->reflect_entity(p->reflected_function(f), e->loc)->ival;
+        } else if (value && !v) return hard_fail(), 0;
+        Parser::MetaEntity m{Parser::MetaKind::Value, t};
+        m.variable = v;
+        m.value = v ? 0 : value;
+        return p->reflect_entity(m, e->loc)->ival;
+    }
     bool overlapped_empty(Type* outer, i64 off, Type* et) const {
         if (!cxx || !et->is_struct() || !outer || !outer->is_struct() || !outer->sd || !p->empty_class(et))
             return false;
@@ -945,6 +994,8 @@ struct ConstEval {
                 return true;
         return false;
     }
+    #include "front/reflection_options.cpp"
+
     i64 eval(Expr* e) {
         cur = e;
         if (++steps > max_steps) return step_limit(), 0;
@@ -1115,15 +1166,49 @@ struct ConstEval {
                 return e->kind == ExprKind::PreInc ? nv : old;
             }
             case ExprKind::Reflection: {
-                i64 id = eval(e->a), aux = e->b ? eval(e->b) : 0;
+                if (interner().name(u32(e->ival)) == "#is_string_literal") {
+                    i64 ptr = eval(e->a);
+                    u64 b = blk_of(ptr);
+                    // The terminator is a subobject, the one-past pointer
+                    // is not. Do not infer literal provenance from contents.
+                    return ok && b < mem.size() && mem[b].literal && u32(ptr) < mem[b].size;
+                }
+                if (interner().name(u32(e->ival)) == "#member_options")
+                    return meta_options(e->a, e->b ? eval(e->b) : 0);
+                i64 id = eval(e->a);
+                if (interner().name(u32(e->ival)) == "define_aggregate") {
+                    if (!allow_injection) {
+                        if (trace) stop(e->loc, "define_aggregate is only allowed during evaluation of a consteval block");
+                        return hard_fail(), 0;
+                    }
+                    Vec<i64> specs = meta_sequence(e->b);
+                    if (!ok) return 0;
+                    injected = true;
+                    return p->meta_define_aggregate(id, specs, e->loc);
+                }
+                i64 aux = e->b ? eval(e->b) : 0;
                 if (!ok) return 0;
-                Expr* result = p->evaluate_reflection(interner().name(u32(e->ival)), id, aux, e->ty, e->loc);
+                StringView op = interner().name(u32(e->ival));
+                if (op == "#aggregate") return reflect_aggregate(e, id);
+                if (op == "#array" || op == "#string" || op == "#scalar") return promote_array(e, op, id, aux);
+                if (op == "#object" || op == "#function" || op == "#pointer") return reflect_address(e, op, id);
+                Expr* result = p->evaluate_reflection(op, id, aux, e->ty, e->loc);
+                if (op == "extract") return e->ty->kind == TypeKind::Ref ? addr(result) : eval(result);
                 if (!e->ty->is_aggregate()) return result->ival;
                 // Materialize string_view and member_offset in the same object
                 // store as other constant-evaluated aggregates.
                 i64 obj = ptr_of(new_block(e->ty->size), 0);
                 if (!ok) return 0;
                 const auto& fields = e->ty->sd->fields;
+                if (result->kind == ExprKind::InitList) {
+                    if (fields.size() != result->args().size()) return hard_fail(), 0;
+                    for (usize i = 0; i < fields.size(); ++i) {
+                        Expr* item = result->args()[i];
+                        i64 v = item->kind == ExprKind::Str ? str_addr(item->ival) : eval(item);
+                        store(obj + fields[i].offset, fields[i].ty, v);
+                    }
+                    return obj;
+                }
                 if (fields.size() != 2) return hard_fail(), 0;
                 bool text = result->kind == ExprKind::Str;
                 i64 a = text ? str_addr(result->ival) : result->ival / 8;
@@ -2208,13 +2293,17 @@ bool Parser::int_binop(Expr* e, i64* out) {
     return ev.ok && (*out = wrap_int(v, e->ty), true);
 }
 
-bool Parser::const_eval(Expr* e, i64* out, bool fp) {
+bool Parser::const_eval(Expr* e, i64* out, bool fp, bool allow_injection) {
     ce_hard_ = ce_off_end_ = false;
     ce_last_ = {0, e, nullptr, nullptr};
     if ((!cxx() && !c_constexpr_) || (fp && !e->ty->is_float())) return false;
     ConstEval ev{this};
+    ev.allow_injection = allow_injection;
     i64 v = ev.eval(e);
     ev.no_leak(e->loc);
+    // The expression must not be replayed for diagnostics after a definition:
+    // it would attempt to define the same class a second time.
+    if (!ev.ok && ev.injected) ce_last_ = {};
     ce_hard_ = ev.hard, ce_off_end_ = ev.off_end;
     if (!ev.ok) return false;
     if (fp) return *out = v, true;

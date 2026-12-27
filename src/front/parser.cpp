@@ -60,6 +60,9 @@ Program Parser::run() {
         }
     for (Func* f : prog_.funcs)
         if (!f->body && !f->runtime && !f->link && f->referenced && !f->cls
+            // A native helper (e.g. a promoted printf call) describes the
+            // host ABI, not a call to the standalone C runtime.
+            && !(lex_options.native_object && f->compiler_helper && f->extern_c)
             && (unit_langs_ ? f->c_linkage == 1 : !cxx()))
             if (Func* r = runtime_func(interner().name(f->name)); r && r != f && r->c_runtime
                 && none_of(prog_.funcs,
@@ -144,7 +147,11 @@ Program Parser::run() {
         fatal(m->loc, "'main' must return 'int'");
     for (const LazyStatic& ls : lazy_statics_) {
         Stmt*& s = ls.fn->body->list()[ls.index];
-        if (!ls.var->referenced) s = mk_stmt(StmtKind::Empty, ls.var->loc);
+        if (!ls.var->referenced) {
+            s = mk_stmt(StmtKind::Empty, ls.var->loc);
+            if (native_template_statics_.contains(ls.var) && !ls.var->spec_def)
+                prog_.native_data.erase(ls.var);
+        }
         else if (lex_options.native_object && s->kind != StmtKind::Empty && !prog_.native_data.contains(ls.var))
             fatal(s->loc, "--native-object: dynamic initialization of static members and variable templates is unsupported");
     }
@@ -153,7 +160,24 @@ Program Parser::run() {
     if (!lex_options.native_object) wrap_main_for_statics();
     if (Func* f = runtime_func(HookId::rt_tls_init); f && !f->body)
         f->body = mk_stmt(StmtKind::Block, {});
-    if (tls_lazy_ && tls_lazy_->body->list().size() == 1
+    if (lex_options.native_object && tls_lazy_ && tls_lazy_->body->list().size() > 1) {
+        // One guarded entry per translation unit. External accessors may
+        // call any alias repeatedly, including during another initializer.
+        Override in_tls(fn_, tls_lazy_);
+        SrcLoc loc = tls_lazy_->loc;
+        Stmt* first = mk_stmt(StmtKind::If, loc);
+        first->expr = bin(ExprKind::Eq, int_type, var_ref(tls_flag_, loc), int_lit(0, int_type, loc));
+        first->body = tls_lazy_->body;
+        tls_lazy_->body = block_of({first}, loc);
+        if (!prog_.native_tls_names.empty()) {
+            prog_.native_tls_init = tls_lazy_;
+            tls_lazy_->name = interner().intern(prog_.native_tls_names.front());
+            tls_lazy_->extern_c = true;
+        } else tls_lazy_->attrs |= FnAttr::Internal;
+        UnorderedSet<Func*> checked;
+        if (Func* target = native_unwind_target(tls_lazy_, false, checked))
+            fatal(loc, "--native-object: potentially throwing TLS initialization (call to '{}')", interner().name(target->name));
+    } else if (tls_lazy_ && tls_lazy_->body->list().size() == 1
         && none_of(prog_.globals, [](const Var* g) { return g && g->tls_undef; })) {
         tls_lazy_->body->list()[0] = mk_stmt(StmtKind::Empty, tls_lazy_->loc);
         tls_flag_->tls = tls_flag_->lazy_guard = false;
@@ -248,12 +272,50 @@ Program Parser::run() {
     for (auto [check, host] : native_contracts_) check->list().swap(host->list());
     if (!fp_cast_sites_.empty()) [[unlikely]]
         warn_fp_casts();
+    if (lex_options.native_object && (parse_setup.native_module_inits || !parse_setup.native_module_init.empty()))
+        global_init_func();
     if (lex_options.native_object && global_init_) {
         auto& init = global_init_->body->list();
         erase_if(init, [](const Stmt* s) { return s->kind == StmtKind::Empty; });
+        // A template specialization can first be needed in an importer.
+        // Wrap the surviving lazy initializers after the use pass, so that
+        // unreferenced members produce neither guards nor side effects.
+        if (!native_template_inits_.empty())
+            for (Stmt*& s : init)
+                if (auto it = native_template_inits_.find(s); it != native_template_inits_.end()) {
+                    Stmt* once = native_inline_guard(it->second, s->loc);
+                    once->body->list().push_back(s);
+                    s = once;
+                }
+        auto entry = [](StringView m) { return interner().intern("_ZGI" + itanium_module(m, true)); };
+        Override in_init(fn_, global_init_);
+        if (parse_setup.native_module_inits) {
+            Vec<Stmt*> calls;
+            for (const String& dep : *parse_setup.native_module_inits) {
+                Func* f = internal_func(entry(dep), void_type, {});
+                f->extern_c = true;
+                f->is_noexcept = f->strict_noexcept = true;
+                calls.push_back(expr_stmt(call(f, {}, {}), {}));
+            }
+            init.insert(init.begin(), calls.begin(), calls.end());
+        }
+        if (!parse_setup.native_module_init.empty()) {
+            global_init_->name = entry(parse_setup.native_module_init);
+            global_init_->extern_c = true;
+            // The loader, independent importers and diamond paths all use
+            // the same entry. Set its private guard before descending.
+            if (!init.empty()) {
+                Var* guard = new_global("__ftl_module_initialized", int_type);
+                Stmt* once = mk_stmt(StmtKind::If, {});
+                once->expr = binary(ExprKind::Eq, var_ref(guard, {}), int_lit(0, int_type), {});
+                once->body = block_of({expr_stmt(assign(var_ref(guard, {}), int_lit(1, int_type)), {})}, {});
+                auto& run = once->body->list();
+                run.insert(run.end(), init.begin(), init.end());
+                init = {once};
+            }
+        } else global_init_->attrs |= FnAttr::Internal;
         if (!init.empty()) {
             if (!init_prio_code_.empty()) fatal(init.front()->loc, "--native-object: unsupported initialization priority");
-            global_init_->attrs |= FnAttr::Internal;
             prog_.native_init = global_init_;
         }
     } else if (global_init_ && !global_init_->body->list().empty() && prog_.main) {
@@ -282,6 +344,12 @@ Program Parser::run() {
     prog_.fn_ids = first_func_id + i64(func_by_id_.size()) - 1;
     if (parse_setup.native_cxx && cxx())
         for (Func* f : prog_.funcs) {
+            if (!native_explicit_funcs_.empty() && native_explicit_funcs_.contains(f)
+                && !f->declared_inline && f->constexpr_kind < 2) {
+                String symbol = native_template_scope(f, f->loc);
+                if (symbol.empty()) fatal(f->loc, "--native-object: cannot encode function template specialization");
+                prog_.native_cxx_names.emplace(f, std::move(symbol));
+            }
             if (f == global_init_ || f->compiler_helper || f->extern_c || f == prog_.main || f->runtime || f->implicit || f->tmpl_inst
                 || f->dispatcher || f->dispatch_of || f->declared_inline || f->constexpr_kind >= 2
                 || (f->is_static && !f->method) || (f->attrs & FnAttr::Internal))
@@ -947,7 +1015,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             }
             if (i + 3 < t.size() && (t[i + 2].kind != Tok::LParen || t[i + 3].kind == Tok::LParen))
                 error(t[i + 2].loc(), "expected '__attribute__((name, ...))': two parentheses around the attribute list");
-            bool packed = false, aligned = false;
+            bool packed = false, aligned = false, nothrow = false;
             u16 fattrs = 0;
             u64 target_isa = 0;
             u64 nonnull = 0;
@@ -1009,6 +1077,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     fattrs |= FnAttr::Const;
                 } else if (d == 2 && t[i].kind == Tok::Ident) {
                     StringView a = attr_plain_name(interner().name(t[i].sym));
+                    if (!cxx && a == "nothrow") nothrow = true;
                     if (a == "hardbool") fatal_unsupported(t[i].loc(), Unsupported::hardbool);
                     if (cxx && parse_setup.native_cxx && a == "abi_tag")
                         fatal(t[i].loc(), "-fnative-cxx: unsupported abi_tag attribute");
@@ -1043,7 +1112,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 ++i;
             } while (i < t.size() && t[i].kind != Tok::Eof && (d > 0 || t[i - 1].kind != Tok::RParen));
             bool class_head = is_class_head();
-            LexResult::AttrRec rec{.fn = fattrs,
+            LexResult::AttrRec rec{.fn = fattrs, .nothrow = nothrow,
                                    .init_prio = init_prio, .alias = alias_of, .section = section, .format = format,
                                    .init_fn = {init_fn[0], init_fn[1]}, .nonnull = nonnull};
             rec.isa = target_isa;
@@ -1126,7 +1195,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 place_vector_size(t, from, w, i, at, vsize, cxx ? sym_gvec_mark : sym_vsize_mark);
             }
             if (!class_head
-                && (rec.fn || rec.isa || rec.align || rec.init_prio || rec.alias || rec.section || rec.format || rec.nonnull
+                && (rec.fn || rec.nothrow || rec.isa || rec.align || rec.init_prio || rec.alias || rec.section || rec.format || rec.nonnull
                     || init_fn[0] || init_fn[1] || host[0] || host[1] || host[2])) {
                 rec.at = u32(w);
                 lx.attrs.push_back(rec);
@@ -1200,9 +1269,25 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             usize j = i + 2;
             int d = 0;
             while (j + 1 < t.size() && !(d == 0 && t[j].kind == Tok::RBrack && t[j + 1].kind == Tok::RBrack)) {
+                if (cxx && !d && t[j].kind == Tok::Assign && j > i + 2
+                    && t[j - 1].kind == Tok::Comma && t[i + 2].kind != Tok::Assign)
+                    fatal(t[j].loc(), "cannot mix annotations and attributes in one list");
                 if (t[j].kind == Tok::LBrack || t[j].kind == Tok::LParen) ++d;
                 else if (t[j].kind == Tok::RBrack || t[j].kind == Tok::RParen) --d;
                 ++j;
+            }
+            // Keep the expression for the declaration's semantic context.
+            // Attribute names occurring inside it have no attribute meaning.
+            if (cxx && i + 2 < t.size() && t[i + 2].kind == Tok::Assign) {
+                if (!lex_options.reflection) fatal(t[i].loc(), "annotations require -freflection");
+                if (j + 1 >= t.size()) fatal(t[i].loc(), "unterminated annotation");
+                lx.annotation_tokens.emplace_back(t.begin() + i + 2, t.begin() + j);
+                lx.attrs.push_back({.at = u32(w), .annotation = u32(lx.annotation_tokens.size())});
+                bool ls = t[i].line_start;
+                i = j + 2;
+                if (ls && i < t.size()) t[i].line_start = true;
+                if (!kept.empty()) i += flush_kept(i, false);
+                continue;
             }
             mark_fallthrough(i + 2, j + 2);
             if (j + 1 < t.size() && cxx && has_plugin_attribute(t, i + 2, j)) {

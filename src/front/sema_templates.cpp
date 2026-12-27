@@ -161,6 +161,16 @@ String Parser::type_key(Type* t) {
     return k;
 }
 
+Expr* Parser::type_order(Type* a, Type* b, SrcLoc loc) {
+    // [compare.type] permits incomplete types. Preserve cv, reference and
+    // function qualifiers and order by the compiler's template type keys.
+    if (same_type_exact(a, b)) return int_lit(0, ordering_type(0), loc);
+    Override ordering(ordering_key_, true);
+    String x = type_key(a), y = type_key(b);
+    if (x == y) fatal(loc, "distinct types with indistinguishable type-order keys");
+    return int_lit(x < y ? -1 : 1, ordering_type(0), loc);
+}
+
 void Parser::deduce_ret_now(Func* f) {
     if (f->ty->base == auto_ret_ || f->ty->base == auto_ref_ret_ || f->ty->base == decltype_auto_ret_)
         parse_lazy_for_eval(f);
@@ -1677,6 +1687,8 @@ void Parser::specialization() {
         st->sd->name = instance_name(td, key);
         st->sd->ctor_name = td->name;
         st->sd->spec_of = td;
+        if (StringView module = native_template_module(td); !module.empty())
+            native_class_modules_.try_emplace(st->sd, module);
         st->sd->is_union = is_union;
         st->sd->ns = cur_ns_;
         st->sd->outer = outer;
@@ -1879,6 +1891,9 @@ bool Parser::direct_init_parens(usize k) {
 }
 
 bool Parser::var_template_body(TemplateDef* td, usize eq) {
+    if (parse_setup.native_module_at && !td->runtime && !td->owner)
+        for (usize k = pos_; k < eq; ++k)
+            if (toks_[k].kind == Tok::KwStatic) td->is_static = true;
     while (is_ident(S_constexpr) || is_ident(S_inline) || is(Tok::KwStatic) || is_ident(S_constinit)) next();
     td->pos = pos_;
     td->var_init = eq + 1;
@@ -1998,7 +2013,20 @@ bool Parser::var_template_spec(TemplateDef* td) {
                 return p->pos < tu_start_ && p->params.size() == td->params.size() && same_args_tokens(p, td);
             })))
             primary->partials.push_back(td);
-        return var_template_body(td, j);
+        bool explicit_def = td->params.empty() && !native_template_module(primary).empty();
+        if (explicit_def) {
+            bool inl = false;
+            for (usize i = pos_; i < k; ++i) inl |= toks_[i].kind == Tok::KwInline;
+            if (!inl) native_strong_specs_.insert(td);
+        }
+        var_template_body(td, j);
+        if (explicit_def) {
+            // Unlike an implicit instantiation a full specialization is
+            // a definition, even if no expression in its TU refers to it.
+            Override at(pos_, td->args_pos);
+            var_template_ref(primary, toks_[k].loc());
+        }
+        return true;
     }
 }
 
@@ -2069,6 +2097,15 @@ void Parser::template_decl(TemplateDef* pre) {
             td = inner2;
         }
     }
+    // Attachment belongs to the template declaration. A specialization
+    // may be instantiated in a different module or in a C linkage block.
+    if (StringView module = native_module_at(loc); !module.empty())
+        native_template_modules_.emplace(td, module);
+    auto check_module = [&](const TemplateDef* old) {
+        if (parse_setup.native_module_at && !old->runtime && !td->runtime
+            && primary_module(native_template_module(old)) != primary_module(native_template_module(td)))
+            fatal(loc, "redeclaration of template '{}' conflicts with a different module", interner().name(old->name));
+    };
     if (is_ident(S_concept)) {
         next();
         u32 csym = expect(Tok::Ident).sym;
@@ -2085,6 +2122,10 @@ void Parser::template_decl(TemplateDef* pre) {
                     && c->expr_pos != cd->expr_pos)
                     fatal(toks_[pos_ - 2].loc(), "redefinition of concept '{}'", String(interner().name(csym)));
         add_concept(csym, cd);
+        if (lex_options.reflection && !in_runtime()) {
+            meta_concepts_.insert(td);
+            note_reflected_declaration(csym, EntryKind::Template, td, 0, toks_[pos_ - 2].loc());
+        }
         int d = 0;
         while (!(d == 0 && is(Tok::Semi))) {
             d += nesting(peek().kind);
@@ -2134,6 +2175,7 @@ void Parser::template_decl(TemplateDef* pre) {
         bool again = prev && prev->kind == EntryKind::Template && prev->depth == depth() && prev->ns == cur_ns_
             && static_cast<TemplateDef*>(prev->p)->is_alias
             && static_cast<TemplateDef*>(prev->p)->params.size() == td->params.size();
+        if (again) check_module(static_cast<TemplateDef*>(prev->p));
         if (!again && !earlier_unit_template(td))
             declare(td->name, EntryKind::Template, td, 0, loc);
         next();
@@ -2366,6 +2408,7 @@ void Parser::template_decl(TemplateDef* pre) {
             && (static_cast<TemplateDef*>(e->p)->runtime == td->runtime
                 || (fwd && in_user_std_ && !static_cast<TemplateDef*>(e->p)->class_fwd))) {
             TemplateDef* old = static_cast<TemplateDef*>(e->p);
+            check_module(old);
             if (!fwd && !old->class_fwd && old->pos != td->pos
                 && (old->pos >= tu_start_ || (td->runtime && tu_first_difference(old->pos, td->pos) != SIZE_MAX))) {
                 usize was = toks_[old->pos + 1].sym == td->name ? old->pos + 1 : old->pos;
@@ -2387,6 +2430,7 @@ void Parser::template_decl(TemplateDef* pre) {
         if (lx_.sections && !in_runtime() && attrs_in(td->pos, SIZE_MAX).section)
             fatal(loc, "a section attribute on a variable template is not supported by FTLC yet");
         if (TemplateDef* old = extern_var_template(td)) {
+            check_module(old);
             old->pos = td->pos, old->var_init = td->var_init, old->params = td->params;
             return;
         }
@@ -2431,6 +2475,7 @@ void Parser::template_decl(TemplateDef* pre) {
                 if (score == 13) break;
             }
         if (!pick) return false;
+        check_module(pick);
         if (!pick->def) pick->def = td;
         skip_member_def();
         return true;
@@ -2744,6 +2789,9 @@ void Parser::template_decl(TemplateDef* pre) {
     note_overload_decl(name);
     if (tu_main_lines_) note_fn_place(name, toks_[td->pos].loc());
     if (owner) {
+        if (parse_setup.native_module_at && !td->outer && owner_end && !owner->runtime
+            && names_own_params(td, owner_at+1, owner_end))
+            check_module(owner);
         if (invented && !td->outer && td->params.size() > invented) {
             TemplateDef* outer = arena().make<TemplateDef>();
             *outer = *td;
@@ -2782,6 +2830,21 @@ void Parser::template_decl(TemplateDef* pre) {
         auto it = alias_shapes_.find(t);
         return it != alias_shapes_.end() ? it->second : t->sig_shape;
     };
+    auto check_overloads = [&](TemplateDef* t) {
+        if (!parse_setup.native_module_at || td->runtime) return;
+        // Equivalent dependent signatures redeclare the same template.
+        // A distinct overload, constrained template or specialization may
+        // be supplied by another module.
+        for (TemplateDef* f = t; f; f = f->next)
+            if (f->ns == td->ns && !f->runtime && !f->is_class && !f->is_var
+                && f->sig_params == td->sig_params && f->params.size() == td->params.size()
+                && (!native_template_module(td).empty() || !native_template_module(f).empty())
+                && same_head(f, td, name) == 2) {
+                check_module(f);
+                if (!td->fwd_decl && (!f->fwd_decl || f->def))
+                    fatal(loc, "redefinition of function template '{}'", interner().name(name));
+            }
+    };
     auto same_decl = [&](const TemplateDef* f) {
         return f->fwd_decl && !f->def && f->params.size() == td->params.size() && f->sig_params == td->sig_params
             && (f->sig_shape == td->sig_shape || (!alias_shapes_.empty() && alias_sig(f) == alias_sig(td)))
@@ -2811,11 +2874,13 @@ void Parser::template_decl(TemplateDef* pre) {
         if (all && qns != td->ns) {
             td->ns = qns;
             if (const Entry* qe = lookup_in(qns, name, false); qe && qe->kind == EntryKind::Template
-                && !static_cast<TemplateDef*>(qe->p)->is_class && !td->fwd_decl)
-                if (TemplateDef* f = decl_of(static_cast<TemplateDef*>(qe->p), qns)) {
+                && !static_cast<TemplateDef*>(qe->p)->is_class) {
+                check_overloads(static_cast<TemplateDef*>(qe->p));
+                if (TemplateDef* f = td->fwd_decl ? nullptr : decl_of(static_cast<TemplateDef*>(qe->p), qns)) {
                     f->def = td;
                     return;
                 }
+            }
         }
     }
     const Entry* e = lookup(name);
@@ -2828,6 +2893,7 @@ void Parser::template_decl(TemplateDef* pre) {
     if (e && e->kind == EntryKind::Template && !static_cast<TemplateDef*>(e->p)->is_class && e->rt == in_runtime()
         && static_cast<TemplateDef*>(e->p)->ns == td->ns) {
         TemplateDef* t = static_cast<TemplateDef*>(e->p);
+        check_overloads(t);
         if (tu_main_lines_)
             for (TemplateDef* g = t; g; g = g->next)
                 for (TemplateDef* f : {g, g->def})
@@ -2987,6 +3053,28 @@ void Parser::type_key_to(Type* t, String& k) {
                 k += "vector<";
                 type_key_to(t->base, k);
                 k += '>';
+            } else if (ordering_key_ && t->sd->tmpl) {
+                // Template cache keys may contain first-use ordinals. They
+                // are not stable across translation units. Re-encode template
+                // arguments from their declarations instead.
+                StructDef* sd = t->sd;
+                TemplateDef* td = sd->spec_of ? sd->spec_of : sd->tmpl;
+                if (sd->outer) type_key_to(sd->outer, k), k += "::";
+                else if (td->runtime) k += "std::";
+                else ns_prefix_to(td->ns, k);
+                k += interner().name(td->name);
+                k += '<';
+                const auto& bindings = sd->primary_args.empty() ? sd->bindings : sd->primary_args;
+                for (const auto& [sym, a] : bindings) {
+                    if (a.obj || a.tt || a.fn) targ_key_rare(a, k);
+                    else if (a.ty) type_key_to(a.ty, k);
+                    else {
+                        if (a.vty) type_key_to(a.vty, k), k += ':';
+                        k += std::to_string(a.value);
+                    }
+                    k += ',';
+                }
+                k += '>';
             } else if (t->sd->outer) {
                 type_key_to(t->sd->outer, k);
                 k += "::";
@@ -3074,11 +3162,22 @@ void Parser::append_key_id(String& k, const void* entity) {
 }
 
 void Parser::targ_key_rare(const TArg& a, String& k) {
+    auto object_key = [&](Var* v) {
+        if (!ordering_key_) return append_key_id(k, v);
+        if (!v) return;
+        if (v->name < table_.size())
+            for (const Entry& e : table_[v->name])
+                if (e.kind == EntryKind::Var && e.p == v && !e.depth) {
+                    ns_prefix_to(e.ns, k);
+                    break;
+                }
+        k += interner().name(v->name);
+    };
     if (Var* o = a.obj) {
         static const char* hex = "0123456789abcdef";
         if (a.ref) {
             k += "ref:", k += interner().name(o->name);
-            append_key_id(k, o);
+            object_key(o);
             return;
         }
         type_key_to(o->ty, k);
@@ -3089,7 +3188,7 @@ void Parser::targ_key_rare(const TArg& a, String& k) {
         }
         for (const Var::Reloc& r : o->relocs) {
             k += ':', k += std::to_string(r.offset), k += ':', k += std::to_string(r.string_index);
-            append_key_id(k, r.target);
+            object_key(r.target);
             k += '+';
             k += std::to_string(r.addend);
         }
@@ -3097,17 +3196,23 @@ void Parser::targ_key_rare(const TArg& a, String& k) {
         return;
     }
     if (TemplateDef* t = a.tt) {
+        if (ordering_key_) {
+            if (t->owner) type_key_to(t->owner, k), k += "::";
+            else if (t->runtime) k += "std::";
+            else ns_prefix_to(t->ns, k);
+        }
         k += "tt:", k += interner().name(t->name);
-        append_key_id(k, t);
+        if (!ordering_key_) append_key_id(k, t);
         return;
     }
     if (Func* f = a.fn) {
         k += '&';
+        if (ordering_key_ && !f->cls) ns_prefix_to(f->ns, k);
         if (f->cls) type_key_to(f->cls, k), k += "::", k += interner().name(f->method);
         else k += interner().name(f->name);
         k += ':';
         type_key_to(f->ty, k);
-        if (f->tmpl_inst || (f->attrs & FnAttr::Internal)) append_key_id(k, f);
+        if (!ordering_key_ && (f->tmpl_inst || (f->attrs & FnAttr::Internal))) append_key_id(k, f);
         return;
     }
 }
@@ -4490,6 +4595,11 @@ Var* Parser::nttp_object(Type* ty, Expr* init, SrcLoc loc) {
         if (c && ce_hard_) explain_const_failure();
         fatal(loc, "template argument is not a constant expression");
     }
+    return intern_nttp_object(g);
+}
+
+Var* Parser::intern_nttp_object(Var* g) {
+    Type* ty = g->ty;
     g->has_init = true;
     g->const_agg = true;
     {
@@ -5643,6 +5753,7 @@ Type* Parser::rebind_alias(TemplateDef* td, const Vec<TArg>& args) {
 }
 
 void Parser::note_program_spec(TemplateDef* td, Type* arg, usize pattern) {
+    if (interner().name(td->name) == "type_order") fatal(peek().loc(), "std::type_order cannot be specialized");
     program_specs_ = td->program_spec = true;
     if (interner().name(td->name) != "iterator_traits") return;
     lib_redirects_ |= 1;
@@ -5972,6 +6083,10 @@ void Parser::instance_body(TemplateDef* td, TemplateDef* ps, Type* st) {
     sfinae_ = false;
     in_pattern_ = false;
     if (!ps) packed_body_ = toks_[td->pos].suffix, instantiating_.push_back(sd);
+    if (!lx_.annotation_tokens.empty() && (!ps || ps->args_pos >= 2))
+        meta_declaration_annotations({MetaKind::Type, st}, kw + 1);
+    if (StringView module = native_template_module(td); !module.empty())
+        native_class_modules_.try_emplace(sd, module);
     class_body(st, sd->name);
     if (!ps) instantiating_.pop_back();
     sfinae_ = sv_s;
@@ -6474,6 +6589,7 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
     f->strict_noexcept = sig_strict;
     f->noexcept_false = sig_nx_false;
     f->declared_inline = ds.is_inline;
+    if (ds.is_static && !native_template_module(td).empty()) f->attrs |= FnAttr::Internal;
     declaration_attrs(f, decl_from);
     if (td->def) declaration_attrs(f, def_from, SIZE_MAX);
     f->tmpl_inst = true;
@@ -9231,6 +9347,10 @@ void Parser::define_static_members(Type* inst, const TemplateDef* only, const Ty
         for (pos_ = j + 1; is(Tok::LBrack) || is(Tok::RParen) || (is(Tok::LParen) && toks_[pos_ - 1].kind == Tok::RParen);)
             pos_ = is(Tok::RParen) ? pos_ + 1 : closer(pos_) + 1;
         note_section(g, m->pos, pos_);
+        if (native_template_statics_.contains(g)) {
+            g->undefined = false;
+            native_inline_storage(g, g->loc);
+        }
         static_member_definition(g, g->loc, implicit_instance(inst->sd));
         cur_class_ = sv_cls;
         pop_scope();
@@ -10154,7 +10274,16 @@ bool Parser::trait_value(StringView base, const Vec<Type*>& ts) {
             if (!x->is_class() || !y->is_class()) return false;
             complete_lazy(x);
             complete_lazy(y);
-            const StructDef *a = x->sd, *b = y->sd;
+            // In a standard-layout class, all data members can be inherited
+            // from a single base. In that case compare the base's sequence.
+            auto sequence = [&](Type* type) {
+                StructDef* sd = type->sd;
+                if (!sd->bases.empty() && trait_value("is_standard_layout", {type}))
+                    while (sd->fields.empty() && sd->unnamed_bits.empty() && sd->bases.size() == 1)
+                        sd = sd->bases[0].ty->sd;
+                return sd;
+            };
+            const StructDef *a = sequence(x), *b = sequence(y);
             if (a->is_union != b->is_union || a->polymorphic || b->polymorphic || !a->bases.empty() || !b->bases.empty()
                 || !a->vbases.empty() || !b->vbases.empty() || a->fields.size() != b->fields.size())
                 return false;

@@ -1455,6 +1455,11 @@ Expr* Parser::unary_operand() {
     const Token& t0 = peek();
     if (lex_options.reflection && cxx() && t0.kind == Tok::Caret && peek(1).kind == Tok::Caret)
         return reflection_operand();
+    if (lex_options.reflection && cxx() && t0.kind == Tok::KwTemplate
+        && peek(1).kind == Tok::LBrack && peek(2).kind == Tok::Colon) {
+        next();
+        return postfix(splice_value(nullptr));
+    }
     if (lex_options.reflection && cxx() && t0.kind == Tok::LBrack && peek(1).kind == Tok::Colon)
         return postfix(splice_value(nullptr));
     if (t0.kind == Tok::Ident && t0.sym >= S_known_end && !has_coro_) return postfix(primary());
@@ -2181,6 +2186,10 @@ Expr* Parser::array_prvalue(Type* ty, Expr* list, SrcLoc loc) {
 
 Expr* Parser::postfix(Expr* e) {
     Tok k = peek().kind;
+    if (meta_access_ && k == Tok::Dot && Types::unqual(e->ty) == meta_access_)
+        return postfix(reflection_access(e));
+    if (meta_options_type_ && k == Tok::Dot && Types::unqual(e->ty) == meta_options_type_)
+        return meta_options_update(e);
     if (meta_range_ && (k == Tok::LBrack || k == Tok::Dot) && Types::unqual(e->ty) == meta_range_)
         return reflection_subscript(e);
     if (k != Tok::LBrack && k != Tok::LParen && k != Tok::Dot && k != Tok::Arrow && k != Tok::PlusPlus
@@ -3729,6 +3738,7 @@ Expr* Parser::string_literal(const Token& t, SrcLoc loc) {
             for (int b = 0; b < w; ++b) g->data[k * w + b] = char((cps[k] >> (8 * b)) & 255);
         g->has_init = g->is_const = true;
         g->cv = Var::obj_const;
+        if (lex_options.reflection) meta_literal_objects_.insert(g);
         return udl_suffix(var_ref(g, loc), loc, i64(cps.size()));
     }
     Type* elem = !(t.suffix & SufStr8) ? char_type : cxx() ? char8_type : c_stdc_version > 201710 ? uchar_type : char_type;
@@ -3943,6 +3953,8 @@ Expr* Parser::var_value(Var* v, SrcLoc loc, i64 entry_value) {
             && fn_->cls->sd->is_closure && !unevaluated() && !in_runtime() && !contains(fn_->locals, v)) [[unlikely]]
             fatal(loc, "'{}' is not captured", String(interner().name(v->name)));
     }
+    if (pos_ && toks_[pos_-1].kind == Tok::Ident && (toks_[pos_-1].suffix & SufOmpReduction)) [[unlikely]]
+        fatal(loc, "invalid reference to variable '{}' in OpenMP declare reduction", interner().name(v->name));
     if (in_contract()) [[unlikely]] return contract_var(v, loc);
     Expr* r = use_var(v, loc);
     if (entry_value == ref_nttp_const && r->kind == ExprKind::Var) r->ty = Types::qual(r->ty, r->ty->cv | Type::cv_const);
@@ -4325,6 +4337,15 @@ Expr* Parser::primary_full() {
                 fatal(loc, "internal: '{}' is a member but has no member-name bit", name);
             return r;
         }
+    if ((qns == 0 || qns == qual_none) && hidden_standard_entry(e, id.sym, qns == 0)) {
+        // Removing a C prelude entry from ordinary lookup must still
+        // permit ADL to find declarations in the arguments' namespaces.
+        if (adl && peek(1).kind == Tok::LParen) {
+            auto args = call_args();
+            if (Expr* r = adl_call(id.sym, args, nullptr, loc)) return r;
+        }
+        fatal(id.loc(), "'{}' is not visible in the global namespace through import std", name);
+    }
     if (e && (e->kind == EntryKind::Var || e->kind == EntryKind::EnumConst)) {
         if (!qualified && e->kind == EntryKind::Var) check_declared(id.sym, e, loc);
         next();
@@ -4866,6 +4887,16 @@ Expr* Parser::primary_full() {
     }
     if ((name.starts_with("is_") || name.starts_with("has_")) && cxx() && peek(1).kind == Tok::Lt && !(e && !e->rt))
         if (Expr* tr = type_trait(name, loc)) return tr;
+    if (name == "__builtin_ftl_type_order" && cxx() && peek(1).kind == Tok::Lt) {
+        if (!lex_options.cxx26) fatal(loc, "type ordering requires C++26");
+        next();
+        expect(Tok::Lt);
+        Type* a = type_name();
+        expect(Tok::Comma);
+        Type* b = type_name();
+        close_angle();
+        return type_order(a, b, loc);
+    }
     if (name == "__ftl_alt" && cxx() && peek(1).kind == Tok::Lt) {
         next();
         next();

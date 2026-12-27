@@ -450,10 +450,16 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
     // The static linker discards duplicate sections, and the GNU dynamic
     // loader resolves STB_GNU_UNIQUE symbols across shared objects.
     Vec<Pair<const Global*, u32>> local_groups;
-    auto member_index = [&]() {
-        if (group_start + 2 * local_groups.size() + 3 >= 0xff00)
+    UnorderedMap<const Global*, String> inline_rela;
+    u32 next_group = group_start;
+    auto member_index = [&](const Global& g) {
+        // Keep the relocation section in the same COMDAT group. Otherwise
+        // the linker can retain fixups for a discarded inline definition.
+        u32 member = next_group + 1;
+        next_group += g.relocs.empty() ? 2 : 3;
+        if (next_group + 1 >= 0xff00)
             fatal("--native-object: too many inline local sections");
-        return u16(group_start + 2 * local_groups.size() + 1);
+        return u16(member);
     };
     for (const Reloc& r : img.relocs)
         if ((r.kind == RelocKind::CallRel32 || r.kind == RelocKind::CallRel32Off) && r.func->native_tls_index >= 0)
@@ -467,7 +473,7 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
             u16 section = 0;
             u64 offset = 0;
             if (g.native_inline_local) {
-                section = member_index();
+                section = member_index(g);
             } else if (!g.native_import) {
                 if (g.zero) {
                     section = Tbss;
@@ -517,17 +523,22 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
             const auto* fn = it->second;
             if (!fn->undefined) return {callbacks.at(fn), 0};
             auto [pos, fresh] = external.try_emplace(fn->name, 0);
-            if (fresh) pos->second = symbol(fn->name, 0x12, 0, 0);
+            if (fresh) pos->second = symbol(fn->name, fn->native_tls_import ? 0x22 : 0x12, 0, 0);
             return {pos->second, 0};
         }
         const Global& g = m.globals.at(index);
         if (g.tls || g.lazy_guard) fatal("--native-object: unsupported global '{}'", g.name);
         u16 section = 0;
         Address a{};
-        if (g.native_inline_local) {
-            if (!g.native_public || g.native_import || !g.relocs.empty())
+        if (g.native_public && !g.native_import && g.name.starts_with(".gomp_critical_user_")) {
+            // Match GCC's common lock symbol across translation units.
+            section = 0xfff2; // SHN_COMMON, st_value is the alignment.
+            a.offset = g.align;
+        } else if (g.native_inline_local) {
+            if (!g.native_public || g.native_import)
                 fatal("--native-object: unsupported inline static initializer for '{}'", g.name);
-            section = member_index();
+            section = member_index(g);
+            if (!g.relocs.empty()) fixups.push_back(index);
         } else if (!g.native_import) {
             if (g.relocs.empty() && (g.readonly || contains(m.const_pool, index))) {
                 section = Rodata;
@@ -576,7 +587,7 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
                     put(rela, u64(r.at - 8), (u64(id) << 32) | TlsGD, i64{-4});
                 }
                 auto [it, fresh] = external.try_emplace(r.func->name, 0);
-                if (fresh) it->second = symbol(r.func->name, 0x12, 0, 0);
+                if (fresh) it->second = symbol(r.func->name, r.func->native_tls_import ? 0x22 : 0x12, 0, 0);
                 sym = it->second;
                 kind = Plt32;
             } else {
@@ -612,8 +623,9 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
             Address a = place(r.global_index < 0 ? ~r.string_index : r.global_index);
             i64 add = r.addend;
             if (r.global_index < 0 || !m.globals.at(r.global_index).native_public) add += a.offset;
-            std::memset(data.data() + base + r.offset, 0, 8);
-            put(data_rela, base + r.offset, (u64(a.symbol) << 32) | Abs64, add);
+            if (!g.native_inline_local) std::memset(data.data() + base + r.offset, 0, 8);
+            String& fixup = g.native_inline_local ? inline_rela[&g] : data_rela;
+            put(fixup, base + r.offset, (u64(a.symbol) << 32) | Abs64, add);
         }
     }
     // Linkers consume .eh_frame relocations in section order.
@@ -643,7 +655,7 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
     String out("\x7f" "ELF\x02\x01\x01", 7);
     out.resize(16, '\0');
     if (!local_groups.empty()) out[7] = 3; // ELFOSABI_GNU
-    u16 shstrtab = u16(group_start + 2 * local_groups.size());
+    u16 shstrtab = u16(next_group);
     put(out, u16{1}, u16{62}, u32{1}, u64{0}, u64{0}, u64{0}, u32{0},
         u16{64}, u16{0}, u16{0}, u16{64}, u16(shstrtab + 1), shstrtab);
     String headers(64, '\0');
@@ -674,13 +686,18 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
     if (m.native_init) {
         if (m.native_init->text_pos < 0) fatal("--native-object: missing initializer");
         String init_rela;
-        put(init_rela, u64{0}, (u64(text_sym) << 32) | Abs64, i64(m.native_init->text_pos));
+        u32 sym = text_sym;
+        for (const auto& [fn, name] : m.host_exports)
+            if (fn == m.native_init) sym = external.at(name);
+        put(init_rela, u64{0}, (u64(sym) << 32) | Abs64, sym == text_sym ? i64(m.native_init->text_pos) : i64{0});
         section(".init_array", String(8, '\0'), 14, 3, 8, 0, 0, 8);
         section(".rela.init_array", init_rela, 4, 0x40, 8, Symtab, Init, 24);
     }
     for (auto [g, sym] : local_groups) {
         String group;
-        put(group, u32{1}, u32(headers.size() / 64 + 1)); // GRP_COMDAT, member index
+        u32 member = u32(headers.size() / 64 + 1);
+        put(group, u32{1}, member); // GRP_COMDAT, member index
+        if (!g->relocs.empty()) put(group, member + 1);
         section(".group", group, 17, 0, 4, Symtab, sym, 4);
         u64 flags = g->tls ? 0x603 : 0x203; // ALLOC | WRITE | GROUP, optionally TLS
         if (g->zero) {
@@ -688,7 +705,10 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
         } else {
             String image(reinterpret_cast<const char*>(g->data.data()), g->data.size());
             image.resize(g->size, '\0');
+            for (const auto& r : g->relocs) std::memset(image.data() + r.offset, 0, 8);
             section(((g->tls ? ".tdata." : ".data.") + g->name).c_str(), image, 1, flags, g->align);
+            if (!g->relocs.empty())
+                section((".rela.data." + g->name).c_str(), inline_rela.at(g), 4, 0x240, 8, Symtab, member, 24);
         }
     }
     section(".shstrtab", sections, 3, 0, 1);

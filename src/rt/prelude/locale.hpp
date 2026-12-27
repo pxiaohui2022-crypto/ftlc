@@ -937,7 +937,7 @@ struct __ftl_member_offset {
   ptrdiff_t bytes, bits;
   constexpr ptrdiff_t total_bits() const { return bytes * 8 + bits; }
 };
-//@section source_location contracts
+//@section source_location contracts meta
 struct source_location {
   const char* __file = "";
   const char* __func = "";

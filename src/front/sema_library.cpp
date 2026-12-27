@@ -2585,6 +2585,7 @@ bool Parser::static_format(const String& fmt, usize nargs) {
 }
 
 Expr* Parser::sprintf_call(Vec<Expr*>& args, SrcLoc loc, StringView name) {
+    if (lex_options.native_object && !in_runtime() && name != "fprintf") return nullptr;
     usize fmt_at = name == "snprintf" ? 2 : 1;
     if (args.size() <= fmt_at || args[fmt_at]->kind != ExprKind::Str) return nullptr;
     const String& fmt = lx_.strings[args[fmt_at]->ival];
@@ -2615,13 +2616,9 @@ Expr* Parser::printf_call(Vec<Expr*>& args, SrcLoc loc, usize fmt_at, bool to_fi
     if (lex_options.native_object && !sink && !in_runtime()) {
         // FTLC's internal variadic protocol is private. Freeze each promoted
         // call signature and import the system printf using the SysV ABI.
-        Vec<Type*> params;
-        for (Expr*& a : args) {
-            a = promote_vararg(decay(a));
-            params.push_back(a->ty);
-        }
-        Func* f = internal_func(interner().intern("printf"), int_type, params);
-        f->extern_c = true;
+        for (Expr*& a : args) a = promote_vararg(decay(a));
+        Func* f = native_variadic_target("printf", int_type, args, loc);
+        f->strict_noexcept = true;
         return call(f, std::move(args), loc);
     }
     if (args[0]->kind != ExprKind::Str && !sink) return rt_call(HookId::rt_printf, args, loc);

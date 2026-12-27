@@ -131,6 +131,7 @@ enum : u8 {
 enum : u8 { SufChar8 = 0x08, SufChar16 = 0x10, SufChar32 = 0x20, SufWide = 0x08 };
 enum : u8 { SufUnevalEscape = 0x01, SufStr8 = 0x04 };
 enum : u8 { SufRestrictName = 0x80 };
+enum : u8 { SufOmpReduction = 0x20 }; // Ident in a declare reduction expression
 enum : u8 { SufFallthrough = 1 };
 
 struct Token {
@@ -193,6 +194,7 @@ inline usize bracket_open(const Token* t, usize k, usize lo = 0) {
 
 struct LexResult {
     Vec<Token> tokens;
+    UnorderedSet<u32> omp_threadprivate_names;
     Vec<String> strings;
     UnorderedMap<u64, String> asm_regs;
     UnorderedMap<u64, u32> asm_labels;
@@ -204,6 +206,7 @@ struct LexResult {
         u32 at = 0;
         u16 fn = 0;
         bool cls = false;
+        bool nothrow = false;
         u32 align = 0;
         u32 init_prio = 0;
         u32 alias = 0;
@@ -213,8 +216,10 @@ struct LexResult {
         u32 init_fn[2] = {};
         u64 nonnull = 0;
         u64 isa = 0;
+        u32 annotation = 0;
     };
     Vec<AttrRec> attrs;
+    Vec<Vec<Token>> annotation_tokens;
     Vec<String> attr_texts;
     Vec<Pair<u32, String>> pragma_targets;
     struct HostAttr {
@@ -291,6 +296,10 @@ struct LexResult {
     // Named module declarations are handled after preprocessing. Header
     // units also contribute macro definitions at their import directive.
     String (*import_header)(void*, StringView, bool, StringView, SrcLoc) = nullptr;
+    void* import_header_arg = nullptr;
+    bool keep_header_import = false;
+    u8 module_omp = 0; // 1: SIMD, 2: full OpenMP
+    Vec<u32> module_locks;
     u32 header_first_line = 0;
     UnorderedSet<u32> header_macros;
     Shared<void> final_macros;
@@ -348,6 +357,9 @@ struct LexOptions {
     bool native_object = false;
     bool gnu_string_abi = false;
     bool native_omp = false;
+    bool omp_simd_only = false;
+    bool ignore_omp = false;
+    bool omp_preprocess = false;
     bool reflection = false;
 };
 extern LexOptions lex_options;
@@ -407,6 +419,7 @@ void lex(StringView src, LexResult& out, bool lazy_bodies = false,
 void lex_plugin_support(StringView text, Vec<Token>& toks, Vec<String>& strs);
 void lex_code(const StringView& code, SrcLoc at, LexResult& out, Vec<Token>& toks);
 void lex_source(const char* b, const char* e, SrcLoc at, LexResult& out, Vec<Token>& toks);
+void module_omp_prelude(LexResult& lx, SrcLoc loc);
 void provider_support_tokens(const Plugin::Plugin* pl, SrcLoc at, LexResult& out, Vec<Token>& toks);
 void plugin_support_tokens(const Plugin::Plugin* pl, Vec<Token>& toks, Vec<String>& strs);
 void lex_c_runtime_extras(StringView runtime, LexResult& lx, Vec<Token>& dst);

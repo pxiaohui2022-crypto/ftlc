@@ -1,0 +1,425 @@
+// MIT License, see LICENSE
+
+#include "front/parser_impl.h"
+#include "sema_members.cpp"
+
+namespace Ftl {
+namespace {
+
+Parser::MetaEntity Parser::reflected_function(Func* f) {
+    MetaEntity m{MetaKind::Function, f->cls ? f->cls : void_type};
+    m.function = f;
+    return m;
+}
+
+void Parser::note_parameter_names(Func* f, const Vec<Var*>& params) {
+    // An unnamed declaration adds no spelling. Two different spellings for
+    // the same parameter make its identifier unavailable from that point.
+    auto& names = meta_parameter_names_[f];
+    names.resize(params.size() - f->hidden);
+    auto& sites = meta_function_sites_[f].members;
+    sites.resize(names.size());
+    for (usize i = 0; i < names.size(); ++i) {
+        if (!sites[i].line) sites[i] = params[f->hidden + i]->loc;
+        u32 sym = params[f->hidden + i]->name;
+        if (sym) names[i] = names[i] && names[i] != sym ? ~u32{0} : sym;
+    }
+}
+
+Var* Parser::reflected_parameter(Func* f, usize index) {
+    // Source parameter positions exclude both the ABI return slot and 'this'.
+    usize slot = index + f->hidden;
+    if (slot < f->params.size()) return f->params[slot];
+    if (f->lazy && slot < f->lazy->params.size()) return f->lazy->params[slot];
+    return nullptr;
+}
+
+Expr* Parser::reflection_scope(StringView name, SrcLoc loc) {
+    Func* f = fn_ == consteval_block_fn_ ? reflection_outer_fn_ : fn_;
+    if (f == global_init_) f = nullptr;
+    if (name == "current_function") {
+        if (!f) fatal(loc, "current scope does not represent a function");
+        return reflect_entity(reflected_function(f), loc);
+    }
+    Type* cls = cur_class_ ? cur_class_ : f && f->cls ? f->cls : body_class_;
+    if (name == "current_class") {
+        if (!cls) fatal(loc, "current scope does not represent a class");
+        return reflect_entity({MetaKind::Type, cls}, loc);
+    }
+    return reflect_entity({MetaKind::Namespace, void_type, f ? f->ns : cls ? cls->sd->ns : cur_ns_}, loc);
+}
+
+Expr* Parser::reflect_named_entity(const Entry* entry, usize last, SrcLoc loc) {
+    if (!entry) return nullptr;
+    if (entry->kind == EntryKind::EnumConst && entry->p) {
+        Type* t = static_cast<Type*>(entry->p);
+        if (const auto* values = enum_scope(t))
+            for (usize i = 0; i < values->size(); ++i)
+                if ((*values)[i].first == peek(last).sym) {
+                    pos_ += last + 1;
+                    return reflect_entity({MetaKind::Enumerator, t, i}, loc);
+                }
+    }
+    if (entry->kind == EntryKind::Template && peek(last + 1).kind == Tok::Lt) {
+        TemplateDef* td = static_cast<TemplateDef*>(entry->p);
+        usize end = targs_end(pos_ + last + 1);
+        if (td->is_class && end && toks_[end].kind == Tok::ColonColon) {
+            usize save = pos_;
+            pos_ += last + 1;
+            Type* t = instantiate_class(td, parse_template_arg_list(td));
+            if (Expr* e = reflect_qualified_entity(t, 0, loc)) return e;
+            pos_ = save;
+        }
+    }
+    if (entry->kind == EntryKind::Namespace && entry->p && entry->value >= 0) {
+        u32 sym = peek(last).sym;
+        pos_ += last + 1;
+        return reflect_entity(namespace_alias(sym, entry->ns, usize(entry->value)), loc);
+    }
+    if (entry->kind == EntryKind::Func) {
+        Func* f = static_cast<Func*>(entry->p);
+        if (f->next_overload) fatal(loc, "cannot reflect an unresolved overload set");
+        pos_ += last + 1;
+        return reflect_entity(reflected_function(f), loc);
+    }
+    if (entry->kind != EntryKind::Var) return nullptr;
+    Var* v = static_cast<Var*>(entry->p);
+    if (v->nttp) return nullptr;
+    if (entry->member && cur_class_)
+        if (Expr* e = reflect_class_entity(cur_class_, peek(last).sym, loc)) {
+            pos_ += last + 1;
+            return e;
+        }
+    MetaEntity m{MetaKind::Variable, void_type, entry->depth ? 0 : entry->ns};
+    if (meta_bindings_.contains(v)) m.kind = MetaKind::StructuredBinding;
+    m.variable = v;
+    if (entry->depth && fn_ && fn_ != global_init_) {
+        m.function = fn_;
+        if (v->global) meta_local_names_[v] = peek(last).sym;
+    }
+    pos_ += last + 1;
+    return reflect_entity(m, loc);
+}
+
+Expr* Parser::reflect_qualified_entity(Type* t, usize k, SrcLoc loc) {
+    while (t && peek(k).kind == Tok::ColonColon && peek(k + 1).kind == Tok::Ident) {
+        u32 name = peek(k + 1).sym;
+        k += 2;
+        if (name == S_operator) {
+            usize saved = pos_;
+            pos_ += k;
+            name = is_type_start(0) || is(Tok::KwBool) ? conversion_name(conversion_type_id()) : operator_name();
+            k = pos_ - saved;
+            pos_ = saved;
+        }
+        t = Types::unqual(t);
+        complete_grown(t);
+        if (t->is_struct() && t->sd) {
+            if (Expr* e = reflect_member_template(t, name, k, loc)) return e;
+            if (Type* nested = t->sd->nested_named(name)) {
+                if (peek(k).kind == Tok::ColonColon) {
+                    check_member_access(t, name, loc);
+                    t = nested;
+                    continue;
+                }
+                // For a compound type-id the outer type parser owns the
+                // declarator. Only a bare alias denotes the declaration itself.
+                Tok next = peek(k).kind;
+                if (next == Tok::Star || next == Tok::Amp || next == Tok::LBrack) return nullptr;
+            }
+            if (Expr* e = reflect_class_entity(t, name, loc)) {
+                pos_ += k;
+                return e;
+            }
+            for (usize i = 0; i < t->sd->fields.size(); ++i) {
+                if (t->sd->fields[i].name != name) continue;
+                check_member_access(t, name, loc);
+                pos_ += k;
+                return reflect_entity({MetaKind::Member, t, i}, loc);
+            }
+        }
+        if (const auto* values = enum_scope(t))
+            for (usize i = 0; i < values->size(); ++i)
+                if ((*values)[i].first == name) {
+                    pos_ += k;
+                    return reflect_entity({MetaKind::Enumerator, t, i}, loc);
+                }
+        break;
+    }
+    return nullptr;
+}
+
+Expr* Parser::reflect_class_entity(Type* owner, u32 name, SrcLoc loc) {
+    owner = Types::unqual(owner);
+    StructDef* sd = owner->sd;
+    for (const auto& e : sd->enumerators) {
+        if (e.sym != name) continue;
+        check_member_access(owner, name, loc);
+        if (const auto* values = enum_scope(e.ty))
+            for (usize i = 0; i < values->size(); ++i)
+                if ((*values)[i].first == name) return reflect_entity({MetaKind::Enumerator, e.ty, i}, loc);
+    }
+    for (auto& [sym, v] : sd->statics) {
+        if (sym != name) continue;
+        check_member_access(owner, name, loc);
+        MetaEntity m{MetaKind::Variable, owner};
+        m.variable = v;
+        return reflect_entity(m, loc);
+    }
+    if (Type* nested = sd->nested_named(name)) {
+        check_member_access(owner, name, loc);
+        return reflect_entity(nested_entity(owner, name, nested), loc);
+    }
+    Func* found = nullptr;
+    for (Func* f : sd->methods.all()) {
+        if (f->method != name || f->is_ctor) continue;
+        if (found && f != found) fatal(loc, "cannot reflect an unresolved overload set");
+        found = f;
+    }
+    if (found) {
+        check_func_access(owner, found, loc);
+        return reflect_entity(reflected_function(found), loc);
+    }
+    return nullptr;
+}
+
+Expr* Parser::reflected_member_pointer(MetaEntity m, SrcLoc loc) {
+    if (m.kind == MetaKind::Member) {
+        const Field& field = m.owner->sd->fields[m.index];
+        if (field.bit_width || field.ty->kind == TypeKind::Ref)
+            fatal(loc, "cannot form a pointer to a bit-field or reference member");
+        u8 cv = (field.is_const ? Type::cv_const : 0) | (field.is_volatile ? Type::cv_volatile : 0);
+        Type* t = cv ? Types::qual(field.ty, cv) : field.ty;
+        return int_lit(field.offset + 1, member_ptr_type(m.owner, t), loc);
+    }
+    if (m.kind == MetaKind::Function && m.function->cls && !m.function->is_static) {
+        Func* f = m.function;
+        if (f->is_ctor || f->method == S_dtor || f->constexpr_kind == 3 || meta_implicit_.contains(f) || entity_deleted(f))
+            fatal(loc, "cannot form a pointer to this member function");
+        return member_fn_pointer(f, m.owner, loc);
+    }
+    return nullptr;
+}
+
+Expr* Parser::entity_splice(const MetaEntity& m, Expr* object, SrcLoc loc) {
+    if (m.kind != MetaKind::Variable && m.kind != MetaKind::StructuredBinding && m.kind != MetaKind::Function)
+        return nullptr;
+    if (object) object = splice_object(object, m.owner, loc);
+    if (m.kind == MetaKind::Variable || m.kind == MetaKind::StructuredBinding) {
+        if (m.function && m.function != fn_ && !m.variable->global)
+            fatal(loc, "spliced automatic variable belongs to a different function");
+        Expr* e = var_value(m.variable, loc);
+        return object ? comma(object, e) : e;
+    }
+    Func* f = m.function;
+    if (f->is_ctor || f->method == S_dtor || entity_deleted(f) || meta_implicit_.contains(f))
+        fatal(loc, "this function cannot be spliced as an expression");
+    bool instance = f->cls && (!f->is_static || f->xobj);
+    if (instance && !object) fatal(loc, "member function splice requires an object");
+    if (!is(Tok::LParen)) {
+        if (instance) fatal(loc, "a member function splice requires a call");
+        deduce_ret_now(f);
+        named_fn(f);
+        Expr* e = fn_ref(f, loc);
+        return object ? comma(object, e) : e;
+    }
+    auto args = parse_args();
+    if (instance) args.insert(args.begin(), object);
+    // Do not perform ordinary name lookup again. A splice denotes exactly one
+    // declaration, even when another overload would be a better match.
+    Vec<Func*> candidates{f};
+    pick_overload(candidates, args, loc, "spliced function", f->cls ? f->method : f->name, instance);
+    if (f->is_virtual) return virtual_call(f, args, loc);
+    Expr* value = call_func(f, std::move(args), loc, instance);
+    return object && !instance ? comma(object, value) : value;
+}
+
+Type* Parser::entity_result(StringView name) {
+    if (name == "parameters_of") return meta_range_;
+    if (name == "return_type_of" || name == "variable_of") return meta_info_;
+    if (name == "is_namespace_alias" || name == "is_deleted" || name == "is_special_member_function" || name == "is_constructor"
+        || name == "is_default_constructor" || name == "is_copy_constructor" || name == "is_move_constructor"
+        || name == "is_destructor" || name == "is_assignment" || name == "is_copy_assignment"
+        || name == "is_move_assignment" || name == "is_conversion_function" || name == "is_operator_function"
+        || name == "is_literal_operator" || name == "is_variable" || name == "is_structured_binding"
+        || name == "is_function" || name == "is_function_parameter"
+        || name == "is_explicit_object_parameter" || name == "has_default_argument" || name == "is_vararg_function"
+        || name == "is_class_member" || name == "is_namespace_member" || name == "is_static_member"
+        || name == "is_public" || name == "is_protected" || name == "is_private" || name == "is_mutable_member"
+        || name == "is_virtual" || name == "is_pure_virtual" || name == "is_override" || name == "is_final"
+        || name == "is_explicit" || name == "is_noexcept" || name == "is_const" || name == "is_volatile"
+        || name == "is_lvalue_reference_qualified" || name == "is_rvalue_reference_qualified"
+        || name == "is_defaulted" || name == "is_user_declared" || name == "is_user_provided"
+        || name == "is_complete_type" || name == "is_enumerable_type" || name == "has_default_member_initializer"
+        || name == "has_static_storage_duration" || name == "has_thread_storage_duration"
+        || name == "has_automatic_storage_duration" || name == "has_external_linkage"
+        || name == "has_internal_linkage" || name == "has_module_linkage" || name == "has_c_language_linkage"
+        || name == "has_linkage") return bool_type;
+    return nullptr;
+}
+
+Expr* Parser::entity_query(StringView name, MetaEntity m, i64 access, SrcLoc loc) {
+    if (Expr* e = member_query(name, m, access, loc)) return e;
+    auto pred = [&](bool b) { return int_lit(b, bool_type, loc); };
+    auto type_info = [&](Type* t) { return reflect_entity({MetaKind::Type, t}, loc); };
+    bool param = m.kind == MetaKind::Parameter;
+    Func* f = m.kind == MetaKind::Function ? m.function : nullptr;
+    bool binding = m.kind == MetaKind::StructuredBinding;
+    Var* v = m.kind == MetaKind::Variable || binding ? m.variable : nullptr;
+    Type* t = m.kind == MetaKind::Type ? m.owner : nullptr;
+    Type* ft = t && t->kind == TypeKind::Func ? t : nullptr;
+    bool field = m.kind == MetaKind::Member;
+    const Field* member = field ? &m.owner->sd->fields[m.index] : nullptr;
+    if (name == "is_variable") return pred(v && !binding);
+    if (name == "is_structured_binding") return pred(binding);
+    if (name == "is_function") return pred(f);
+    if (name == "is_function_parameter") return pred(param);
+    if (name == "is_explicit_object_parameter") return pred(param && !m.index && m.function->xobj);
+    if (name == "has_default_argument")
+        return pred(param && m.index < m.function->defaults.size() && m.function->defaults[m.index]);
+    if (name == "is_vararg_function") return pred(f ? f->ty->variadic : ft && ft->variadic);
+    if (name == "parameters_of" || name == "return_type_of") {
+        if (!f && !ft) fatal(loc, "'{}' requires a function or function type", name);
+        if (name == "return_type_of" && f && (f->is_ctor || f->method == S_dtor))
+            fatal(loc, "constructors and destructors have no return type");
+        if (f) ft = own_fn_type(f);
+        if (name == "return_type_of") return type_info(ft->base);
+        Vec<Expr*> elements;
+        for (usize i = 0; i < ft->params.size(); ++i) {
+            if (f) {
+                MetaEntity p = m;
+                p.kind = MetaKind::Parameter;
+                p.index = i;
+                elements.push_back(reflect_entity(p, loc));
+            } else elements.push_back(type_info(ft->params[i]));
+        }
+        meta_ranges_.push_back(std::move(elements));
+        return int_lit(i64(meta_ranges_.size()), meta_range_, loc);
+    }
+    if (name == "variable_of") {
+        if (!param || m.function != fn_) fatal(loc, "expected a parameter of the enclosing function");
+        Var* p = reflected_parameter(m.function, m.index);
+        if (!p) fatal(loc, "parameter variable is unavailable");
+        MetaEntity var{MetaKind::Variable, void_type};
+        var.variable = p;
+        var.function = m.function;
+        return reflect_entity(var, loc);
+    }
+    if (f || v || param) {
+        if (name == "has_parent") return pred(true);
+        if (name == "parent_of") {
+            if (param || (v && m.function)) return reflect_entity(reflected_function(m.function), loc);
+            if (m.owner != void_type) return type_info(m.owner);
+            return reflect_entity({MetaKind::Namespace, void_type, f ? f->ns : m.index}, loc);
+        }
+        if (name == "identifier_of" || name == "has_identifier") {
+            Var* p = param ? reflected_parameter(m.function, m.index) : v;
+            u32 sym = f ? (f->cls ? f->method : f->name) : p ? p->name : 0;
+            if (param) {
+                auto it = meta_parameter_names_.find(m.function);
+                if (it != meta_parameter_names_.end() && m.index < it->second.size()) {
+                    sym = it->second[m.index];
+                    if (sym == ~u32{0}) sym = 0;
+                }
+            }
+            if (v && m.function && v->global)
+                if (auto it = meta_local_names_.find(v); it != meta_local_names_.end()) sym = it->second;
+            StringView id = sym ? last_name(interner().name(sym)) : StringView{};
+            if (f && (f->is_ctor || f->method == S_dtor || (id.starts_with("operator") && id.size() > 8
+                && !std::isalnum(u8(id[8])) && id[8] != '_'))) id = {};
+            if (name == "has_identifier") return pred(!id.empty());
+            if (id.empty()) fatal(loc, "this reflection has no identifier");
+            return str_literal(String(id), loc);
+        }
+        if (name == "type_of") {
+            if (binding) fatal(loc, "a structured binding does not have a reflected type");
+            if (param) {
+                Type* p = m.function->ty->params[m.function->hidden + m.index];
+                return type_info(p->kind == TypeKind::Ref && p->copy_in ? p->base : Types::unqual(p));
+            }
+            if (f) {
+                if (f->is_ctor || f->method == S_dtor) fatal(loc, "this function has no type");
+                Type* sig = own_fn_type(f);
+                sig->nx = entity_noexcept(f);
+                sig->fn_const = f->const_method;
+                sig->fn_vol = f->vol_method;
+                sig->mref = f->ref_qual;
+                return type_info(sig);
+            }
+            Type* ty = v->ty;
+            if (ty->kind != TypeKind::Ref) {
+                if (v->is_const || (v->cv & Var::obj_const)) ty = Types::qual(ty, Type::cv_const);
+                if (v->cv & Var::obj_vol) ty = Types::qual(ty, Type::cv_volatile);
+            }
+            return type_info(ty);
+        }
+        if (name == "size_of" || name == "alignment_of" || name == "bit_size_of") {
+            if (!v || binding || !v->ty->size || (v->ty->kind == TypeKind::Ref && !v->ty->copy_in))
+                fatal(loc, "'{}' requires an object", name);
+            Type* ty = unref(v->ty);
+            return int_lit(name == "alignment_of" ? max<u32>(ty->align, v->align)
+                          : name == "bit_size_of" ? ty->size * 8 : ty->size, ulong_type, loc);
+        }
+    }
+    if (binding) v = nullptr;
+    if (name == "is_const")
+        return pred(f ? f->const_method : ft ? ft->fn_const : v ? v->is_const || (v->cv & Var::obj_const)
+                    : member ? member->is_const || (member->ty->cv & Type::cv_const) : t && (t->cv & Type::cv_const));
+    if (name == "is_volatile")
+        return pred(f ? f->vol_method : ft ? ft->fn_vol : v ? v->cv & Var::obj_vol
+                    : member ? member->is_volatile || (member->ty->cv & Type::cv_volatile) : t && (t->cv & Type::cv_volatile));
+    if (name == "is_mutable_member") return pred(member && member->is_mutable);
+    if (name == "has_default_member_initializer") return pred(member && (member->init || member->init_pos));
+    if (name == "is_virtual") return pred(f ? f->is_virtual : m.kind == MetaKind::Base && m.owner->sd->bases[m.index].is_virtual);
+    if (name == "is_pure_virtual") return pred(f && f->is_pure);
+    if (name == "is_override") return pred(f && f->is_override);
+    if (name == "is_final") return pred(f ? f->is_final : t && t->is_struct() && t->sd && t->sd->is_final);
+    if (name == "is_explicit") return pred(f && f->is_explicit);
+    if (name == "is_deleted") return pred(f && entity_deleted(f));
+    if (name == "is_constructor") return pred(f && f->is_ctor);
+    if (name == "is_default_constructor") return pred(f && f->is_ctor && f->defaults_from(0));
+    if (name == "is_destructor") return pred(f && f->method == S_dtor);
+    if (name == "is_assignment") return pred(f && f->method == S_assign);
+    if (name == "is_copy_constructor" || name == "is_move_constructor" || name == "is_copy_assignment"
+        || name == "is_move_assignment" || name == "is_special_member_function") {
+        if (!f || !f->cls) return pred(false);
+        SpecialMember k = special_member_kind(f->cls->sd, f);
+        if (name == "is_copy_constructor") return pred(k == SpecialMember::CopyCtor);
+        if (name == "is_move_constructor") return pred(k == SpecialMember::MoveCtor);
+        if (name == "is_copy_assignment") return pred(k == SpecialMember::CopyAssign);
+        if (name == "is_move_assignment") return pred(k == SpecialMember::MoveAssign);
+        return pred(k != SpecialMember::None || f->method == S_dtor || (f->is_ctor && f->defaults_from(0)));
+    }
+    if (name == "is_conversion_function" || name == "is_operator_function" || name == "is_literal_operator") {
+        if (!f) return pred(false);
+        StringView n = last_name(interner().name(f->cls ? f->method : f->name));
+        bool op = n.starts_with("operator") && n.size() > 8 && !std::isalnum(u8(n[8])) && n[8] != '_';
+        bool literal = op && (n.starts_with("operator \"") || n.starts_with("operator\""));
+        bool conversion = op && n[8] == ' ' && !literal && !n.starts_with("operator new")
+            && !n.starts_with("operator delete") && !n.starts_with("operator co_await");
+        return pred(name == "is_conversion_function" ? conversion
+                    : name == "is_literal_operator" ? literal : op && !conversion && !literal);
+    }
+    if (name == "is_defaulted") return pred(f && f->defaulted);
+    if (name == "is_user_declared") return pred(f && !f->implicit);
+    if (name == "is_user_provided") return pred(f && !f->implicit && !f->defaulted && !entity_deleted(f));
+    if (name == "is_noexcept") {
+        return pred(f ? entity_noexcept(f) : ft && ft->nx);
+    }
+    if (name == "is_lvalue_reference_qualified" || name == "is_rvalue_reference_qualified")
+        return pred((f ? f->ref_qual : ft ? ft->mref : 0) == (name == "is_lvalue_reference_qualified" ? 1 : 2));
+    if (name == "has_automatic_storage_duration") return pred(v && !v->global);
+    if (name == "has_static_storage_duration") return pred(v && v->global && !v->tls);
+    if (name == "has_thread_storage_duration") return pred(v && v->tls);
+    if (name == "is_complete_type" || name == "is_enumerable_type") {
+        if (!t) return pred(false);
+        complete_grown(t);
+        if (name == "is_enumerable_type") return pred(t->is_struct() ? t->sd && t->sd->complete : t->is_enum && enum_scope(t));
+        return pred(t->kind != TypeKind::Void && (t->is_struct() ? t->sd && t->sd->complete
+                    : t->kind == TypeKind::Array ? t->count >= 0 && t->base->size : true));
+    }
+    return nullptr;
+}
+
+}
+}

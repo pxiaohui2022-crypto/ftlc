@@ -382,6 +382,11 @@ ParamCv Parser::param_cv(Type* fty, const Vec<Var*>& params) {
 
 void Parser::set_defaults(Func* f, Vec<Var*>& params) {
     if (params.size() < f->hidden) return;
+    // A declaration without a body has no LazyBody to retain its parameter names.
+    if (lex_options.reflection && !in_runtime() && !params.empty()) {
+        note_parameter_names(f, params);
+        if (!lx_.annotation_tokens.empty()) meta_parameter_annotations(f, params);
+    }
     usize n = params.size() - f->hidden;
     if (f->defaults.empty() && none_of(params.begin() + f->hidden, params.end(), &Var::dflt_pos))
         return;
@@ -413,6 +418,9 @@ void Parser::add_sret_param(Type*& fty, Vec<Var*>& params, const Type* shared) {
 
 Func* Parser::declare_func(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& params) {
     Func* f = declare_func_impl(name, ty, loc, params);
+    // An overload can extend an existing lookup entry without a new declare().
+    if (lex_options.reflection && !in_runtime() && depth() == 0 && !class_body_depth_ && !bringing_)
+        note_reflected_declaration(name, EntryKind::Func, f, 0, loc);
     f->pack_syms = packs_of(ty);
     return f;
 }
@@ -531,6 +539,9 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
         f->c_runtime = runtime_c_pos(pos_);
         f->param_cv = pcv;
         f->extern_c = cxx() && user_extern_c_ && !in_runtime() && !cur_class_;
+        // The private lookup scope of an imported declaration is not
+        // part of its C language linkage name.
+        if (f->extern_c && module_scope(cur_ns_)) f->name = name;
         // A later redeclaration or definition inherits the first declaration's attachment.
         if (StringView module = native_module_at(loc); !module.empty())
             native_func_modules_.emplace(f, module);
