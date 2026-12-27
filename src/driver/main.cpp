@@ -3223,6 +3223,17 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             fatal("--native-object: unsupported C ABI signature for '{}'", interner().name(f->name));
     };
     if (opt.native_object) {
+        // Aggregate initialization and copies may introduce these calls even
+        // without an explicit <cstring> include. Import the host C definitions
+        // instead of pulling FTLC's standalone assembly into a PIC object.
+        for (Func* f : prog.funcs) {
+            if (!f->runtime || !f->body || f->in_class || f->tmpl_inst) continue;
+            StringView name = interner().name(f->name);
+            if (name == "memset" || name == "memcpy" || name == "memmove" || name == "memcmp") {
+                f->body = nullptr;
+                f->extern_c = true;
+            }
+        }
         if (prog.main) {
             Type* t = prog.main->ty;
             if (t->base->kind != TypeKind::Int || (!t->params.empty() &&
@@ -3279,11 +3290,12 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (opt.native_object) {
         for (const auto& u : undefined_uses) native_signature(u.fn);
         for (const auto* f : mod.funcs) {
-            // These scalar classifiers in runtime/math.c use only arithmetic
-            // and local data. Keep their definitions private to each object.
-            bool classifier = f->name == "isfinite" || f->name == "isinf" || f->name == "isnan"
-                           || f->name == "isnormal" || f->name == "signbit";
-            if ((f->is_runtime && !f->tmpl_inst && !f->in_class && !classifier)
+            // These helpers use only arithmetic and local data. Keep their
+            // definitions private to each object.
+            bool local_helper = f->name == "isfinite" || f->name == "isinf" || f->name == "isnan"
+                             || f->name == "isnormal" || f->name == "signbit"
+                             || f->name == "__builtin_is_constant_evaluated";
+            if ((f->is_runtime && !f->tmpl_inst && !f->in_class && !local_helper)
                 || f->fnptr_thunk || f->dispatch_arg >= 0 || f->naked_asm)
                 fatal("--native-object: unsupported runtime or indirect call '{}'", f->name);
         }

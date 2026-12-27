@@ -19,7 +19,8 @@ int main() {
     { ++visits; }
     if (visits != 7) return 1;
     int data[1031], check[1031], count = 0;
-    for (int i=0; i<1031; ++i) { data[i] = -999; check[i] = -999; }
+    std::fill_n(data, 1031, -999);
+    std::fill_n(check, 1031, -999);
     #pragma omp parallel num_threads(THREADS)
     {
         int tid = omp_get_thread_num();
