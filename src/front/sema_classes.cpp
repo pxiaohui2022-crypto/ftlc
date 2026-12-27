@@ -2320,6 +2320,7 @@ Type* Parser::class_body(Type* st, u32 name) {
             if (cxx()) st->align = max(st->align, align_as);
             continue;
         }
+        if (consteval_block()) continue;
         if (is_ident(S_static_assert) || is_ident(S__Static_assert)) {
             static_assertion();
             continue;

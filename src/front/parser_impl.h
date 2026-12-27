@@ -2177,6 +2177,7 @@ class Parser {
     Type* tree_template_id(TemplateDef* td, Vec<TArg> args);
     Type* subst(Type* t, const TemplateDef* td, const Vec<TArg>& args, bool& fallback, bool* stop);
     int consteval_depth_ = 0;
+    Func* consteval_block_fn_ = nullptr;
     bool ce_hard_ = false;
     bool ce_off_end_ = false;
     bool ce_strict_ = false;
@@ -5375,6 +5376,7 @@ class Parser {
         return meta_info_ && (t == meta_info_ || t == meta_access_ || t == meta_range_);
     }
     bool consteval_only_type(Type* type) const;
+    bool runtime_reflection(const Expr* e) const;
     StringView meta_name(usize k) const;
     Expr* reflect_entity(MetaEntity item, SrcLoc loc);
     MetaEntity reflected(Expr* e);
@@ -5412,6 +5414,7 @@ class Parser {
     UnorderedSet<Func*> c_lib_noproto_;
     void c_undeclared_library_function(Func* f, SrcLoc loc);
     void static_assertion();
+    bool consteval_block();
     void unchecked_assertion(usize from, usize to, const CeLast& failed);
     String failed_comparison(Expr* e);
     bool explicit_spec();

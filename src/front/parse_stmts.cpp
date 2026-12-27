@@ -2698,12 +2698,13 @@ void Parser::finish_local(const LocalDeclarator& ld) {
             Expr* checked = init ? check_init(ty, init, paren ? InitKind::Direct : !init_last && init->kind == ExprKind::InitList ? InitKind::List : InitKind::Copy) : nullptr;
             conv_ctx_ = {};
             i64 cv;
-            if (ds.is_const && ty->is_integer() && checked && checked->kind != ExprKind::Int) {
+            if (ty->is_integer() && checked && checked->kind != ExprKind::Int && (ds.is_const || runtime_reflection(checked))) {
                 bool sv = exchange(ce_no_ptr_int_, !ds.is_constexpr);
                 bool ok = const_eval(checked, &cv);
                 ce_no_ptr_int_ = sv;
                 if (ok) checked = int_lit(cv, ty, dloc);
                 else if (ds.is_constexpr) constexpr_failed(name, dloc);
+                else if (runtime_reflection(checked)) fatal(dloc, "reflection requires a constant expression");
             }
             Var *v = early ? early : add_local(name, ty, dloc), *image = nullptr;
             if (ty->is_scalar() && warn_on(Warn::UnusedVariable)) note_unused_candidate(v, ld.spec_from);
@@ -3166,6 +3167,9 @@ Stmt* Parser::statement_scoped() {
     usize saved_mark = stmt_temp_mark_;
     stmt_temp_mark_ = mark;
     Stmt* s = statement_inner();
+    if (meta_info_ && s->kind != StmtKind::Decl && s->kind != StmtKind::Return
+        && (runtime_reflection(s->expr) || runtime_reflection(s->step_expr())))
+        fatal(s->loc, "reflection requires a constant-evaluated context");
     stmt_temp_mark_ = saved_mark;
     Var* keep = nullptr;
     if (stmt_expr_level_ == int(nest_depth_) && s->kind == StmtKind::Expr && s->expr
@@ -3285,6 +3289,7 @@ Stmt* Parser::return_stmt(SrcLoc loc) {
     }
     usize e_from = pos_;
     Expr* e = is(Tok::Semi) ? nullptr : is(Tok::LBrace) && cxx() ? initializer() : expression();
+    if (runtime_reflection(e)) fatal(loc, "reflection requires a constant-evaluated context");
     ref_return_ctx_ = saved_ref;
     if (no_odr_use_fn_ == fn_) {
         expect(Tok::Semi);
@@ -3545,7 +3550,12 @@ void Parser::expansion_elements(Expr* range, Vec<Expr*>& elements, Stmt* prefix,
 
     // A range expression is evaluated once, even for an empty tuple. Keep
     // named objects intact so the constant evaluator sees their initializers.
-    if (range->kind != ExprKind::Var && range->kind != ExprKind::Str) {
+    // A constexpr range-for binding needs a constant address, not just
+    // constant contents. Keep a valid symbolic lvalue intact for indexing.
+    if (constant && range->is_lvalue() && !(range->kind == ExprKind::Var && range->var->prvalue)) {
+        if (const_value(range, ConstVal::Address).kind != ConstVal::Sym)
+            fatal(loc, "template for range reference is not a constant expression");
+    } else if (range->kind != ExprKind::Var && range->kind != ExprKind::Str) {
         if (range->is_lvalue()) {
             Var* p = new_temp(obj_const(range) ? pointee_const_ptr(rt) : ptr(rt), loc);
             prefix->list().push_back(expr_stmt(assign(var_ref(p, loc), addr_of(range)), loc));
@@ -3711,6 +3721,7 @@ Stmt* Parser::statement_inner() {
     u8 unroll = t.suffix;
     if (lex_options.cxx26 && t.kind == Tok::KwTemplate && peek(1).kind == Tok::KwFor)
         return list_expansion();
+    if (consteval_block()) return mk_stmt(StmtKind::Empty, loc);
     if (t.kind == Tok::Ident && t.sym == sym_local_label_ && peek(1).kind == Tok::Ident) [[unlikely]] {
         next();
         do {

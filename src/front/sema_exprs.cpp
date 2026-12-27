@@ -1714,6 +1714,17 @@ Expr* Parser::binary_class_operands(ExprKind op, Expr*& l, Expr*& r, SrcLoc loc)
 }
 
 Expr* Parser::binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
+    if (meta_info_ && Types::unqual(l->ty) == meta_info_ && Types::unqual(r->ty) == meta_info_) {
+        if (op != ExprKind::Eq && op != ExprKind::Ne)
+            fatal(loc, "invalid operator for std::meta::info");
+        // Delay folding until the enclosing context is known. Reducing this
+        // directly to true/false would also allow it in runtime statements.
+        Expr* e = mk(ExprKind::Reflection, bool_type, loc);
+        e->ival = interner().intern(op == ExprKind::Eq ? "==" : "!=");
+        e->a = l;
+        e->b = r;
+        return e;
+    }
     if (view_on_) [[unlikely]]
         note_operator(op, l, r, loc);
     auto builtin_scalar = [](const Type* t) { return (t->is_arith() || t->kind == TypeKind::Ptr) && !t->is_enum && !t->bf_of; };

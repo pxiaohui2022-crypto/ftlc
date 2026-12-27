@@ -2213,6 +2213,33 @@ i64 Parser::const_int(Expr* e) {
     fatal(e->loc, "expression is not an integer constant");
 }
 
+bool Parser::consteval_block() {
+    if (!lex_options.cxx26 || !cxx() || !is_ident(S_consteval) || peek(1).kind != Tok::LBrace) return false;
+    SrcLoc loc = next().loc();
+    // Isolate locals, labels and returns in an immediate void function. Its
+    // body is executed by the normal constant evaluator, never emitted.
+    Func* f = arena().make<Func>();
+    f->name = interner().intern("__ftl_consteval_block");
+    f->ty = Types::func(void_type, {}, false);
+    f->loc = loc;
+    f->constexpr_kind = 3;
+    {
+        InFunc scope(*this, f);
+        Override slot(ret_slot_, nullptr);
+        Override current_block(consteval_block_fn_, f);
+        Vec<Var*> params;
+        function_body(f, params);
+    }
+    Expr* e = mk(ExprKind::Call, void_type, loc);
+    e->fn = f;
+    i64 result;
+    if (!const_eval(e, &result)) {
+        explain_const_failure();
+        fatal(loc, "consteval block is not a constant expression");
+    }
+    return true;
+}
+
 void Parser::static_assertion() {
     SrcLoc loc = next().loc();
     usize start = pos_;
@@ -5605,6 +5632,7 @@ void Parser::top_level() {
     if (pos_ < user_start_ && lib_attr_ahead()) lib_fn_attributes();
     decl_ns_ = -1;
     if (accept(Tok::Semi)) return;
+    if (consteval_block()) return;
     if (sym_support_mark_ && is(Tok::Ident)) [[unlikely]] {
         if (sym_derive_mark_ && peek().sym == sym_derive_mark_) {
             run_derive();

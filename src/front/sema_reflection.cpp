@@ -59,6 +59,22 @@ bool Parser::consteval_only_type(Type* type) const {
     return false;
 }
 
+bool Parser::runtime_reflection(const Expr* e) const {
+    if (!meta_info_ || !e || consteval_depth_ || (fn_ && fn_->constexpr_kind == 3) || unevaluated()) return false;
+    SmallVec<const Expr*, 8> pending;
+    pending.push_back(e);
+    while (!pending.empty()) {
+        const Expr* x = pending.back();
+        pending.pop_back();
+        if (x->kind == ExprKind::Reflection || reflection_type(Types::unqual(x->ty))) return true;
+        if (x->a) pending.push_back(x->a);
+        if (x->b) pending.push_back(x->b);
+        if (x->third()) pending.push_back(x->third());
+        for (const Expr* arg : x->cargs()) if (arg) pending.push_back(arg);
+    }
+    return false;
+}
+
 i64 Parser::alias_identity(u32 sym) {
     if (!lex_options.reflection || !cxx() || in_runtime()) return 0;
     // Type entries normally hold the canonical type alone. A negative value
@@ -296,6 +312,7 @@ Expr* Parser::reflection_query(StringView name, Expr* arg, Expr* aux, Type* resu
 }
 
 Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* result, SrcLoc loc) {
+    if (name == "==" || name == "!=") return int_lit((id == access) == (name == "=="), bool_type, loc);
     if (name == "size" || name == "empty" || name == "[]") {
         if (id <= 0 || u64(id) > meta_ranges_.size()) fatal(loc, "expected a reflection sequence");
         const auto& elements = meta_ranges_[usize(id - 1)];
