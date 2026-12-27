@@ -12,11 +12,28 @@ cat > parallel.cpp <<'EOF'
 extern "C" int omp_get_num_threads();
 extern "C" int omp_get_thread_num();
 #define THREADS 4
+namespace sample { using Index = std::size_t; }
 int main() {
     int visits = 5;
     #pragma omp parallel num_threads(2) reduction(+:visits)
     { ++visits; }
     if (visits != 7) return 1;
+    int data[1031], check[1031], count = 0;
+    for (int i=0; i<1031; ++i) { data[i] = -999; check[i] = -999; }
+    #pragma omp parallel num_threads(THREADS)
+    {
+        int tid = omp_get_thread_num();
+        #pragma omp for schedule(static)
+        for (sample::Index i=0; i<1031; ++i) { data[i] = 2*i + tid; }
+        #pragma omp for schedule(static,1)
+        for (int i=0; i<1031; ++i) { check[i] = data[1030-i] - 2*(1030-i); }
+        #pragma omp single
+        { ++count; }
+        #pragma omp barrier
+        if (count != 1) check[tid] = -1;
+    }
+    for (int x : check) std::printf("%d", x);
+    if (count != 1) return 4;
     int nt = THREADS;
     for (int n=0; n<40; ++n) {
         int a[40] = {};
@@ -40,10 +57,10 @@ int main() {
     #pragma omp parallel for reduction(min:mn)
     for (int i=0; i<37; ++i) { mn=std::min(mn, 40.-i); }
     if (mx != -4 || mn != 4) return 2;
-    struct Range { std::size_t rows; } r{1031};
+    struct Range { std::size_t rows; std::size_t size() const { return rows; } } r{1031};
     int hits[1031];
     #pragma omp parallel for schedule(static) if(r.rows > 32)
-    for (std::size_t i=0; i<r.rows; ++i) hits[i] = 0;
+    for (std::size_t i=0; i<r.size(); ++i) hits[i] = 0;
     double a=1, b=3;
     int mask=0;
     #pragma omp parallel for schedule(dynamic, 256) reduction(+:a,b) reduction(|:mask)
@@ -68,6 +85,11 @@ done
 for bad in 'parallel for schedule(guided)' 'parallel num_threads(0)' 'parallel private(x)' \
            'parallel reduction(*:x)' 'barrier' 'parallel for schedule(static,2)'; do
     printf 'int main(){int x=0;\n#pragma omp %s\nfor(int i=0;i<2;++i){++x;} return x;}\n' "$bad" >bad.cpp
+    if "$c" --native-link -fopenmp bad.cpp -o bad 2>err; then exit 1; fi
+    grep -q OpenMP err
+done
+for bad in 'for schedule(dynamic)' 'for nowait' 'parallel' 'single nowait' 'barrier nowait'; do
+    printf 'int main(){\n#pragma omp parallel\n{\n#pragma omp %s\nfor(int i=0;i<2;++i){}\n}}\n' "$bad" >bad.cpp
     if "$c" --native-link -fopenmp bad.cpp -o bad 2>err; then exit 1; fi
     grep -q OpenMP err
 done

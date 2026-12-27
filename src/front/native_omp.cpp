@@ -25,6 +25,7 @@ static void expand_omp(LexResult& lx, usize base) {
 extern "C" void GOMP_parallel(void*, void*, unsigned, unsigned);
 extern "C" void GOMP_atomic_start();
 extern "C" void GOMP_atomic_end();
+extern "C" void GOMP_barrier();
 extern "C" int omp_get_num_threads();
 extern "C" int omp_get_thread_num();
 template<class F> static void __ftl_omp_worker(void* p) { (*static_cast<F*>(p))(); }
@@ -32,11 +33,7 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
     GOMP_parallel((void*)&__ftl_omp_worker<F>, (void*)&f, n, 0);
 }
 )");
-    for (usize i = base; i < in.size();) {
-        if (!marker(i, begin)) {
-            out.push_back(in[i++]);
-            continue;
-        }
+    auto directive = [&](auto&& self, usize& i, bool in_team) -> void {
         loc = in[i++].loc();
         auto kind = [&]() { return i < in.size() ? in[i].kind : Tok::Eof; };
         auto word = [&](StringView s) {
@@ -53,9 +50,17 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
             if (kind() != Tok::Ident && kind() != Tok::IntLit) fatal(loc, "expected an integer or name in OpenMP clause or bound");
             return in[i++];
         };
-        if (!word("parallel")) fatal(loc, "unsupported OpenMP directive (expected parallel or parallel for)");
-        ++i;
+        if (in_team && word("barrier")) {
+            if (!marker(++i, end)) fatal(loc, "unexpected OpenMP barrier clause");
+            ++i;
+            emit("GOMP_barrier();");
+            return;
+        }
+        bool single = in_team && word("single");
+        if (!in_team && !word("parallel")) fatal(loc, "unsupported OpenMP directive (expected parallel or parallel for)");
+        if (!in_team || single) ++i;
         bool loop = word("for");
+        if (in_team && loop == single) fatal(loc, "expected OpenMP for, single or barrier in parallel block");
         if (loop) ++i;
         bool scheduled = false, cyclic = false, team = false, dynamic = false;
         i64 chunk = 1;
@@ -65,6 +70,7 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
         Token nt{};
         Vec<Token> condition;
         while (!marker(i, end)) {
+            if (in_team && (!loop || !word("schedule"))) fatal(loc, "unsupported OpenMP worksharing clause");
             if (word("num_threads") && !team) {
                 team = true;
                 ++i;
@@ -86,6 +92,7 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
                 ++i;
                 take(Tok::LParen);
                 dynamic = word("dynamic");
+                if (in_team && dynamic) fatal(loc, "expected static OpenMP worksharing schedule");
                 if (!dynamic && !word("static")) fatal(loc, "unsupported OpenMP schedule");
                 ++i;
                 if (kind() == Tok::Comma) {
@@ -129,16 +136,16 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
             ++i;
             take(Tok::LParen);
             usize type_at = i;
-            if (word("std")) {
+            if (kind() == Tok::Ident) {
                 ++i;
-                take(Tok::ColonColon);
-                if (!word("size_t")) fatal(loc, "expected std::size_t OpenMP index");
-            }
-            if (!word("int") && !word("size_t")) fatal(loc, "expected int or size_t OpenMP index");
-            ++i;
+                while (kind() == Tok::ColonColon) {
+                    ++i;
+                    take(Tok::Ident);
+                }
+            } else take(Tok::KwInt);
             emit("using __ftl_index = ");
             out.insert(out.end(), in.begin() + type_at, in.begin() + i);
-            emit(";");
+            emit("; static_assert(std::is_integral_v<__ftl_index> && sizeof(__ftl_index) <= 8, \"expected integral OpenMP index\");");
             index = take(Tok::Ident);
             take(Tok::Assign);
             Token lo = scalar();
@@ -150,6 +157,10 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
             while (kind() == Tok::Dot || kind() == Tok::Arrow) {
                 hi.push_back(in[i++]);
                 hi.push_back(take(Tok::Ident));
+                if (kind() == Tok::LParen) {
+                    hi.push_back(in[i++]);
+                    hi.push_back(take(Tok::RParen));
+                }
             }
             take(Tok::Semi);
             bool prefix = kind() == Tok::PlusPlus;
@@ -166,16 +177,22 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
             emit("__ftl_lo ? (unsigned long long)__ftl_hi - (unsigned long long)__ftl_lo");
             emit(inclusive ? "+ 1 : 0;" : ": 0;");
         }
-        emit("__ftl_omp_run(");
-        if (!condition.empty()) {
-            emit("(");
-            out.insert(out.end(), condition.begin(), condition.end());
-            emit(") ?");
+        if (!in_team) {
+            emit("__ftl_omp_run(");
+            if (!condition.empty()) {
+                emit("(");
+                out.insert(out.end(), condition.begin(), condition.end());
+                emit(") ?");
+            }
+            if (team) out.push_back(nt);
+            else emit("0");
+            if (!condition.empty()) emit(": 1");
+            emit(", [&]() {");
+        } else if (single) {
+            // A single region may choose any team member. All members
+            // encounter the implicit barrier emitted after the block.
+            emit("if (omp_get_thread_num() == 0)");
         }
-        if (team) out.push_back(nt);
-        else emit("0");
-        if (!condition.empty()) emit(": 1");
-        emit(", [&]() {");
         for (const auto& r : reductions) {
             emit(r.type);
             out.push_back(r.var);
@@ -220,6 +237,12 @@ for (unsigned long long __ftl_i = __ftl_b; __ftl_i < __ftl_e; ++__ftl_i) {
         if (!braced && (!loop || kind() != Tok::Ident)) fatal(loc, "expected an OpenMP block or simple loop body");
         int depth = 0;
         do {
+            if (marker(i, begin) && !loop && !in_team && depth == 1) {
+                SrcLoc outer = loc;
+                self(self, i, true);
+                loc = outer;
+                continue;
+            }
             if (kind() == Tok::Eof || marker(i, begin) || word("return") || word("goto") || word("break")
                 || word("throw") || word("co_return"))
                 fatal(loc, "unsupported control flow or nested directive in OpenMP block");
@@ -242,7 +265,11 @@ for (unsigned long long __ftl_i = __ftl_b; __ftl_i < __ftl_e; ++__ftl_i) {
             }
             emit("GOMP_atomic_end();");
         }
-        emit("}); }");
+        emit(in_team ? "GOMP_barrier(); }" : "}); }");
+    };
+    for (usize i = base; i < in.size();) {
+        if (marker(i, begin)) directive(directive, i, false);
+        else out.push_back(in[i++]);
     }
     lx.tokens.swap(out);
 }
