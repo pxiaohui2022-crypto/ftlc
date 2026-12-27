@@ -6778,6 +6778,9 @@ Func* Parser::full_dtor_slow(Type* cls) {
     if (sd->dtor) return sd->full_dtor = sd->dtor;
     Vec<Var*> params;
     Func* f = make_method(cls, S_dtor, func(void_type, {}, false), params, false);
+    // A runtime template (e.g. optional<T>) may be the first to ask for
+    // T's implicit destructor. Its owner is still the user's class.
+    if (parse_setup.native_cxx && sd->user_class) f->runtime = false;
     f->ref_qual = 0;
     f->const_method = false;
     f->lazy = arena().make<LazyBody>(0, params);
