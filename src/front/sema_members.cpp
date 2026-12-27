@@ -112,11 +112,14 @@ Type* Parser::entity_class(MetaEntity m) {
 }
 
 Expr* Parser::make_access_context(SrcLoc loc) {
-    Func* fn = fn_ == consteval_block_fn_ ? reflection_outer_fn_ : fn_;
-    if (fn == global_init_) fn = nullptr;
+    MetaPoint p = reflection_point();
     MetaContext ctx;
-    access_classes(fn, ctx.classes);
-    ctx.scope = reflection_scope(fn ? "current_function" : (cur_class_ || body_class_) ? "current_class" : "current_namespace", loc)->ival;
+    {
+        Override caller(cur_class_, p.cls), body(body_class_, p.body), fr(friend_class_, p.fr);
+        Override own(default_arg_fn_, static_cast<Func*>(nullptr));
+        access_classes(p.fn, ctx.classes);
+    }
+    ctx.scope = reflection_scope(p.fn || p.implicit ? "current_function" : p.cls ? "current_class" : "current_namespace", loc)->ival;
     meta_contexts_.push_back(std::move(ctx));
     return int_lit(i64(meta_contexts_.size() + 2), meta_access_, loc);
 }
@@ -227,6 +230,16 @@ void Parser::reflect_specials(Type* cls) {
         moved |= k == SpecialMember::MoveCtor || k == SpecialMember::MoveAssign;
     }
     auto add = [&](u32 method, bool has_source, bool move = false) {
+        // A virtual special member may already exist for vtable emission.
+        // Preserve its identity for direct lookup and members_of alike.
+        if (method == S_dtor || method == S_assign)
+            for (Func* f : methods_named(sd, method)) {
+                if (!f->implicit) continue;
+                if (method == S_assign && (special_member_kind(sd, f) == SpecialMember::MoveAssign) != move)
+                    continue;
+                meta_members_[sd].push_back(reflected_function(f));
+                return;
+            }
         Func* f = arena().make<Func>();
         f->cls = cls;
         f->ns = sd->ns;

@@ -35,7 +35,7 @@ template<class Emit> static void omp_c_runtime(Emit& emit) {
             "_Bool GOMP_barrier_cancel(void)", "_Bool GOMP_cancel(int, _Bool)",
             "_Bool GOMP_cancellation_point(int)", "_Bool GOMP_loop_end_cancel(void)",
             "_Bool GOMP_sections_end_cancel(void)",
-            "int omp_get_num_threads(void)", "int omp_get_thread_num(void)",
+            "int omp_get_num_threads(void)", "int omp_get_thread_num(void)", "void omp_set_num_threads(int)",
             "int omp_get_num_teams(void)", "int omp_get_team_num(void)",
             "_Bool GOMP_teams4(unsigned,unsigned,unsigned,_Bool)",
             "void GOMP_target_data_ext(int,unsigned long,void**,unsigned long*,unsigned short*)",

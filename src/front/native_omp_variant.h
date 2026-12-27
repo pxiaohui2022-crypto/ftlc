@@ -80,7 +80,7 @@ if (accept("dispatch")) {
     }
     finish();
     usize after = statement_end(statement_end,i,0);
-    if (at(after-1) != Tok::Semi || at(after-2) != Tok::RParen || word("return")
+    if (after < i+4 || at(after-1) != Tok::Semi || at(after-2) != Tok::RParen || word("return")
         || word("if") || word("while") || word("for"))
         fatal(loc,"expected a call or assignment of a call in OpenMP dispatch");
     emit("{");

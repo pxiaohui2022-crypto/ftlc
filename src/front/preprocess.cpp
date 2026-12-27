@@ -2023,8 +2023,8 @@ struct Preprocessor {
                 attr_plain_name(colons == String::npos ? StringView(arg) : StringView(arg).substr(colons + 2));
             if (colons != String::npos) {
                 StringView ns = attr_plain_name(StringView(arg).substr(0, colons));
-                if (ns == "omp" && q == "__has_cpp_attribute" && (lex_options.native_omp || lex_options.omp_simd_only))
-                    return a == "directive" || a == "sequence";
+                if (ns == "omp" && (lex_options.native_omp || lex_options.omp_simd_only))
+                    return a == "directive" || a == "sequence" || (a == "decl" && lex_options.native_omp);
                 return (ns == "gnu" || ns == "clang") && known_gnu_attribute(a);
             }
             static const char* const c23_attrs[] = {"nodiscard", "maybe_unused", "deprecated", "fallthrough", "noreturn",
@@ -2572,8 +2572,11 @@ struct Preprocessor {
     // mode. Strip only whole, balanced clauses belonging to other constructs.
     Vec<Token> simd_constituent(const Vec<Token>& tokens) {
         if (!tokens.empty() && (spell(tokens[0]) == "scan" || spell(tokens[0]) == "tile"
-                               || spell(tokens[0]) == "unroll")) return tokens;
-        if (tokens.size() >= 2 && spell(tokens[0]) == "declare" && spell(tokens[1]) == "reduction")
+                               || spell(tokens[0]) == "unroll" || spell(tokens[0]) == "reverse"
+                               || spell(tokens[0]) == "interchange" || spell(tokens[0]) == "fuse")) return tokens;
+        if (!tokens.empty() && spell(tokens[0]) == "declare_induction") return tokens;
+        if (tokens.size() >= 2 && spell(tokens[0]) == "declare"
+            && (spell(tokens[1]) == "reduction" || spell(tokens[1]) == "induction"))
             return tokens;
         usize k = 0;
         while (k < tokens.size() && tokens[k].kind == Tok::Ident
@@ -2599,7 +2602,7 @@ struct Preprocessor {
                 } while (k < tokens.size() && depth > 0);
                 if (depth) fatal(tokens[start].loc(), "unterminated OpenMP clause");
             }
-            static constexpr StringView simd_clauses[] = {"aligned", "collapse", "if", "lastprivate", "linear",
+            static constexpr StringView simd_clauses[] = {"aligned", "collapse", "if", "induction", "lastprivate", "linear",
                 "nontemporal", "order", "private", "reduction", "safelen", "simdlen"};
             if (!contains(simd_clauses, StringView(name))) continue;
             if (name == "if" && start + 3 < k && tokens[start + 3].kind == Tok::Colon
@@ -2615,6 +2618,30 @@ struct Preprocessor {
             return;
         }
         Vec<Token> expanded = expanded_attribute ? clause : expand_tokens(clause);
+        // OpenMP 6.0 gives a small set of directive names an alternative
+        // spelling. Keep identifiers in clauses and bodies unchanged.
+        usize d = 0;
+        if (!expanded.empty() && (spell(expanded[0]) == "begin" || spell(expanded[0]) == "end"
+            || spell(expanded[0]) == "__ftl.omp.decl")) ++d;
+        if (d < expanded.size() && expanded[d].kind == Tok::Ident) {
+            StringView name = interner().name(expanded[d].sym);
+            for (StringView directive : {"declare_mapper","declare_reduction","declare_simd","declare_target",
+                    "declare_variant","target_data","target_enter_data","target_exit_data","target_update",
+                    "cancellation_point"}) if (name == directive) {
+                Token t = expanded[d];
+                t.spelling = 0;
+                usize k = 0;
+                for (;;) {
+                    usize sep = name.find('_', k);
+                    t.sym = interner().intern(name.substr(k, sep-k));
+                    if (!k) expanded[d] = t;
+                    else expanded.insert(expanded.begin() + ++d, t);
+                    if (sep == StringView::npos) break;
+                    k = sep + 1;
+                }
+                break;
+            }
+        }
         bool declare_simd = expanded.size() >= 2 && spell(expanded[0]) == "declare" && spell(expanded[1]) == "simd";
         if (lex_options.omp_simd_only && !declare_simd) {
             expanded = simd_constituent(expanded);
@@ -2643,7 +2670,7 @@ struct Preprocessor {
         at.sym = interner().intern("__ftl.omp.end");
         dst->push_back(at);
     }
-    // C++ OpenMP attributes are normal tokens until macro substitution has
+    // OpenMP attributes are normal tokens until macro substitution has
     // finished. Convert them before the parser would skip unknown attributes.
     void omp_attributes(usize base) {
         const Vec<Token>& ts = lx.tokens;
@@ -2658,7 +2685,8 @@ struct Preprocessor {
             if (kind(j) != Tok::LBrack || kind(j + 1) != Tok::LBrack) continue;
             usize k = j + 2;
             if (word(k, "omp") && kind(k + 1) == Tok::ColonColon) k += 2;
-            else if (kind(k) == Tok::KwUsing && word(k + 1, "omp") && kind(k + 2) == Tok::Colon) k += 3;
+            else if (!lex_options.cxx && word(k, "omp") && kind(k+1)==Tok::Colon && kind(k+2)==Tok::Colon) k+=3;
+            else if (lex_options.cxx && kind(k) == Tok::KwUsing && word(k + 1, "omp") && kind(k + 2) == Tok::Colon) k += 3;
             else continue;
             Token at = ts[j];
             auto require = [&](Tok t) {
@@ -2670,7 +2698,8 @@ struct Preprocessor {
                 if (depth > 32) fatal(at.loc(), "OpenMP attribute sequence nested too deeply");
                 if (depth && word(k, "omp") && kind(k + 1) == Tok::ColonColon) k += 2;
                 bool sequence = word(k, "sequence");
-                if (!sequence && !word(k, "directive")) fatal(at.loc(), "unsupported OpenMP attribute");
+                bool declaration = !depth && word(k,"decl");
+                if (!sequence && !declaration && !word(k, "directive")) fatal(at.loc(), "unsupported OpenMP attribute");
                 ++k;
                 require(Tok::LParen);
                 if (sequence) {
@@ -2689,6 +2718,13 @@ struct Preprocessor {
                     }
                     if (start == k) fatal(at.loc(), "empty OpenMP directive attribute");
                     directives.emplace_back(ts.begin() + start, ts.begin() + k);
+                    if (declaration) {
+                        Token mark = at;
+                        mark.kind = Tok::Ident;
+                        mark.sym = interner().intern("__ftl.omp.decl");
+                        mark.spelling = 0;
+                        directives.back().insert(directives.back().begin(),mark);
+                    }
                 }
                 require(Tok::RParen);
             };

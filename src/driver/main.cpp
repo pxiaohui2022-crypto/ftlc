@@ -4281,7 +4281,7 @@ int native_link(int argc, char** argv, bool automatic_omp = false) {
     if (!status) {
         // cc does not add the C++ ABI runtime. Keep libraries after objects
         // for --as-needed and resolve libm even with pre-C++26 contracts off.
-        // An OpenMP C worker that makes indirect calls also uses the GNU
+        // An OpenMP C worker that makes foreign calls also uses the GNU
         // personality to prevent unwinding into a foreign scheduler.
         if (cxx_link || omp) {
             if (!contains(link_args, "-lstdc++")) link_args.push_back("-lstdc++");

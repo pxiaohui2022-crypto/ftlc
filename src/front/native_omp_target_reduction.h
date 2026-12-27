@@ -6,35 +6,33 @@ template<class Emit> struct OmpTargetReduction {
     Vec<Token>& out;
     SrcLoc loc;
     OmpDependPlan<Emit> deps;
-    struct Item { Token var; String type, outside, op; };
+    OmpTaskReduction<Emit>& ops;
+    struct Item { Token var; String type, outside, op; OmpRedItem red; };
     Vec<Item> items;
     bool wrapper=false;
     bool has(u32 sym) const {
         return any_of(items,[&](const auto& v) { return v.var.sym==sym; });
     }
-    void add(Token var,const String& op) {
+    OmpRedItem& add(Token var,const String& op) {
         if (has(var.sym)) fatal(var.loc(),"repeated OpenMP target in_reduction item");
         String id=std::to_string(items.size());
         items.push_back({var,"__ftl_target_type"+id,"__ftl_target_out"+id,op});
+        items.back().red.id="d"+id;
+        items.back().red.task=true;
+        return items.back().red;
     }
-    template<class Plan> void prepare(Plan& d) {
+    template<class Plan> void prepare(Plan& d,usize pos) {
         if (items.empty()) return;
         if (d.ancestor || d.teams || !d.allocators->specs.empty())
             fatal(loc,"unsupported OpenMP target in_reduction combination");
         bool c=!lex_options.cxx;
-        for (const auto& m:d.maps) if (auto* v=m.base_name(); v && has(v->sym))
+        for (const auto& m:d.maps) if (auto* v=m.base_name(); v && has(v->sym)
+            && (m.object.size()<3 || m.object[1].kind!=Tok::Dot))
             fatal(v->loc(),"repeated OpenMP target mapping for in_reduction item");
         for (const auto& item:d.addresses) if (has(item.var.sym))
             fatal(loc,"invalid device address clause with OpenMP in_reduction");
-        for (const auto& v:items) {
-            emit(c ? "typedef __typeof__(" : "using "+v.type+"=std::remove_reference_t<decltype(");
-            out.push_back(v.var);
-            emit(c ? ") "+v.type+";" : ")>;");
-            emit(v.type+"* "+v.outside+(c ? "=&" : "=__ftl_omp_address("));
-            out.push_back(v.var);
-            emit(c ? ";" : ");");
-            omp_task_check(emit,v);
-        }
+        bool sync=false;
+        for (auto& v:items) ops.prepare(v,pos,sync);
         wrapper=d.nowait || !d.deps.empty();
         if (wrapper) {
             // Remapping before enqueue would let multiple deferred tasks
@@ -55,7 +53,10 @@ template<class Emit> struct OmpTargetReduction {
             emit(d.nowait ? "(1," : "(0,");
             emit(deps.empty() ? "0,(void**)0," : "8,__ftl_deps,");
             emit("0,(void*)0,[&,__ftl_omp_target_marker");
-            for (const auto& v:items) emit(","+v.outside);
+            for (const auto& v:items) {
+                emit(","+v.outside+","+v.red.count());
+                if (v.red.section) emit(","+v.red.lo());
+            }
             UnorderedSet<u32> seen;
             for (const auto& m:d.maps) {
                 auto* name=m.base_name(true);
@@ -72,7 +73,7 @@ template<class Emit> struct OmpTargetReduction {
             emit(c ? "] {" : "]() mutable {");
             d.nowait=false;
         }
-        omp_task_remap(emit,out,loc,items,items.size(),false);
+        ops.remap(items,items.size(),false);
         for (const auto& v:items) d.maps.push_back({{v.var},{},3});
     }
     void finish() {

@@ -132,14 +132,22 @@ Expr* Parser::func_address(Func* f, SrcLoc loc) {
     if (lex_options.native_object && !in_runtime()) {
         if (f->runtime || f->hidden || f->va || !native_callback_type(vt))
             fatal(loc, "--native-object: unsupported callback signature");
-        // A named-module template can be instantiated by several TUs.
+        // A named-module inline function or template can occur in several TUs.
         // Taking its address must resolve through the same weak ELF name
         // in all of them, even when the direct calls were fully inlined.
         TemplateDef* td = f->inst_of;
         if (!td && f->is_static && f->cls && f->cls->is_struct()) td = f->cls->sd->tmpl;
-        if (td && !td->runtime && !native_template_module(td).empty() && !native_explicit_funcs_.contains(f)
-            && !native_instance_funcs_.contains(f) && !prog_.native_cxx_names.contains(f)) {
-            if (String name = native_template_scope(f, loc); !name.empty()) {
+        if (!native_explicit_funcs_.contains(f) && !native_instance_funcs_.contains(f)
+            && !prog_.native_cxx_names.contains(f)) {
+            String name;
+            if (td && !td->runtime && !native_template_module(td).empty())
+                name = native_template_scope(f, loc);
+            else if (!td && (f->declared_inline || f->constexpr_kind >= 2)
+                     && !(f->attrs & FnAttr::Internal) && !internal_namespace(f->ns)
+                     && (native_func_modules_.contains(f)
+                         || (f->cls && f->cls->sd && native_class_modules_.contains(f->cls->sd))))
+                name = native_cxx_name(f);
+            if (!name.empty()) {
                 prog_.native_cxx_names.emplace(f, std::move(name));
                 prog_.native_weak_instances.insert(f);
             }
@@ -709,7 +717,7 @@ Expr* Parser::member_fn_pointer(Func* f, Type* cls, SrcLoc loc) {
             i64 slot = 1 + 8*i64(native_virtual_slot(f));
             std::memcpy(value->data.data(), &slot, 8);
         } else value->relocs.push_back({0, -1, native_method_slot(target), 0});
-        value->has_init = true;
+        value->has_init = value->is_const = true;
         result->pmf_image = value;
     }
     return result;
@@ -884,7 +892,7 @@ Expr* Parser::member_ptr_conversion(Expr* e, Type* to) {
                 std::memcpy(&adj, g->data.data() + 8, 8);
                 adj += delta;
                 std::memcpy(g->data.data() + 8, &adj, 8);
-                g->has_init = true;
+                g->has_init = g->is_const = true;
                 result->pmf_image = g;
                 return result;
             }

@@ -63,6 +63,17 @@ Expr* Parser::meta_query_identity(StringView name, SrcLoc loc) {
     u32 sym = interner().intern(name);
     auto it = meta_query_functions_.find(sym);
     if (it != meta_query_functions_.end()) return reflect_entity(reflected_function(it->second), loc);
+    if (name == "current_class" || name == "current_function" || name == "current_namespace") {
+        // These queries have declaration identity (including exception::from)
+        // but are not addressable. A direct splice evaluates at its use site.
+        Func* f = arena().make<Func>();
+        f->ty = func(meta_info_, {}, false);
+        f->name = sym;
+        f->ns = u32(meta_namespace_.value);
+        f->constexpr_kind = 3;
+        meta_query_functions_[sym] = f;
+        return reflect_entity(reflected_function(f), loc);
+    }
     ReflectionTrait kind = reflection_trait(name);
     if (name == "extract" || name == "substitute" || name == "can_substitute"
         || kind == ReflectionTrait::Range || kind == ReflectionTrait::TransformRange) {
@@ -89,7 +100,10 @@ Expr* Parser::meta_query_identity(StringView name, SrcLoc loc) {
         complete_grown(result);
     }
     else if (name == "size_of" || name == "bit_size_of" || name == "alignment_of") result = ulong_type;
-    else if (name == "offset_of") result = reflection_offset_type();
+    else if (name == "data_member_spec") {
+        params.push_back(meta_options_type_);
+        result = meta_info_;
+    } else if (name == "offset_of") result = reflection_offset_type();
     else if (name == "operator_of") result = meta_operator_type();
     else if (name == "symbol_of" || name == "u8symbol_of") {
         params[0] = meta_operator_type();

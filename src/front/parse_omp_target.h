@@ -2,14 +2,19 @@
 // The native x86 implementation runs target regions on the initial device.
 // Ordinary file-scope scalars are firstprivate in a target region, but a
 // declared target variable refers to shared storage on the initial device.
-void Parser::omp_target_variable(Var* v, bool link, SrcLoc loc) {
-    if (omp_groupprivate_vars_.contains(v)) fatal(loc,"conflicting OpenMP groupprivate and declare target");
+void Parser::omp_target_variable(Var* v, TargetStorage storage, SrcLoc loc) {
+    if (omp_groupprivate_vars_.contains(v) && storage != TargetStorage::Local && storage != TargetStorage::Implicit)
+        fatal(loc,"conflicting OpenMP groupprivate and declare target");
     if (!v->global || v->tls || omp_threadprivate_vars_.contains(v))
         fatal(loc, "OpenMP declare target requires a variable with static storage duration");
-    if (omp_declare_target_.contains(v) && omp_target_link_.contains(v) != link)
-        fatal(loc, "conflicting OpenMP declare target enter and link clauses for '{}'", interner().name(v->name));
+    // Explicit clauses override an implicit mapping from the surrounding
+    // region. On the initial device a device-local variable is the original.
+    if (storage != TargetStorage::Implicit) {
+        auto [it, fresh] = omp_target_storage_.try_emplace(v,storage);
+        if (!fresh && it->second != storage)
+            fatal(loc, "conflicting OpenMP declare target storage for '{}'", interner().name(v->name));
+    }
     omp_declare_target_.insert(v);
-    if (link) omp_target_link_.insert(v);
 }
 
 bool Parser::omp_target_declaration(StructDef* owner) {
@@ -30,14 +35,17 @@ bool Parser::omp_target_declaration(StructDef* owner) {
         return true;
     }
     bool region = named("__ftl.omp.target.begin");
-    if (!region && !named("__ftl.omp.target.list")) return false;
+    bool associated = named("__ftl.omp.target.associated");
+    TargetDecl decl;
+    decl.procedure = named("__ftl.omp.target.function");
+    if (!region && !associated && !decl.procedure && !named("__ftl.omp.target.list")) return false;
     if (region && depth() && !owner) fatal(loc, "OpenMP begin declare target in a block scope");
     next();
     auto done = [&]() { return named("__ftl.omp.target.done"); };
     UnorderedSet<void*> seen;
     bool indirect = false, device = false, any = true, nohost = false, linked = false;
-    auto list = [&](bool link) {
-        linked |= link;
+    auto list = [&](TargetStorage storage) {
+        linked |= storage==TargetStorage::Link;
         expect(Tok::LParen);
         do {
             int q = cxx() ? skip_qualifiers() : qual_none;
@@ -48,9 +56,13 @@ bool Parser::omp_target_declaration(StructDef* owner) {
             if (!seen.insert(e->p).second)
                 fatal(id.loc(), "duplicate OpenMP declare target item '{}'", interner().name(id.sym));
             if (e->kind == EntryKind::Var) {
-                omp_target_variable(static_cast<Var*>(e->p), link, id.loc());
+                Var* var = static_cast<Var*>(e->p);
+                if (storage == TargetStorage::Implicit)
+                    omp_target_variable(var, omp_groupprivate_vars_.contains(var) ? TargetStorage::Local : TargetStorage::Enter, id.loc());
+                else omp_target_variable(var,storage,id.loc());
             } else {
-                if (link) fatal(id.loc(), "OpenMP link clause requires variables");
+                if (storage==TargetStorage::Link || storage==TargetStorage::Local)
+                    fatal(id.loc(), "OpenMP link and local clauses require variables");
                 auto* f = static_cast<Func*>(e->p);
                 if (f->next_overload)
                     fatal(id.loc(), "overloaded function in explicit OpenMP declare target list");
@@ -58,15 +70,21 @@ bool Parser::omp_target_declaration(StructDef* owner) {
         } while (accept(Tok::Comma));
         expect(Tok::RParen);
     };
-    if (!region && is(Tok::LParen)) {
-        list(false);
+    if (!region && !associated && is(Tok::LParen)) {
+        list(TargetStorage::Implicit);
         if (!done()) fatal(loc, "unexpected clause after OpenMP declare target list");
     }
     while (!done()) {
-        if (!region && (named("enter") || named("to") || named("link"))) {
-            bool link = named("link");
+        if (!region && (named("enter") || named("to") || named("link") || named("local"))) {
+            TargetStorage storage = named("local") ? TargetStorage::Local
+                : named("link") ? TargetStorage::Link : TargetStorage::Enter;
             next();
-            list(link);
+            if (associated) {
+                if (is(Tok::LParen) || decl.storage != TargetStorage::Implicit)
+                    fatal(loc,"OpenMP decl attribute requires one storage clause without a list");
+                decl.storage = storage;
+                linked |= storage==TargetStorage::Link;
+            } else list(storage);
         } else if (!device && named("device_type")) {
             device = true;
             next();
@@ -91,8 +109,16 @@ bool Parser::omp_target_declaration(StructDef* owner) {
     }
     if (indirect && !any) fatal(loc, "OpenMP indirect requires device_type(any)");
     if (linked && nohost) fatal(loc, "OpenMP link conflicts with device_type(nohost)");
-    if (!region && seen.empty()) fatal(loc, "OpenMP declare target requires an enter or link list");
     if (region) omp_target_regions_.push_back({cur_ns_,owner});
     next();
+    if (!region && seen.empty()) {
+        if (owner || depth() || is(Tok::Eof) || is(Tok::KwNamespace))
+            fatal(loc,"expected an OpenMP declare target declaration at file or namespace scope");
+        decl.procedure = !associated;
+        if (decl.storage==TargetStorage::Implicit) decl.storage = TargetStorage::Enter;
+        Override attaching(omp_attached_target_,&decl);
+        top_level();
+        if (!decl.bound) fatal(loc,"expected a variable or function in OpenMP declare target");
+    }
     return true;
 }

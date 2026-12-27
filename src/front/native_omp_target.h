@@ -67,8 +67,10 @@ template<class Emit> struct OmpTargetPlan {
     enum Mode { None, Region, Data, Enter, Exit, Update };
     Mode mode = None;
     bool teams = false, distribute = false, nested = false, nowait = false;
-    bool dist_schedule = false, ancestor = false;
-    Vec<Token> device, test, lo, hi, limit, chunk;
+    bool dist_schedule = false, ancestor = false, nogroup = false;
+    Vec<Token> device, test, lo, hi, limit, chunk, defer;
+    static constexpr unsigned Self = 32, ImplicitType = 64;
+    bool self_default = false;
     struct Section {
         Vec<Token> low, length;
         bool element;
@@ -221,8 +223,10 @@ template<class Emit> struct OmpTargetPlan {
         take(Tok::LParen);
         // Two bits per category on the synthetic worker marker. Mapping
         // attributes refer to shared storage on the initial device.
+        self_default |= word(i,"self");
         int behavior = accept("default") ? 0 : accept("firstprivate") ? 2 : accept("none") ? 3
-            : accept("to") || accept("from") || accept("tofrom") || accept("alloc") || accept("present") ? 1 : -1;
+            : accept("to") || accept("from") || accept("tofrom") || accept("alloc") || accept("present")
+              || accept("storage") || accept("self") ? 1 : -1;
         if (behavior < 0) fatal(loc, "invalid OpenMP defaultmap behavior");
         unsigned mask = 7;
         if (at(i) == Tok::Colon) {
@@ -284,8 +288,11 @@ template<class Emit> struct OmpTargetPlan {
             if (!test.empty()) fatal(loc, "repeated OpenMP target condition");
             ++i;
             take(Tok::LParen);
-            bool specific = accept("target");
-            if (specific) {
+            bool compound = (mode==Data && accept("target_data")) || (mode==Enter && accept("target_enter_data"))
+                || (mode==Exit && accept("target_exit_data")) || (mode==Update && accept("target_update"));
+            bool specific = compound || accept("target");
+            if (compound) take(Tok::Colon);
+            else if (specific) {
                 if (mode == Enter && !accept("enter")) fatal(loc,"expected target enter data");
                 if (mode == Exit && !accept("exit")) fatal(loc,"expected target exit data");
                 if (mode == Update && !accept("update")) fatal(loc,"expected target update");
@@ -295,8 +302,16 @@ template<class Emit> struct OmpTargetPlan {
             test = expression(Tok::RParen);
             if (parallel && !specific) condition = test;
             take(Tok::RParen);
-        } else if (!nowait && mode != Data && accept("nowait")) nowait = true;
-        else if (mode != Data && accept("depend")) deps.parse();
+        } else if (mode == Data && !nogroup && accept("nogroup")) {
+            nogroup = true;
+        } else if (!nowait && accept("nowait")) {
+            nowait = true;
+            if (at(i)==Tok::LParen) {
+                ++i;
+                defer=expression(Tok::RParen);
+                take(Tok::RParen);
+            }
+        } else if (accept("depend")) deps.parse();
         else if (mode == Update && (word(i,"to") || word(i,"from"))) {
             int t = accept("to") ? 1 : 2;
             if (t == 2) ++i;
@@ -322,32 +337,36 @@ template<class Emit> struct OmpTargetPlan {
             String mapper;
             usize start = i;
             Vec<MapIterator> dimensions;
-            while (word(i,"always") || word(i,"present") || word(i,"close")
+            while (word(i,"always") || word(i,"present") || word(i,"close") || word(i,"self")
                    || ((word(i,"mapper") || word(i,"iterator")) && at(i+1)==Tok::LParen)) {
                 unsigned bit = word(i,"always") ? 1 : word(i,"present") ? 2 : word(i,"mapper") ? 8
-                               : word(i,"iterator") ? 16 : 4;
+                               : word(i,"iterator") ? 16 : word(i,"self") ? Self : 4;
                 if (modifier & bit) fatal(loc, "repeated OpenMP map modifier");
                 modifier |= bit;
                 if (bit==8) mapper=mapper_name();
                 else if (bit==16) dimensions=map_iterators();
                 else ++i;
-                if (at(i) == Tok::Comma) ++i;
+                if (at(i)==Tok::Comma && at(++i)==Tok::Colon)
+                    fatal(loc,"missing OpenMP map modifier");
             }
-            // In map(always,x), 'always' can itself be a variable.
-            if (at(i+1) != Tok::Colon) {
-                if (!mapper.empty() || !dimensions.empty()) fatal(loc,"OpenMP map modifier requires an explicit map type");
+            // map(always,x) names two variables. map(always:x) modifies the
+            // default mapping type, as does map(always,tofrom:x).
+            bool implicit = modifier && at(i)==Tok::Colon;
+            if (!implicit && at(i+1)!=Tok::Colon) {
+                if (!mapper.empty() || !dimensions.empty()) fatal(loc,"OpenMP map modifier requires ':'");
                 i = start, modifier = 0;
             }
-            // OpenMP 5.2, sections 13.6 and 13.7.
             int t = mode == Enter ? 1 : mode == Exit ? 2 : 3;
-            bool explicit_kind = at(i+1) == Tok::Colon;
-            if (explicit_kind) {
+            if (implicit) ++i;
+            if (implicit || at(i+1)!=Tok::Colon) modifier|=ImplicitType;
+            else {
                 t = accept("to") ? 1 : accept("from") ? 2 : accept("tofrom") ? 3 : accept("alloc") ? 0
+                    : accept("storage") ? (mode==Exit ? 23 : 0)
                     : accept("release") ? 23 : accept("delete") ? 7 : -1;
                 take(Tok::Colon);
             }
             if (t < 0 || (mode == Enter && (t != 0 && t != 1)) || (mode == Exit && t != 2 && t != 23 && t != 7)
-                || (mode != Exit && t > 3) || ((modifier&7) && (!explicit_kind || t > 3)))
+                || (mode != Exit && t > 3) || ((modifier&7) && t > 3))
                 fatal(loc,"invalid OpenMP target map kind");
             // A present mapping without a forced transfer is FORCE_PRESENT.
             // ALWAYS_PRESENT_TO/FROM/TOFROM are separate libgomp kinds.
@@ -401,20 +420,42 @@ template<class Emit> struct OmpTargetPlan {
             if (frozen) emit(off + std::to_string(d));
             else value(m.dims[d].low, "0");
         };
+        // With an omitted map type, p[:] is an assumed-size array if p
+        // denotes a pointer. GOMP_MAP_ZERO_LEN_ARRAY_SECTION looks up its
+        // containing mapping. A declared array still maps its full extent.
+        // For members a mapper must also describe the pointer attachment.
+        // Keep requiring an explicit bound there.
+        bool assumed = !address_only && mode!=Update && m.dims.size()==1 &&
+            m.object.size()==1 && m.object.front().kind==Tok::Ident &&
+            !m.dims[0].element && m.dims[0].length.empty() &&
+            ((m.modifiers&ImplicitType) || m.transfer==0 || m.transfer==23);
+        if (assumed) {
+            emit("const unsigned long "+len+"bytes=");
+            array(0);
+            emit(" ? sizeof(");
+            base(0);
+            emit(") : 0;");
+        }
         auto length = [&](usize d, bool frozen) {
             const auto& s = m.dims[d];
             if (s.element) emit("1");
             else if (!s.length.empty()) value(s.length, "0");
             else {
                 emit("(");
-                extent(d);
+                if (assumed) {
+                    array(d);
+                    emit(" ? "+len+"bytes/sizeof(");
+                    base(d+1);
+                    emit(")");
+                } else extent(d);
                 emit(" - ");
                 lower(d, frozen);
+                if (assumed) emit(" : 0");
                 emit(")");
             }
         };
         for (usize d = 0; d < m.dims.size(); ++d) {
-            if (!m.dims[d].element && m.dims[d].length.empty()) {
+            if (!assumed && !m.dims[d].element && m.dims[d].length.empty()) {
                 emit(c ? "_Static_assert(" : "static_assert(");
                 array(d);
                 emit(", \"OpenMP target pointer section requires a length\");");
@@ -544,7 +585,7 @@ template<class Emit> struct OmpTargetPlan {
 #include "front/native_omp_mapper.h"
 #include "front/native_omp_motion.h"
 
-    bool begin() {
+    template<class BeforeTeams> bool begin(const BeforeTeams& before_teams) {
         if (!mode && !teams) return false;
         const bool c = !lex_options.cxx;
         if (mode) {
@@ -581,6 +622,29 @@ template<class Emit> struct OmpTargetPlan {
                 if (!test.empty()) emit(" : -2");
                 emit(";");
                 if (!device.empty()) emit("if (__ftl_device == -1) __ftl_device = -2;");
+            }
+            bool self=self_default;
+            UnorderedMap<u32,bool> mapped;
+            auto check=[&](const Mapping& m) {
+                bool identity=(m.modifiers&Self)!=0;
+                self |= identity;
+                if (const Token* base=m.base_name()) {
+                    auto [it,fresh]=mapped.emplace(base->sym,identity);
+                    if (!fresh && it->second!=identity)
+                        fatal(loc,"inconsistent OpenMP self maps for the same base");
+                }
+            };
+            for (const auto& m:maps) check(m);
+            for (const auto& group:iterated) for (const auto& m:group.items) check(m);
+            // Initial-device maps already alias the original storage.
+            // Never emulate a self map with a transfer to another device.
+            if (self)
+                emit("if (__ftl_device!=-2 && !__ftl_omp_initial_device("
+                     "__ftl_device==-1 || __ftl_device==-5 ? omp_get_default_device() : __ftl_device)) __builtin_trap();");
+            if (!defer.empty()) {
+                emit("const unsigned __ftl_defer=");
+                value(defer,"0");
+                emit(" ? 1u : 0u;");
             }
             bool implicit = region && any_of(*mappers,[&](const Mapper& d) {
                 return d.name=="default" && i<d.stop;
@@ -622,10 +686,17 @@ template<class Emit> struct OmpTargetPlan {
             deps.prepare();
             String args = "(__ftl_device," + count + (grow_mapper
                 ? ",__ftl_out_map,__ftl_out_size,__ftl_out_kind" : ",__ftl_map,__ftl_sizes,__ftl_kinds");
-            String flags = "," + std::to_string((mode==Exit ? 2 : 0) + nowait) +
+            String flags = "," + std::to_string((mode==Exit ? 2 : 0) + (nowait && defer.empty())) +
+                           (defer.empty() ? "" : "|__ftl_defer") +
                            (deps.empty() ? ",(void**)0" : ",__ftl_deps");
             if (mode == Data) {
+                // The three constituent tasks execute immediately. Even an
+                // included task must respect predecessors and wait for the
+                // taskgroup around the block unless nogroup was requested.
+                if (!defer.empty()) emit("(void)__ftl_defer;");
+                if (!deps.empty()) emit("GOMP_taskwait_depend(__ftl_deps);");
                 emit("GOMP_target_data_ext" + args + ");");
+                if (!nogroup) emit("GOMP_taskgroup_start();");
                 k = addr_start;
                 for (const auto& item : addresses) bind_address(item, std::to_string(k++));
             }
@@ -709,6 +780,7 @@ template<class Emit> struct OmpTargetPlan {
             }
         }
         if (teams) {
+            before_teams();
             emit("const unsigned __ftl_teams = ");
             value(lo,"0");
             emit(", __ftl_limit = ");
@@ -759,7 +831,10 @@ for (__ftl_omp_u64 __ftl_dk = __ftl_rank; __ftl_dk < __ftl_ds;
             allocators->close_target();
             emit("});");
         }
-        if (mode == Data) emit("GOMP_target_end_data();");
+        if (mode == Data) {
+            if (!nogroup) emit("GOMP_taskgroup_end();");
+            emit("GOMP_target_end_data();");
+        }
         deps.finish();
         free_iterator_maps();
         free_mapper_buffer();

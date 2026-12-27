@@ -785,7 +785,7 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
     if (!out.plugin_uses.empty()) prepend_support(out, raw);
     TokenSpan in =
         store.empty() ? TokenSpan(raw) : TokenSpan(reinterpret_cast<const Token*>(store.data()), store.size());
-    bool omp_attributes = !lazy_bodies && lex_options.cxx && !lex_options.omp_preprocess
+    bool omp_attributes = !lazy_bodies && !lex_options.omp_preprocess
         && (lex_options.native_omp || lex_options.omp_simd_only);
     bool has_directives = !out.includes.empty() || lex_options.unit_langs || out.import_header || omp_attributes;
     static const u32 sym_line = interner().intern("__LINE__");

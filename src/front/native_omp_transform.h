@@ -4,18 +4,19 @@
 // in worksharing. Retain the original dimensions to reconstruct user indices.
 struct Transform {
     Vec<Vec<Token>> sizes;
-    bool unroll = false, full = false;
+    bool unroll = false, full = false, order_only = false;
     u8 hint = 0;
 };
 Vec<Transform> transforms;
 bool transform_only = false, coalesce_partial = false;
 usize transform_first = 0, extra_loops = 0;
+#include "front/native_omp_order.h"
 
 bool transform_at() const {
     if (kind() != Tok::Ident || in[i].sym != begin || i+1 >= in.size() || in[i+1].kind != Tok::Ident)
         return false;
     StringView s = interner().name(in[i+1].sym);
-    return s == "tile" || s == "unroll";
+    return s == "tile" || s == "unroll" || s == "reverse" || s == "interchange";
 }
 Transform parse_transform(bool standalone) {
     Transform tr;
@@ -60,6 +61,7 @@ usize read_transforms(usize first, usize needed) {
     bool standalone = transform_only;
     do {
         if (!standalone) ++i;
+        if (word("reverse") || word("interchange")) return read_order(needed);
         Transform tr = parse_transform(standalone);
         if (kind() != Tok::Ident || in[i].sym != end)
             fatal(loc, "unexpected OpenMP loop transformation clause");
@@ -76,7 +78,7 @@ static String transform_name(usize level, usize axis) {
     return "__ftl_tile" + std::to_string(level) + "_" + std::to_string(axis);
 }
 String transform_count(usize level, usize k) const {
-    return level == transforms.size() || k < transform_first
+    return level == transforms.size() || k < transform_first || transforms[level].order_only
         ? dims[k].count : transform_name(level,k) + "_n";
 }
 void transform_constant(const String& name, const Vec<Token>& expr, bool positive) {
@@ -97,6 +99,11 @@ void transform_constant(const String& name, const Vec<Token>& expr, bool positiv
              + " > 0, \"OpenMP tile or unroll size must be positive\");");
 }
 void check_fixed_bounds(const Dimension& d, const String& label) {
+    if (!d.range.empty()) {
+        emit("static_assert(std::is_array_v<std::remove_reference_t<decltype(" + d.lo
+             + "_range)>>, \"expected a fixed OpenMP range for full unroll\");");
+        return;
+    }
     // A runtime base cancels in bounds such as [p, p + 8).
     // Only the offsets and step must then be constant.
     auto low = d.lower, high = d.upper;
@@ -120,11 +127,12 @@ void transform_bounds() {
     // level. Quotient plus remainder avoids overflow for a large final tile.
     for (usize l = transforms.size(); l-- > 0;) {
         const Transform& tr = transforms[l];
+        if (tr.order_only) continue;
         for (usize j = 0; j < tr.sizes.size(); ++j) {
             usize k = transform_first + j;
             String label = transform_name(l,k), width = label + "_w", n = transform_count(l+1,k);
             if (tr.full) {
-                if (!dims[k].lower.empty()) check_fixed_bounds(dims[k],label);
+                if (!dims[k].lower.empty() || !dims[k].range.empty()) check_fixed_bounds(dims[k],label);
                 emit("const __ftl_omp_u64 " + width + " = " + n + " ? " + n + " : 1;");
             } else if (tr.sizes[j].empty()) emit("const __ftl_omp_u64 " + width + " = 4;");
             else {
@@ -137,6 +145,7 @@ void transform_bounds() {
     }
 }
 void transform_capture() {
+    if (!transforms.empty() && transforms.front().order_only) return;
     for (usize l = 0; l < transforms.size(); ++l)
         for (usize j = 0; j < transforms[l].sizes.size(); ++j) {
             String label = transform_name(l,transform_first+j);
@@ -164,6 +173,7 @@ void open_transform(bool separate_points) {
         emit(d.type);
         out.push_back(d.var);
         emit(" = " + value(d,"__ftl_i") + ";");
+        bind_range(d);
         return;
     }
     if (!cyclic()) emit("for (__ftl_omp_u64 __ftl_i = __ftl_b; __ftl_i < __ftl_e; ++__ftl_i) {");
@@ -179,8 +189,9 @@ void open_transform(bool separate_points) {
 void open_points() {
     if (nest_pending) open_nest();
     if (transforms.empty() || coalesce_partial) return;
-    for (usize l = 0; l <= transforms.size(); ++l) {
-        usize count = l == transforms.size() ? dims.size() : transform_first + transforms[l].sizes.size();
+    usize levels = point_levels();
+    for (usize l = 0; l <= levels; ++l) {
+        usize count = l == levels ? dims.size() : transform_first + transforms[l].sizes.size();
         for (usize k = l ? transform_first : collapsed(); k < count; ++k) {
             String p = transform_name(l,k), n = transform_count(l,k);
             ++extra_loops;
@@ -214,22 +225,30 @@ void open_points() {
         const Dimension& d = dims[k];
         emit(d.type);
         out.push_back(d.var);
-        emit(" = " + value(d,transform_name(k < transform_first ? 0 : transforms.size(),k)) + ";");
+        String pos = transform_name(k < transform_first ? 0 : levels,k);
+        if (reversed && k == transform_first) pos = d.count + " - 1 - " + pos;
+        emit(" = " + value(d,pos) + ";");
+        bind_range(d);
     }
 }
 void transform_last() {
     if (!transforms.empty())
         for (usize k = transform_first; k < dims.size(); ++k)
-            emit(" && " + transform_name(transforms.size(),k) + " == " + dims[k].count + "-1");
+            emit(" && " + transform_name(point_levels(),k) + " == " + dims[k].count + "-1");
 }
 void transform_finish() {
     if (!transform_only || none_of(dims, [](const Dimension& d) { return d.decl.empty(); })) return;
-    emit("if (1");
-    for (const auto& d : dims) emit(" && " + d.count);
-    emit(") {");
-    for (const auto& d : dims) if (d.decl.empty()) {
-        out.push_back(d.var);
-        emit(" = " + value(d,d.count) + ";");
+    // A zero-length loop still initializes its own counter, but none
+    // of the counters nested below it in the original program.
+    String entered;
+    for (usize k = 0; k < dims.size(); ++k) {
+        const auto& d = dims[source_order.empty() ? k : source_order[k]];
+        if (d.decl.empty()) {
+            if (k) emit("if (" + entered + ")");
+            out.push_back(d.var);
+            emit(" = " + value(d,d.count) + ";");
+        }
+        if (k) entered += " && ";
+        entered += d.count;
     }
-    emit("}");
 }

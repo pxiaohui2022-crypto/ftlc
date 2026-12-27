@@ -52,13 +52,14 @@ ReflectionTrait reflection_trait(StringView name) {
 Expr* Parser::reflection_info_range(SrcLoc loc) {
     Expr* input = is(Tok::LBrace) ? initializer() : assignment();
     if (Types::unqual(input->ty) == meta_range_) return input;
+    bool immediate = fn_ && fn_->constexpr_kind == 3 && !ice_;
     if (input->kind != ExprKind::InitList) {
         meta_check_sequence(input);
         Expr* seq = mk(ExprKind::Reflection, meta_range_, loc);
         seq->a = input;
         seq->ival = interner().intern("#sequence");
         i64 id;
-        if (constant_int(seq, &id)) return int_lit(id, meta_range_, loc);
+        if (!immediate && constant_int(seq, &id)) return int_lit(id, meta_range_, loc);
         if (!fn_ || fn_->constexpr_kind != 3) fatal(loc, "expected a constant reflection sequence");
         return seq;
     }
@@ -67,7 +68,7 @@ Expr* Parser::reflection_info_range(SrcLoc loc) {
     for (Expr* item : input->args()) {
         if (Types::unqual(item->ty) != meta_info_) fatal(item->loc, "expected std::meta::info in reflection range");
         i64 value;
-        if (range->kind == ExprKind::Int && constant_int(item, &value))
+        if (range->kind == ExprKind::Int && (!immediate || item->kind == ExprKind::Int) && constant_int(item, &value))
             meta_ranges_[range->ival - 1].push_back(int_lit(value, meta_info_, item->loc));
         else range = reflection_query("#append", range, item, meta_range_, loc);
     }
@@ -174,6 +175,36 @@ Expr* Parser::evaluate_reflection_type(StringView name, i64 arg, i64 aux, SrcLoc
     StringView base = name;
     if (!transform && base.ends_with("_type")) base.remove_suffix(5);
     auto pred = [&](bool value) { return int_lit(value, bool_type, loc); };
+    // [meta.unary.prop] and [meta.rel]. A non-type reflection is a
+    // catchable domain error above. Violating the corresponding trait's
+    // completeness preconditions is ill-formed even inside a try block.
+    auto complete = [&](Type* u) {
+        u = Types::unqual(u);
+        while (u->kind == TypeKind::Array && u->count >= 0) u = Types::unqual(u->base);
+        if (!u->is_class()) return;
+        complete_grown(u);
+        if (!u->sd || !u->sd->complete)
+            fatal(loc, "type trait '{}' requires a complete type, got '{}'", name, Types::display(u));
+    };
+    auto nonunion = [](Type* u) { return u->is_struct() && u->sd && !u->sd->is_union; };
+    if (base == "is_base_of" || base == "is_virtual_base_of" || base == "is_pointer_interconvertible_base_of") {
+        if (!nonunion(t) || !nonunion(ts[1])) return pred(false);
+        if (base != "is_virtual_base_of" && same_type(Types::unqual(t), Types::unqual(ts[1]))) return pred(true);
+        complete(ts[1]);
+    } else if (base == "is_trivially_copyable" || base == "is_standard_layout" || base == "is_structural"
+               || base == "has_unique_object_representations") {
+        complete(t->elem());
+    } else if (base == "is_empty" || base == "is_polymorphic" || base == "is_abstract"
+               || base == "has_virtual_destructor") {
+        if (!nonunion(t)) return pred(false);
+        complete(t);
+    } else if (base == "is_final" || base == "is_aggregate" || base == "is_implicit_lifetime") {
+        if (t->is_class()) complete(t);
+    } else if ((kind == K::Binary && base != "is_same") || kind == K::Range || base == "invoke_result"
+               || base.ends_with("_constructible") || base.ends_with("_assignable")
+               || base.ends_with("_destructible") || base.ends_with("_swappable")) {
+        for (Type* u : ts) complete(u);
+    }
     if (base == "is_reflection") return pred(Types::unqual(t) == meta_info_);
     if (Types::unqual(t) == meta_info_) {
         if (base == "is_enum" || base == "is_scoped_enum" || base == "is_compound") return pred(false);

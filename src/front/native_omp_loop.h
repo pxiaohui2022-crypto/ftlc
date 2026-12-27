@@ -6,6 +6,16 @@ template<class Emit> static void omp_loop_runtime(Emit& emit) {
     emit(R"(
 using __ftl_omp_u64 = unsigned long long;
 extern "C" void GOMP_loop_end_nowait() noexcept;
+template<class T> static auto __ftl_omp_begin(T& r) {
+    if constexpr (std::is_array_v<T>) return r + 0;
+    else if constexpr (requires { r.begin(); r.end(); }) return r.begin();
+    else return begin(r);
+}
+template<class T> static auto __ftl_omp_end(T& r) {
+    if constexpr (std::is_array_v<T>) return r + sizeof(r)/sizeof(r[0]);
+    else if constexpr (requires { r.begin(); r.end(); }) return r.end();
+    else return end(r);
+}
 template<class T, class U>
 static __ftl_omp_u64 __ftl_omp_distance(const T& low, const U& high) {
     if constexpr (std::is_integral_v<T> && std::is_integral_v<U>) {
@@ -42,7 +52,7 @@ template<class Emit> struct OmpLoopPlan {
     struct Dimension {
         Token var;
         String type, lo, hi, step, count;
-        Vec<Token> decl, lower, upper, stride;
+        Vec<Token> decl, lower, upper, stride, range;
         bool down = false, closed = false, unequal = false, subtract = false;
         u32 parent = 0;
         i64 low_slope = 0, high_slope = 0;
@@ -51,6 +61,7 @@ template<class Emit> struct OmpLoopPlan {
 #include "front/native_omp_nest.h"
 #include "front/native_omp_transform.h"
 #include "front/native_omp_fuse.h"
+#include "front/native_omp_range.h"
 
     Tok kind() const { return i < in.size() ? in[i].kind : Tok::Eof; }
     bool word(StringView name) const {
@@ -255,6 +266,16 @@ template<class Emit> struct OmpLoopPlan {
         take(Tok::KwFor);
         take(Tok::LParen);
         Dimension d{};
+        String id = std::to_string(first_axis + dims.size());
+        d.type = "__ftl_index" + id;
+        d.lo = "__ftl_lo" + id;
+        d.hi = "__ftl_hi" + id;
+        d.step = "__ftl_step" + id;
+        d.count = "__ftl_count" + id;
+        if (lex_options.cxx && read_range(d,id)) {
+            dims.push_back(std::move(d));
+            return;
+        }
         d.decl = read(Tok::Assign);
         d.var = d.decl.back();
         d.decl.pop_back();
@@ -330,17 +351,12 @@ template<class Emit> struct OmpLoopPlan {
             if (d.unequal) d.stride.clear();
         }
         check_affine_step(d);
-        String id = std::to_string(first_axis + dims.size());
-        d.type = "__ftl_index" + id;
-        d.lo = "__ftl_lo" + id;
-        d.hi = "__ftl_hi" + id;
-        d.step = "__ftl_step" + id;
-        d.count = "__ftl_count" + id;
         if (d.parent) prefix = dims.size();
         dims.push_back(std::move(d));
     }
 
     void emit_dimension(const Dimension& d) {
+        if (!d.range.empty()) return emit_range(d);
         bool deduce = any_of(d.decl, [](const Token& t) { return t.kind == Tok::KwAuto; });
         bool c = !lex_options.cxx;
         if (c) {
@@ -477,10 +493,11 @@ __ftl_omp_u64 __ftl_pos = __ftl_i - __ftl_origin;
             if ((!k && transform_only) || transform_at()) n = read_transforms(k,n);
             parse_dimension();
         }
-        if (prefix && !transforms.empty()) fatal(loc, "OpenMP tile requires rectangular loops");
+        if (prefix && !transforms.empty()) fatal(loc, "OpenMP loop transformation requires rectangular loops");
         if ((prefix || ordered || !transforms.empty()) && intervening)
             fatal(loc, "unsupported imperfect OpenMP loop nest with ordering, transformation or dependent bounds");
         if (prefix && (scheduled || ordered)) fatal(loc, "OpenMP schedule or ordered on non-rectangular loop");
+        if (!permutation.empty()) permute_dimensions();
     }
     void declare() {
         read_dimensions();
@@ -583,6 +600,7 @@ const __ftl_omp_u64 __ftl_e = __ftl_b + __ftl_q + (__ftl_tid < __ftl_r);
         emit(d.down ? " > __ftl_stop; --" : " < __ftl_stop; ++");
         out.push_back(d.var);
         emit(") {");
+        bind_range(d);
     }
     // taskloop supplies its own half-open range instead of a workshare.
     void open_range(bool separate_points = false) {
@@ -608,6 +626,7 @@ const __ftl_omp_u64 __ftl_e = __ftl_b + __ftl_q + (__ftl_tid < __ftl_r);
             emit(" = " + value(d, offset) + ";");
             if (k > prefix) emit("__ftl_pos /= " + d.count + ";");
         }
+        for (const auto& d : dims) bind_range(d);
     }
     void close(const String& leave = {}, bool defer_end = false) {
         close_nest();

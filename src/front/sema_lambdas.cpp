@@ -351,7 +351,8 @@ Expr* Parser::captured_ref(Var* v, usize level, SrcLoc loc, bool frozen_bound) {
     if (!vla_types_.empty())
         if (auto it = vla_types_.find(v); it != vla_types_.end())
             vla_exprs_[r] = array = vla_in_lambda(it->second, level, loc);
-    if (lex_options.native_omp && !cxx() && r->ty->is_ptr() && variably_modified(r->ty->base)) {
+    if (lex_options.native_omp && has_vla(r->ty)) r->ty = vla_in_lambda(r->ty,level,loc);
+    if (lex_options.native_omp && r->ty->is_ptr() && variably_modified(r->ty->base)) {
         // Pointer arithmetic uses the pointee type, while sizeof uses the
         // array metadata. Resolve both against the current worker packet.
         Type* p = arena().make<Type>();
@@ -364,14 +365,14 @@ Expr* Parser::captured_ref(Var* v, usize level, SrcLoc loc, bool frozen_bound) {
 }
 
 Type* Parser::vla_in_lambda(Type* t, usize level, SrcLoc loc) {
-    if (t->kind != TypeKind::Array && !(lex_options.native_omp && !cxx() && t->is_ptr())) return t;
+    if (t->kind != TypeKind::Array && !(lex_options.native_omp && t->is_ptr())) return t;
     Type* c = arena().make<Type>();
     *c = *t;
     // Never reuse a pointer type whose stride still references the parent.
     c->ptr_cache = c->unq = c->quals = nullptr;
     c->base = vla_in_lambda(t->base, level, loc);
     if (t->vla && t->vla->kind == ExprKind::Var && !t->vla->var->global && !owns_var(lambdas_[level]->fn, t->vla->var))
-        c->vla = captured_ref(t->vla->var, level, loc, lex_options.native_omp && !cxx() && t->vla->var->is_temp);
+        c->vla = captured_ref(t->vla->var, level, loc, lex_options.native_omp && t->vla->var->is_temp);
     return c;
 }
 
@@ -432,6 +433,11 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
     st->sd = arena().make<StructDef>();
     st->sd->name = interner().intern("__lambda" + std::to_string(lambda_counter_++));
     st->sd->is_closure = true;
+    // A lambda in a namespace-scope type alias is defined outside any
+    // class, function body or initializer. A lambda in the template's
+    // body itself instead belongs to that instantiation.
+    if (module_alias_type_ && (!fn_ || fn_ == global_init_) && !class_body_depth_ && !depth())
+        imported_local_types_.insert(st->sd);
     if (!is(Tok::RBrack)) st->sd->sm.deleted |= SmMoveAssign | SmCtor;
     st->sd->closure_of = fn_;
     st->sd->ns = cur_ns_;
@@ -498,6 +504,22 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
             }
             else if (n == "__ftl_omp_parallel_private_marker") L->omp = Omp::ParallelPrivate;
             else if (n == "__ftl_omp_task_marker") L->omp = Omp::Task;
+            else if (n == "__ftl_omp_task_reads_marker" && L->omp==Omp::Task) {
+                next();
+                expect(Tok::LParen);
+                Vec<Var*> inputs;
+                bool safe=true;
+                while (!is(Tok::RParen)) {
+                    const Token& id=expect(Tok::Ident);
+                    const Entry* e=lookup(id.sym);
+                    Var* v=e && e->kind==EntryKind::Var ? static_cast<Var*>(e->p) : nullptr;
+                    if (!v || v->global || v->addr_taken || (v->cv & Var::obj_vol)
+                        || !v->ty->is_integer() || v->ty->is_enum || v->ty->atomic || v->ty->vol
+                        || (v->ty->cv & Type::cv_volatile)) safe=false;
+                    else inputs.push_back(v);
+                }
+                if (safe) for (Var* v:inputs) L->explicit_caps.push_back({v,false});
+            }
             else if (n == "__ftl_omp_task_shared_marker") L->omp = Omp::Shared;
             else if (n == "__ftl_omp_task_firstprivate_marker") L->omp = Omp::Firstprivate;
             else if (n == "__ftl_omp_task_none_marker") L->omp = Omp::Explicit;
@@ -829,6 +851,80 @@ void Parser::lambda_isa(Func* f, const Func* outer, usize from, usize to) {
     else if (a.isa) prog_.fn_isa[f] |= a.isa;
 }
 
+// Check non-dependent subscripts even when the call operator is never
+// instantiated. Consider only direct array splices in the declaring block.
+// Nested scopes, dependent indices and short-circuit expressions are left
+// to the normal evaluator once their bindings and control flow are known.
+void Parser::check_lambda_splice_bounds(usize body, usize end) {
+    bool direct = false;
+    for (usize k = body + 1; k + 3 < end; k = top_next(k))
+        if (toks_[k].kind == Tok::LBrack && toks_[k + 1].kind == Tok::Colon
+            && toks_[k + 2].kind == Tok::Ident && toks_[k + 3].kind == Tok::LBrack) {
+            direct = true;
+            break;
+        }
+    if (!direct) return;
+    auto independent = [&](usize first, usize last) {
+        for (usize k = first; k < last; ++k)
+            if (toks_[k].kind == Tok::Ident || toks_[k].kind == Tok::Ellipsis || toks_[k].kind == Tok::LBrack
+                || toks_[k].kind == Tok::LBrace) return false;
+        return true;
+    };
+    struct Bound { u32 name; i64 count, initialized; };
+    Vec<Bound> bounds;
+    for (usize k = body + 1; k < end; k = top_next(k)) {
+        if (toks_[k].kind == Tok::KwConstexpr && (k == body + 1 || toks_[k-1].kind == Tok::Semi)) {
+            // Parse the declarator in isolation. Do not execute the
+            // initializer or bind the lambda's locals in its enclosing scope.
+            u32 name = 0;
+            i64 count = 0, initialized = -1;
+            if (softly([&] {
+                    pos_ = k;
+                    DeclSpec ds = decl_spec();
+                    if (!meta_info_ || Types::unqual(ds.ty) != meta_info_ || !is(Tok::Ident)
+                        || peek(1).kind != Tok::LBrack) return false;
+                    name = next().sym;
+                    if (!independent(pos_ + 1, closer(pos_))) return false;
+                    Type* a = array_suffix(ds.ty);
+                    if (a->kind != TypeKind::Array || a->base != ds.ty) return false;
+                    count = a->count;
+                    accept(Tok::Assign);
+                    if (is(Tok::LBrace)) {
+                        usize last = closer(pos_);
+                        if (last >= end) return false;
+                        initialized = 0;
+                        for (usize j = pos_ + 1; j < last; j = top_next(j)) {
+                            if (toks_[j].kind == Tok::Ellipsis || toks_[j].kind == Tok::Lt) {
+                                initialized = -1;
+                                break;
+                            }
+                            if (j == pos_ + 1 || toks_[j-1].kind == Tok::Comma) ++initialized;
+                        }
+                        if (count == -1) count = initialized;
+                    }
+                    return count > 0;
+                })) bounds.push_back({name, count, initialized});
+        }
+        if (bounds.empty() || k + 7 >= end || toks_[k].kind != Tok::LBrack || toks_[k+1].kind != Tok::Colon
+            || toks_[k+2].kind != Tok::Ident || toks_[k+3].kind != Tok::LBrack) continue;
+        usize close = closer(k+3);
+        if (close + 2 >= end || toks_[close+1].kind != Tok::Colon || toks_[close+2].kind != Tok::RBrack
+            || !independent(k + 4, close)) continue;
+        for (auto [name, count, initialized] : bounds) {
+            if (name != toks_[k+2].sym) continue;
+            i64 index = 0;
+            if (!softly([&] {
+                    pos_ = k + 4;
+                    return constant_int(conditional(), &index) && pos_ == close;
+                })) continue;
+            if (index < 0 || index >= count)
+                error(toks_[k+2].loc(), "splice index {} is outside reflection array of size {}", index, count);
+            else if (initialized >= 0 && index >= initialized)
+                error(toks_[k+2].loc(), "cannot splice a value-initialized null reflection");
+        }
+    }
+}
+
 Expr* Parser::generic_lambda(LambdaCtx* L, Vec<Pair<u32, Var*>>& init_vars, SrcLoc loc, TemplateDef* td) {
     Type* st = L->cls;
     GenericLambda* g = arena().make<GenericLambda>();
@@ -885,6 +981,8 @@ Expr* Parser::generic_lambda(LambdaCtx* L, Vec<Pair<u32, Var*>>& init_vars, SrcL
     }
     g->body_pos = pos_;
     skip_braces();
+    if (lex_options.reflection && !in_pattern_ && !in_runtime())
+        check_lambda_splice_bounds(g->body_pos, pos_ - 1);
     Vec<Pair<Var*, bool>> caps = L->explicit_caps;
     auto captured = [&](Var* v) { return any_of(caps, [v](const auto& c) { return c.first == v; }); };
     if (this_var_ && this_var_->name != S_this && captured(this_var_)) g->renames.push_back({this_var_, S_this});

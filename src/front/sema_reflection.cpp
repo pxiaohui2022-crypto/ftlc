@@ -265,6 +265,27 @@ Expr* Parser::reflection_operand() {
     int ns = qual_chain(0, &last, prefix);
     if (is_ident(S_operator, last)) return reflect_free_operator(ns, last, loc);
     const Entry* entry = peek(last).kind == Tok::Ident ? lookup_q(ns, peek(last).sym) : nullptr;
+    Type* cls = cur_class_ ? cur_class_ : fn_ && fn_->cls ? fn_->cls : body_class_;
+    if (ns == qual_none && !last && cls && cls->is_class() && cls->sd) {
+        if (is(Tok::Tilde) && peek(1).kind == Tok::Ident && peek(1).sym == cls->sd->name) {
+            if (cls->sd->complete) reflect_specials(cls);
+            if (Expr* e = reflect_class_entity(cls, S_dtor, loc)) {
+                pos_ += 2;
+                return e;
+            }
+        }
+        if (is(Tok::Ident) && (!entry || !entry->depth || entry->member) && peek(1).kind != Tok::ColonColon) {
+            u32 sym = peek().sym;
+            if (Expr* e = reflect_member_template(cls, sym, 1, loc)) return e;
+            if (!cls->sd->nested_named(sym) || (peek(1).kind != Tok::Star && peek(1).kind != Tok::Amp
+                && peek(1).kind != Tok::AmpAmp && peek(1).kind != Tok::LBrack && peek(1).kind != Tok::LParen
+                && peek(1).kind != Tok::KwConst && peek(1).kind != Tok::KwVolatile))
+                if (Expr* e = reflect_class_entity(cls, sym, loc)) {
+                    next();
+                    return e;
+                }
+        }
+    }
     if (!entry && peek(last).kind == Tok::Ident)
         if (Expr* c = reflect_concept_name(ns, last, loc)) return c;
     if (Expr* e = reflect_named_entity(entry, last, loc)) return e;
@@ -495,7 +516,10 @@ Expr* Parser::reflection_call() {
     if (!q.outer && !is(Tok::LParen) && !is(Tok::Lt) && !is(Tok::LBrace) && !is(Tok::ColonColon)
         && meta_query_identity(name, loc)) {
         auto it = meta_query_functions_.find(interner().intern(name));
-        if (it != meta_query_functions_.end()) return fn_ref(it->second, loc);
+        if (it != meta_query_functions_.end()) {
+            if (!it->second->body) fatal(loc, "a current scope query requires a direct call");
+            return fn_ref(it->second, loc);
+        }
     }
     return reflection_builtin_call(name, q.outer, loc);
 }
@@ -593,7 +617,9 @@ Expr* Parser::reflection_builtin_call(StringView name, bool outer, SrcLoc loc) {
     Expr* vector = mk(ExprKind::Reflection, Types::vector(meta_info_), loc);
     vector->ival = interner().intern("#vector");
     vector->a = value;
-    Var* temp = new_temp(vector->ty, loc);
+    // The query returns its vector by value. Forwarding references and
+    // views::all must own this temporary instead of borrowing its storage.
+    Var* temp = prvalue_temp(vector->ty, loc);
     temp_dtor(temp);
     Expr* target = var_ref(temp, loc);
     return comma(bin(ExprKind::Assign, vector->ty, target, vector), var_ref(temp, loc));
@@ -607,7 +633,11 @@ Expr* Parser::reflection_query(StringView name, Expr* arg, Expr* aux, Type* resu
         escalated_.insert(fn_);
     }
     bool immediate = fn_ && fn_->constexpr_kind == 3 && !ice_;
-    bool late = immediate && (name == "is_complete_type" || name == "is_enumerable_type");
+    // A later invocation can see additional declarations. Nested queries
+    // must retain that dependency even when their first result was constant.
+    bool late = immediate && (name == "is_complete_type" || name == "is_enumerable_type"
+        || name == "annotations_of" || name == "annotations_of_with_type"
+        || arg->kind != ExprKind::Int || (aux && aux->kind != ExprKind::Int));
     // Access to a caller's local by reference needs a live interpreter
     // frame, even if the template argument itself is already a constant.
     if (fn_ && fn_->constexpr_kind == 3 && name == "extract" && result->kind == TypeKind::Ref
@@ -617,12 +647,15 @@ Expr* Parser::reflection_query(StringView name, Expr* arg, Expr* aux, Type* resu
     }
     Expr* value = nullptr;
     String message;
+    // Short-circuiting still checks the query's signature. Keep domain
+    // errors on the typed expression until the evaluator visits this arm.
+    bool inactive = fn_ && fn_ == meta_inactive_arm_;
     if (!late && constant_int(arg, &id) && (!aux || constant_int(aux, &other))) {
-        Override reporting(meta_failure_, immediate ? &message : nullptr);
+        Override reporting(meta_failure_, immediate || inactive ? &message : nullptr);
         value = evaluate_reflection(name, id, other, result, loc);
     }
     if (!value || !message.empty()) {
-        if (!fn_ || fn_->constexpr_kind != 3)
+        if (!inactive && (!fn_ || fn_->constexpr_kind != 3))
             fatal(loc, "a reflection query requires constant arguments or an immediate function");
         Expr* e = mk(ExprKind::Reflection, result, loc);
         e->ival = interner().intern(name);
@@ -652,6 +685,8 @@ Expr* Parser::reflection_query(StringView name, Expr* arg, Expr* aux, Type* resu
 }
 
 Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* result, SrcLoc loc) {
+    if (name == "current_function") return meta_failure(loc, "current scope does not represent a function");
+    if (name == "current_class") return meta_failure(loc, "current scope does not represent a class");
     if (name == "==" || name == "!=") return int_lit((id == access) == (name == "=="), bool_type, loc);
     if (name == "scope" || name == "designating_class" || name == "via")
         return evaluate_access_query(name, id, access, loc);
@@ -693,7 +728,6 @@ Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* res
         if (name == "identifier_of" || name == "parent_of" || name == "alignment_of" || name == "size_of"
             || name == "bit_size_of") return meta_failure(loc, "'{}' does not apply to an annotation", name);
     }
-    if (name == "data_member_spec") return meta_member_spec(m, access, loc);
     if (name == "is_data_member_spec") return int_lit(m.kind == MetaKind::DataSpec, bool_type, loc);
     if (m.kind == MetaKind::DataSpec) {
         const auto& spec = meta_member_options_[m.index];
@@ -818,6 +852,8 @@ Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* res
         }
         else if (!meta_builtin_type_name(t).empty()) ns = usize(meta_namespace_.value);
         else if (t->is_struct() && t->sd) {
+            if (t->sd->is_closure && t->sd->closure_of && t->sd->closure_of != global_init_)
+                return has ? pred(true) : reflect_entity(reflected_function(t->sd->closure_of), loc);
             if (t->sd->outer) return has ? pred(true) : reflect_entity({MetaKind::Type, t->sd->outer}, loc);
             ns = t->sd->ns;
             if (!ns && !t->sd->user_class) ns = usize(qual_std);

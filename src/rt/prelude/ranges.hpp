@@ -4119,6 +4119,107 @@ template <class V, bool C> struct __ftl_join_sent {
   template <bool OC> requires sentinel_for<S, __ranges_iterator_t<__ftl_maybe_const<OC, V>>>
   friend constexpr bool operator==(const __ftl_join_it<V, OC>& x, const __ftl_join_sent& y) { return x.__out() == y.__e; }
 };
+// This cache belongs to the view. No stored value or pointer to the
+// base range can survive copying or moving the view.
+template <class T> struct __ftl_latest_cache {
+  union { T __value; };
+  bool __has = false;
+  constexpr __ftl_latest_cache() {}
+  constexpr __ftl_latest_cache(const __ftl_latest_cache&) {}
+  constexpr __ftl_latest_cache(__ftl_latest_cache&& o) { o.reset(); }
+  constexpr __ftl_latest_cache& operator=(const __ftl_latest_cache& o) { if (&o != this) reset(); return *this; }
+  constexpr __ftl_latest_cache& operator=(__ftl_latest_cache&& o) { reset(); o.reset(); return *this; }
+  constexpr ~__ftl_latest_cache() { reset(); }
+  constexpr void reset() { if (__has) __value.~T(); __has = false; }
+};
+template <class S> struct __ftl_latest_end {
+  S __e;
+  constexpr S base() const { return __e; }
+};
+template <class V, bool Cache, bool Const> struct __ftl_input_it {
+  using B = __ftl_maybe_const<Const, V>;
+  using I = __ranges_iterator_t<B>;
+  using S = __ranges_sentinel_t<B>;
+  using E = conditional_t<Cache, __ftl_latest_end<S>, S>;
+  using R = __ranges_range_reference_t<B>;
+  using T = conditional_t<is_reference_v<R>, add_pointer_t<R>, R>;
+  using value_type = __ranges_range_value_t<B>;
+  using difference_type = __ranges_range_difference_t<B>;
+  using iterator_concept = input_iterator_tag;
+  I __i = I();
+  __ftl_latest_cache<T>* __cache = nullptr;
+  __ftl_input_it() requires (!Cache && default_initializable<I>) = default;
+  __ftl_input_it(__ftl_input_it&&) = default;
+  __ftl_input_it& operator=(__ftl_input_it&&) = default;
+  constexpr explicit __ftl_input_it(I i, __ftl_latest_cache<T>* c = nullptr) : __i(static_cast<I&&>(i)), __cache(c) {}
+  template <bool C> requires(Const && !C && !Cache && convertible_to<__ranges_iterator_t<V>, I>)
+  constexpr __ftl_input_it(__ftl_input_it<V,false,C> i) : __i(static_cast<__ranges_iterator_t<V>&&>(i.__i)) {}
+  constexpr const I& base() const& noexcept { return __i; }
+  constexpr I base() && { return static_cast<I&&>(__i); }
+  constexpr decltype(auto) operator*() const {
+    if constexpr (!Cache) return *__i;
+    else {
+      if (!__cache->__has) {
+        if constexpr (is_reference_v<R>) {
+          auto&& ref = *__i;
+          __cache->__value = std::addressof(ref);
+        } else new (std::addressof(__cache->__value)) T(*__i);
+        __cache->__has = true;
+      }
+      if constexpr (is_reference_v<R>) return *__cache->__value;
+      else return (__cache->__value);
+    }
+  }
+  constexpr __ftl_input_it& operator++() { if constexpr (Cache) __cache->reset(); ++__i; return *this; }
+  constexpr void operator++(int) { ++*this; }
+  static constexpr const S& __last(const E& e) { if constexpr (Cache) return e.__e; else return e; }
+  friend constexpr bool operator==(const __ftl_input_it& i, const E& e) { return i.__i == __last(e); }
+  friend constexpr difference_type operator-(const E& e, const __ftl_input_it& i) requires sized_sentinel_for<S,I> { return __last(e) - i.__i; }
+  friend constexpr difference_type operator-(const __ftl_input_it& i, const E& e) requires sized_sentinel_for<S,I> { return i.__i - __last(e); }
+  friend constexpr decltype(auto) iter_move(const __ftl_input_it& i) noexcept(noexcept(__ranges_iter_move(declval<const I&>()))) { return __ranges_iter_move(i.__i); }
+  friend constexpr void iter_swap(const __ftl_input_it& x, const __ftl_input_it& y) noexcept(__ftl_iswap_nx<I,I>()) requires indirectly_swappable<I> { __ranges_iter_swap(x.__i, y.__i); }
+};
+template <class V> requires __ftl_view_param<V> && __ranges_input_range<V>
+struct __ranges_as_input_view : __ranges_view_interface<__ranges_as_input_view<V>> {
+  V __v = V();
+  __ranges_as_input_view() requires default_initializable<V> = default;
+  constexpr explicit __ranges_as_input_view(V v) : __v(static_cast<V&&>(v)) {}
+  __FTL_VIEW_BASE(__v)
+  __FTL_VIEW_SIZE(__v)
+  constexpr auto begin() requires (!__ftl_simple_view<V>) { return __ftl_input_it<V,false,false>(std::begin(__v)); }
+  constexpr auto begin() const requires __ranges_range<const V> { return __ftl_input_it<V,false,true>(std::begin(__v)); }
+  constexpr auto end() requires (!__ftl_simple_view<V>) { return std::end(__v); }
+  constexpr auto end() const requires __ranges_range<const V> { return std::end(__v); }
+};
+template <class R> explicit __ranges_as_input_view(R&&) -> __ranges_as_input_view<__ftl_all_t<R>>;
+template <class V> inline constexpr bool __ranges_enable_borrowed_range<__ranges_as_input_view<V>> = __ranges_enable_borrowed_range<V>;
+template <class V> requires __ftl_view_param<V> && __ranges_input_range<V>
+struct __ranges_cache_latest_view : __ranges_view_interface<__ranges_cache_latest_view<V>> {
+  using I = __ftl_input_it<V,true,false>;
+  V __v = V();
+  __ftl_latest_cache<typename I::T> __cache;
+  __ranges_cache_latest_view() requires default_initializable<V> = default;
+  constexpr explicit __ranges_cache_latest_view(V v) : __v(static_cast<V&&>(v)) {}
+  __FTL_VIEW_BASE(__v)
+  __FTL_VIEW_SIZE(__v)
+  constexpr auto begin() { return I(std::begin(__v), &__cache); }
+  constexpr auto end() { return __ftl_latest_end<__ranges_sentinel_t<V>>{std::end(__v)}; }
+};
+template <class R> explicit __ranges_cache_latest_view(R&&) -> __ranges_cache_latest_view<__ftl_all_t<R>>;
+template <bool Cache> struct __ftl_input_ad {
+  using __ftl_ad = void;
+  using __ftl_named = void;
+  template <class R> requires __ranges_viewable_range<R> && __ranges_input_range<R>
+  constexpr auto operator()(R&& r) const {
+    if constexpr (Cache) return __ranges_cache_latest_view<__ftl_all_t<R>>(__views_all(static_cast<R&&>(r)));
+    else if constexpr (!__ranges_common_range<R> && !__ranges_forward_range<R>) return __views_all(static_cast<R&&>(r));
+    else return __ranges_as_input_view<__ftl_all_t<R>>(__views_all(static_cast<R&&>(r)));
+  }
+};
+template <class R, bool C> requires __ranges_viewable_range<R> && __ranges_input_range<R>
+constexpr auto operator|(R&& r, __ftl_input_ad<C> a) { return a(static_cast<R&&>(r)); }
+inline constexpr __ftl_input_ad<false> __views_as_input{};
+inline constexpr __ftl_input_ad<true> __views_cache_latest{};
 template <class V> requires __ranges_input_range<V> && __ranges_view<V> && __ranges_input_range<__ranges_range_reference_t<V>>
 struct __ranges_join_view : __ranges_view_interface<__ranges_join_view<V>> {
   using IR = __ranges_range_reference_t<V>;

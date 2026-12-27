@@ -166,10 +166,37 @@ Stmt* Parser::omp_dispatch_statement(StringView op) {
             fatal(t.loc(), "expected a pointer or array in OpenMP dispatch is_device_ptr");
         site.pointers.push_back(v);
     }
-    usize k = pos_;
+    if (starts_decl()) fatal(loc, "a declaration cannot be an OpenMP dispatch statement");
+    usize k = pos_, call = pos_;
+    bool assigned = false;
     while (k < toks_.size() && toks_[k].kind != Tok::Semi) {
-        if (toks_[k].kind == Tok::Eof) fatal(loc,"missing OpenMP dispatch statement");
-        k = opens(toks_[k].kind) ? closer(k)+1 : k+1;
+        Tok t = toks_[k].kind;
+        if (t == Tok::Eof) fatal(loc,"missing OpenMP dispatch statement");
+        if (t == Tok::Assign && !assigned) {
+            assigned = true;
+            call = k+1;
+        } else if (t == Tok::Comma || t == Tok::Assign || (t >= Tok::PlusEq && t <= Tok::ShrEq))
+            fatal(loc, "expected a call or assignment of a call in OpenMP dispatch");
+        if (t == Tok::Lt && k > call && toks_[k-1].kind == Tok::Ident)
+            if (usize n = angle_end(k+1)) { k = n; continue; }
+        k = opens(t) ? closer(k)+1 : k+1;
+    }
+    // An expression ending in a call is not necessarily a call. Permit
+    // postfix object designators, qualified names and explicit template ids.
+    for (usize j = call; j < k;) {
+        Tok t = toks_[j].kind;
+        if (t == Tok::Lt && j > call && toks_[j-1].kind == Tok::Ident)
+            if (usize n = angle_end(j+1)) { j = n; continue; }
+        if (opens(t)) {
+            usize next = closer(j)+1;
+            if (next == k && (t != Tok::LParen || j == call))
+                fatal(loc,"expected a target call in OpenMP dispatch");
+            j = next;
+            continue;
+        }
+        if ((t >= Tok::Plus && t <= Tok::ShrEq) || t == Tok::Question || t == Tok::Colon)
+            fatal(loc, "expected a target call in OpenMP dispatch");
+        ++j;
     }
     site.end = k;
     Override active(omp_dispatch_,&site);

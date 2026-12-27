@@ -1,15 +1,6 @@
 // MIT License, see LICENSE
 // Included by sema_reflection.cpp inside the parser namespace.
 
-i64 Parser::meta_annotation_constant(i64 item, SrcLoc loc) {
-    if (item > 0 && u64(item) <= meta_entities_.size()) {
-        const auto& m = meta_entities_[usize(item - 1)];
-        if (m.kind == MetaKind::Annotation) return m.value;
-        if (m.kind == MetaKind::Value || m.kind == MetaKind::Object) return item;
-    }
-    fatal(loc, "expected a reflection of a constant or annotation");
-}
-
 Expr* Parser::meta_make_annotation(i64 constant, SrcLoc loc) {
     Type* t = meta_entities_[usize(constant - 1)].owner;
     return reflect_entity({MetaKind::Annotation, t, ++next_annotation_, nullptr, constant}, loc);
@@ -68,6 +59,14 @@ void Parser::meta_declaration_annotations(MetaEntity subject, usize at) {
     if (sites.empty()) return;
     i64 id = reflect_entity(subject, toks_[at].loc())->ival;
     const void* owner = subject.owner;
+    if (subject.kind == MetaKind::Type && subject.index) {
+        if (auto it = meta_alias_owners_.find(subject.index); it != meta_alias_owners_.end())
+            owner = it->second;
+        else if (auto it = meta_local_aliases_.find(subject.index); it != meta_local_aliases_.end())
+            owner = it->second;
+    }
+    if (subject.kind == MetaKind::Variable && meta_specialization_args_.contains(subject.variable))
+        owner = subject.variable;
     if (subject.function && (subject.kind != MetaKind::Function || subject.function->tmpl_inst))
         owner = subject.function;
     for (u32 site : sites) {
@@ -85,9 +84,12 @@ void Parser::meta_declaration_annotations(MetaEntity subject, usize at) {
             pos_ = start;
             do {
                 expect(Tok::Assign);
-                Expr* e = conditional();
-                i64 value = const_int(reflect_constant_expr(e, e->loc));
-                values.push_back(meta_make_annotation(value, e->loc));
+                Vec<Expr*> expressions;
+                if (!expand_pack(expressions)) expressions.push_back(conditional());
+                for (Expr* e : expressions) {
+                    i64 value = const_int(reflect_constant_expr(e, e->loc));
+                    values.push_back(meta_make_annotation(value, e->loc));
+                }
             } while (accept(Tok::Comma) && !is(Tok::Eof));
             if (!is(Tok::Eof)) fatal(peek().loc(), "invalid annotation");
             restore(saved);

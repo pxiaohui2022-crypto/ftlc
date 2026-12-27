@@ -34,16 +34,18 @@ Type* Parser::promotion_type(Type* element, i64 count) {
     return t;
 }
 
-Expr* Parser::reflection_promotion_call(StringView name, bool outer, SrcLoc loc) {
+Expr* Parser::reflection_promotion_call(StringView name, bool outer, SrcLoc loc, Expr* arg, usize mark) {
     bool object = outer && name == "define_static_object";
     bool string = outer && name == "define_static_string";
     bool array = outer && name == "define_static_array";
     if (!array && !object && !string && name != "reflect_constant_array" && name != "reflect_constant_string")
         return nullptr;
-    expect(Tok::LParen);
-    usize mark = temps_.size();
-    Expr* arg = assignment();
-    expect(Tok::RParen);
+    if (!arg) {
+        expect(Tok::LParen);
+        mark = temps_.size();
+        arg = assignment();
+        expect(Tok::RParen);
+    }
     if (array) return reflection_static_array(arg, loc, mark);
     return promote_value(arg, object, string, string || name == "reflect_constant_string", loc, nullptr, mark);
 }

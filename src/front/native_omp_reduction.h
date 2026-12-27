@@ -43,7 +43,7 @@ template<class T,class R> struct __ftl_omp_red_value {
 template<class R,class T> static void __ftl_omp_red_construct(T& dst,T& src) {
     if constexpr (std::is_array_v<T>) {
         for(unsigned long j=0;j<sizeof(T)/sizeof(dst[0]);++j) __ftl_omp_red_construct<R>(dst[j],src[j]);
-    } else ::new((void*)&dst) T(R::__ftl_init(src));
+    } else ::new((void*)__ftl_omp_address(dst)) T(R::__ftl_init(src));
 }
 template<class T> static void __ftl_omp_red_destroy(T& a) {
     if constexpr (std::is_array_v<T>) {
@@ -187,7 +187,7 @@ struct OmpRedItem {
     };
     Vec<Dimension> dims;
     Vec<usize> c_policies;
-    bool section = false, custom = false;
+    bool section = false, custom = false, task = false;
     String id, allocator, alignment;
     String policy() const { return "__ftl_omp_red" + id; }
     String lo() const { return "__ftl_omp_lo_red" + id; }
@@ -375,7 +375,8 @@ template<class Emit> struct OmpReductions {
             if (d.length.size()==1 && d.length[0].kind==Tok::IntLit && d.length[0].ival==0)
                 fatal(loc,"zero-length OpenMP reduction section");
             for (auto part:{&d.lower,&d.length})
-                if (part->size()==2 && (*part)[0].kind==Tok::Minus && (*part)[1].kind==Tok::IntLit)
+                if (!(r.task && r.dims.empty() && d.single) && part->size()==2
+                    && (*part)[0].kind==Tok::Minus && (*part)[1].kind==Tok::IntLit)
                     fatal(loc,"negative OpenMP reduction section bound");
             r.dims.push_back(std::move(d));
         }
@@ -385,15 +386,21 @@ template<class Emit> struct OmpReductions {
         String shape="__ftl_omp_shape"+r.id;
         emit("__ftl_omp_red_bounds "+shape+"{0,1};");
         String base="__ftl_omp_array"+r.id;
-        emit("using "+base+" = std::remove_reference_t<decltype("); out.push_back(v.var); emit(")>;");
+        emit("typedef __typeof__("); out.push_back(v.var); emit(") "+base+";");
         String fixed="1", tail=v.outside;
         for (usize k=0;k<r.dims.size();++k) {
             const auto& d=r.dims[k];
             String stem=shape+"_"+std::to_string(k), ext=stem+"ext", low=stem+"lo", len=stem+"len";
-            emit("constexpr unsigned long "+ext+" = std::extent_v<"
-                 +(k ? v.type+","+std::to_string(k-1) : base)+">;");
-            if (k || (!d.single && d.length.empty()))
-                emit("static_assert("+ext+" > 0,\"unknown OpenMP array extent\");");
+            bool dynamic=r.task && k;
+            if (dynamic) {
+                emit("static_assert(!std::is_pointer_v<__typeof__("+tail+")>,\"unknown OpenMP array extent\");");
+                emit("const unsigned long "+ext+"=sizeof("+tail+")/sizeof("+tail+"[0]);");
+            } else {
+                emit("constexpr unsigned long "+ext+" = std::extent_v<"
+                     +(k ? v.type+","+std::to_string(k-1) : base)+">;");
+                if (k || (!d.single && d.length.empty()))
+                    emit("static_assert("+ext+" > 0,\"unknown OpenMP array extent\");");
+            }
             auto constant = [](const Vec<Token>& tokens) {
                 return tokens.empty() || (tokens.size()==1 && tokens[0].kind==Tok::IntLit);
             };
@@ -402,12 +409,13 @@ template<class Emit> struct OmpReductions {
                 if (tokens.empty()) emit(fallback); else copy(tokens);
                 emit(");static_assert(std::is_integral_v<decltype("+name+")> || std::is_enum_v<decltype("+name+
                      ")>,\"expected integral OpenMP array bound\");");
-                if (!literal) emit("if ("+name+"<0) __builtin_trap();");
+                if (!literal && !(r.task && !k && d.single && name==low))
+                    emit("if ("+name+"<0) __builtin_trap();");
             };
-            bool known_lo=constant(d.lower),known_n=d.single || (d.length.empty()?known_lo:constant(d.length));
+            bool known_lo=constant(d.lower),known_n=d.single || (d.length.empty()?known_lo && !dynamic:constant(d.length));
             bound(low,d.lower,"0",known_lo);
             bound(len,d.length,d.single?"1":ext+"-"+low,known_n);
-            if (known_lo && known_n) {
+            if (known_lo && known_n && !dynamic) {
                 emit("static_assert(!"+ext+" || ("+low+"<"+ext+" && "+len+"<="+ext+"-"+low+
                      "),\"OpenMP reduction section out of bounds\");");
                 if (k && !fixed.empty())
@@ -429,9 +437,10 @@ template<class Emit> struct OmpReductions {
         String elem="__ftl_omp_element"+r.id;
         if (r.section) {
             emit("auto* "+v.outside+" = "); out.push_back(v.var); emit(";");
-            emit("using "+v.type+" = std::remove_reference_t<decltype("+v.outside+"[0])>;");
+            emit("typedef __typeof__("+v.outside+"[0]) "+v.type+";");
         }
-        emit("using "+elem+" = std::remove_all_extents_t<"+v.type+">;");
+        if (r.task) c_leaf(v.type,elem);
+        else emit("using "+elem+" = std::remove_all_extents_t<"+v.type+">;");
         if (r.section) bounds(v,elem);
         usize sep=v.op.rfind("::");
         String ns=sep==String::npos?"":v.op.substr(0,sep+2);

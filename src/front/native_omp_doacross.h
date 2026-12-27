@@ -9,6 +9,8 @@ template<class Emit> static void omp_doacross_runtime(Emit& emit, bool c) {
     };
     function("void GOMP_doacross_ull_post(__ftl_omp_u64*)");
     function("void GOMP_doacross_ull_wait(__ftl_omp_u64,...)");
+    function(String(c ? "_Bool" : "bool")+" GOMP_loop_ull_doacross_start(unsigned,__ftl_omp_u64*,"
+             "long,__ftl_omp_u64,__ftl_omp_u64*,__ftl_omp_u64*,unsigned long*,void**)");
     for (String name : {String("static"), String("dynamic"), String("guided"), String("runtime")})
         function(String(c ? "_Bool" : "bool") + " GOMP_loop_ull_doacross_" + name
                  + "_start(unsigned,__ftl_omp_u64*," + (name == "runtime" ? "" : "__ftl_omp_u64,")
@@ -69,6 +71,9 @@ template<class Emit> struct OmpDoacross {
     static String coord(usize k) { return "__ftl_coord" + std::to_string(k); }
     static String dest(usize k) { return "__ftl_dest" + std::to_string(k); }
     void open() {
+        open(false,[] {});
+    }
+    template<class Bind> void open(bool task,Bind bind) {
         // No workshare is needed for an empty nest. In particular, a
         // zero trailing extent is not a valid radix for a wait address.
         emit("if (__ftl_n");
@@ -76,10 +81,18 @@ template<class Emit> struct OmpDoacross {
         emit(") { __ftl_omp_u64 __ftl_counts[] = { __ftl_n");
         for (usize k = p.collapsed(); k < p.doacross; ++k) emit("," + p.dims[k].count);
         String chunk = !p.chunk.empty() ? "__ftl_chunk" : schedule() == "static" ? "0" : "1";
-        emit("}; __ftl_omp_u64 __ftl_b, __ftl_e; if (GOMP_loop_ull_doacross_" + schedule() + "_start("
+        emit("}; __ftl_omp_u64 __ftl_b, __ftl_e;");
+        if (task) {
+            unsigned sched=schedule()=="runtime" ? 0 : schedule()=="static" ? 1 : schedule()=="dynamic" ? 2 : 3;
+            emit("int __ftl_has_chunk=GOMP_loop_ull_doacross_start("+std::to_string(rank())+",__ftl_counts,"
+                 +std::to_string(sched | (1u<<31))+"L,"+(sched ? chunk : "0")+","
+                 "&__ftl_b,&__ftl_e,__ftl_work_group,0);");
+            bind();
+            emit("if (__ftl_has_chunk) do {");
+        } else emit("if (GOMP_loop_ull_doacross_" + schedule() + "_start("
              + std::to_string(rank()) + ", __ftl_counts," + (schedule() == "runtime" ? String() : chunk + ",")
-             + "&__ftl_b,&__ftl_e)) do {"
-               "for (__ftl_omp_u64 __ftl_i=__ftl_b; __ftl_i<__ftl_e; ++__ftl_i) {"
+             + "&__ftl_b,&__ftl_e)) do {");
+        emit("for (__ftl_omp_u64 __ftl_i=__ftl_b; __ftl_i<__ftl_e; ++__ftl_i) {"
                "__ftl_omp_u64 __ftl_pos=__ftl_i;");
         for (usize k = p.collapsed(); k--;) {
             const auto& d = p.dims[k];
@@ -98,10 +111,14 @@ template<class Emit> struct OmpDoacross {
     void last() {
         for (usize k = p.collapsed(); k < p.doacross; ++k) emit("&& " + coord(k) + " == " + p.dims[k].count + "-1");
     }
-    void close() {
+    void close(bool task=false) {
         for (usize k = 0; k < p.braces; ++k) p.take(Tok::RBrace);
         for (usize k = 0; k < rank(); ++k) emit("}");
         emit("} while (GOMP_loop_ull_" + schedule() + "_next(&__ftl_b,&__ftl_e)); GOMP_loop_end_nowait(); }");
+        // An empty nest still needs the registration paired with the
+        // unconditional workshare reduction finalization.
+        if (task) emit("else { GOMP_loop_start(0,1,1,2147483649L,0,0,0,__ftl_work_group,0);"
+                       "GOMP_loop_end_nowait(); }");
     }
     void current() {
         emit("__ftl_omp_u64 __ftl_here[] = {__ftl_i");

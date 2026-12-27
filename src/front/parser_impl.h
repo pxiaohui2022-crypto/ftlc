@@ -22,6 +22,8 @@ constexpr i64 ref_nttp_const = 2;
 constexpr i64 fn_nttp_ptr = 2;
 constexpr i64 fn_nttp_ref = 3;
 constexpr i64 fn_nttp_throws = 4;
+// Marks a block-scope linkage declaration, not the entity it redeclares.
+constexpr i64 block_extern_mark = 8;
 constexpr i64 value_param_base = -0x7A3C96E1;
 constexpr i64 dependent_value_mark = value_param_base - 0x10000;
 constexpr i64 value_param(usize i) { return value_param_base - i64(i); }
@@ -790,6 +792,7 @@ class Parser {
         Vec<u32> own;
         Vec<Type*> classes;
         bool lib_class = false;
+        bool meta_class = false;
         bool global_user = false;
         bool unnamed = false;
         u32 epoch = UINT32_MAX;
@@ -1579,9 +1582,18 @@ class Parser {
         Var* typeinfo;
         Var* name = nullptr;
         Func* key = nullptr;
+        Vec<Pair<u32, u32>> secondary; // Subobject offset and address point in _ZTV.
+        bool suppressed = false;
+        bool required = false;
     };
     UnorderedMap<const StructDef*, NativeVTable> native_vtables_;
     UnorderedMap<Func*, Func*> native_deleting_;
+    struct NativeThunk {
+        Func* target;
+        Func* wrapper;
+        u32 adjustment;
+    };
+    Vec<NativeThunk> native_thunks_;
     UnorderedSet<Func*> native_virtual_indirect_;
     usize native_virtual_slot(Func* f);
     Expr* native_virtual_delete(Type* cls, Expr* self, SrcLoc loc);
@@ -1592,6 +1604,7 @@ class Parser {
     void collect_cid_offsets(Type* cls, u32 base, Vec<u32>& out);
     Func* final_overrider(Type* c, Func* f);
     static bool overrides(Func* m, Func* v);
+    static bool overrides_virtual(Func* m, const StructDef* cls);
     void assign_sub_ids(Type* c);
     i32 word_class_id(Type* cls, u32 word);
     void class_views(Type* c, Type* t, Vec<Pair<i32, u32>>& out);
@@ -3440,6 +3453,7 @@ class Parser {
     void lambda_param_scope(Type* fty, const Vec<Var*>& params);
     void lambda_specifiers(bool* nx, bool* mut, u8* flags, bool* strict, Type* fty, const Vec<Var*>& params);
     Expr* generic_lambda(LambdaCtx* L, Vec<Pair<u32, Var*>>& init_vars, SrcLoc loc, TemplateDef* td = nullptr);
+    void check_lambda_splice_bounds(usize body, usize end);
     usize lambda_auto_params(usize open, Vec<usize>& autos);
     Func* instantiate_generic_lambda(
         Type* cls, Vec<Expr*>& args, SrcLoc loc, const Vec<TArg>* given = nullptr, Expr* obj = nullptr,
@@ -3864,7 +3878,9 @@ class Parser {
     void skip_requires_clause();
     usize requires_clause_end(usize at);
 
+    struct MetaPoint;
 #define FTL_SAVED_STATE(X)                                                                                             \
+    X(const MetaPoint*, meta_point, meta_point_)                                                                       \
     X(usize, pos, pos_) X(Func*, fn, fn_) X(Type*, cur_class, cur_class_) X(Var*, this_var, this_var_)                 \
     X(Var*, ret_slot, ret_slot_) X(usize, split_pos, split_pos_) X(Type*, body_class, body_class_) X(u32, floor, floor_) \
     X(u32, ns, cur_ns_) X(int, class_body_depth, class_body_depth_) X(u32, class_inst_depth, class_inst_depth_)        \
@@ -4001,6 +4017,10 @@ class Parser {
         return false;
     }
     bool module_exposure_body() const;
+    bool imported_instantiation() const;
+    bool module_alias_type_ = false;
+    UnorderedSet<const StructDef*> imported_local_types_;
+    void check_imported_type(const Type* type, const Token& token) const;
     UnorderedSet<const Var*> module_local_vars_;
     UnorderedSet<u64> module_class_aliases_;
     void note_module_alias(u32 name, const Type* t) {
@@ -4703,9 +4723,15 @@ class Parser {
     UnorderedMap<Var*,Expr*> omp_const_arrays_;
     void omp_allocate(Stmt* block, bool directive);
     UnorderedSet<Var*> omp_declare_target_;
-    UnorderedSet<Var*> omp_target_link_;
+    enum class TargetStorage { Implicit, Enter, Link, Local };
+    UnorderedMap<Var*,TargetStorage> omp_target_storage_;
+    struct TargetDecl {
+        TargetStorage storage = TargetStorage::Implicit;
+        bool procedure = false, bound = false;
+    };
+    TargetDecl* omp_attached_target_ = nullptr;
     Vec<Pair<u32, StructDef*>> omp_target_regions_;
-    void omp_target_variable(Var* v, bool link, SrcLoc loc);
+    void omp_target_variable(Var* v, TargetStorage storage, SrcLoc loc);
     bool omp_target_declaration(StructDef* owner = nullptr);
     UnorderedMap<Expr*, Type*> vla_exprs_;
     Type* vla_type_of(Expr* e);
@@ -5649,6 +5675,7 @@ class Parser {
     Vec<Expr*> noproto_fit(Func* callee, const Vec<Type*>& ps, const Vec<Expr*>& args, Func* in, SrcLoc loc,
                            Expr** side_out = nullptr);
     void skip_to_class_body(const TemplateDef* td = nullptr);
+    void check_implicit_type_name(usize k);
     Type* array_suffix(Type* base) { return is(Tok::LBrack) ? array_suffix_slow(base) : base; }
     [[gnu::noinline]] bool auto_paren_array() const;
     [[gnu::noinline]] Type* array_suffix_slow(Type* base);
@@ -5712,6 +5739,14 @@ class Parser {
     struct MetaBitField { Type* type; u64 bit; u32 width; u8 access; SrcLoc loc{}; };
     Vec<MetaBitField> meta_unnamed_;
     struct MetaContext { AccessClasses classes; i64 scope = 0, designator = 0; };
+    struct MetaPoint {
+        Func *active, *fn;
+        Type *cls, *body, *fr;
+        u32 ns;
+        bool implicit = false;
+    };
+    const MetaPoint* meta_point_ = nullptr;
+    MetaPoint reflection_point();
     Func* reflection_outer_fn_ = nullptr;
     Expr* reflection_access(Expr* e);
     Expr* make_access_context(SrcLoc loc);
@@ -5726,7 +5761,7 @@ class Parser {
     MetaEntity reflected_function(Func* f);
     Expr* reflect_named_entity(const Entry* entry, usize last, SrcLoc loc);
     Expr* reflect_qualified_entity(Type* t, usize k, SrcLoc loc);
-    Expr* reflect_class_entity(Type* owner, u32 name, SrcLoc loc);
+    Expr* reflect_class_entity(Type* owner, u32 name, SrcLoc loc, Type* naming = nullptr);
     Expr* entity_splice(const MetaEntity& m, Expr* object, SrcLoc loc);
     Type* entity_result(StringView name) const;
     Expr* entity_query(StringView name, MetaEntity m, i64 access, SrcLoc loc);
@@ -5748,6 +5783,8 @@ class Parser {
     UnorderedMap<u32, Func*> meta_query_functions_;
     UnorderedMap<u32, TemplateDef*> meta_query_templates_;
     String* meta_failure_ = nullptr;
+    Func* meta_inactive_arm_ = nullptr;
+    int meta_condition(const Expr* e) const;
     Expr* meta_failure(SrcLoc loc, StringView reason, StringView query = {});
     StringView meta_builtin_type_name(Type* t) const;
     Expr* meta_string_literal(SrcLoc loc);
@@ -5779,6 +5816,7 @@ class Parser {
         u32 name = 0, alignment = 0;
         i64 width = -1;
         bool no_unique = false;
+        bool bad_name = false, bad_alignment = false, bad_width = false;
         Vec<i64> annotations;
     };
     Vec<MetaMemberOptions> meta_member_options_;
@@ -5788,13 +5826,11 @@ class Parser {
     Expr* meta_options_init(Expr* init, Expr* base = nullptr);
     Expr* meta_options_update(Expr* base);
     Expr* meta_generation_call(StringView name, Expr* arg, SrcLoc loc);
-    Expr* meta_member_spec(MetaEntity type, i64 opts, SrcLoc loc);
     i64 meta_define_aggregate(i64 id, const Vec<i64>& specs, SrcLoc loc);
     UnorderedMap<i64, Vec<Expr*>> meta_annotations_;
     UnorderedMap<u32, Vec<Pair<const void*, Vec<Expr*>>>> meta_annotation_sites_;
     UnorderedMap<Var*, Pair<usize, usize>> meta_parameter_sites_;
     usize next_annotation_ = 0;
-    i64 meta_annotation_constant(i64 item, SrcLoc loc);
     Expr* meta_make_annotation(i64 constant, SrcLoc loc);
     void meta_declaration_annotations(MetaEntity subject, usize at);
     void meta_named_annotations(MetaEntity subject, u32 name, usize from, usize to);
@@ -5834,7 +5870,7 @@ class Parser {
     Expr* reflect_constant_expr(Expr* e, SrcLoc loc);
     Expr* defer_reflection(StringView op, Expr* arg, SrcLoc loc);
     Expr* reflect_constant_object(Var* v, SrcLoc loc);
-    Expr* reflection_promotion_call(StringView name, bool outer, SrcLoc loc);
+    Expr* reflection_promotion_call(StringView name, bool outer, SrcLoc loc, Expr* arg = nullptr, usize mark = SIZE_MAX);
     Expr* promote_value(Expr* arg, bool object, bool string, bool text, SrcLoc loc, Type** element = nullptr,
                         usize temp_mark = SIZE_MAX);
     Expr* reflection_static_array(Expr* arg, SrcLoc loc, usize temp_mark);
@@ -5974,8 +6010,8 @@ class Parser {
     static bool float_literal(const Expr* e, f64* v);
     bool const_eval_data(Expr* e, Type* t, Vec<u8>& out, Vec<Var::Reloc>* relocs_out = nullptr, UnionImage* active = nullptr);
     bool image_relocs(ConstEval& ev, u32 b, Type* t, Var* self, const Vec<u32>& ptrs, Vec<u8>& out,
-                      Vec<Var::Reloc>& relocs);
-    bool const_eval_into(Var* v, Expr* init, Vec<u8>& out, Vec<Var::Reloc>* relocs_out = nullptr);
+                      Vec<Var::Reloc>& relocs, bool required = false);
+    bool const_eval_into(Var* v, Expr* init, Vec<u8>& out, Vec<Var::Reloc>* relocs_out = nullptr, bool required = false);
     bool const_copy_into(Var* g, Expr* init, Expr* c);
     struct ConstexprDyn {
         Expr* init;
@@ -5990,6 +6026,7 @@ class Parser {
     static constexpr u32 null_only_offset = 1u << 31;
     static constexpr u32 union_offset = 1u << 30;
     static constexpr u32 fn_offset = 1u << 29;
+    static constexpr u32 inline_string_offset = null_only_offset | fn_offset;
     bool pointer_offsets(Type* t, u32 base, Vec<u32>& out, const UnionImage* active = nullptr);
     bool plain_data(Type* t);
     void parse_lazy_for_eval(Func* f);

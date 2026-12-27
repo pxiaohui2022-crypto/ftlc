@@ -133,7 +133,7 @@ template<class Emit> struct OmpSimdClauses {
     // The SIMD constituent of a combined construct is encountered by each
     // implicit task. It can see worker-private variables and team state.
     void worker_condition() {
-        loop.coalesce_partial = loop.transforms.size() == 1 && loop.transforms[0].unroll
+        loop.coalesce_partial = !loop.reversed && loop.transforms.size() == 1 && loop.transforms[0].unroll
             && loop.transforms[0].hint > 1 && loop.dims.size() == 1 && !loop.lastprivate
             && !loop.cyclic() && steps.empty() && safe.empty() && length.empty() && enabled() && !dynamic();
         if (!condition.empty()) {
@@ -189,11 +189,12 @@ template<class Emit> struct OmpSimdClauses {
         return condition.empty() || dynamic() || condition[0].kind == Tok::KwTrue
             || (condition[0].kind == Tok::IntLit && condition[0].ival);
     }
-    void snapshot(const String& type, const String& outside) {
+    void snapshot(const String& type, const String& outside, bool teams = false) {
         if (!lex_options.cxx) loop.emit(omp_c_integral("*" + outside, true));
         else loop.emit("static_assert(std::is_integral_v<" + type + "> || std::is_pointer_v<" + type
                        + ">, \"expected pointer or integer in OpenMP linear clause\");");
-        loop.emit((lex_options.cxx ? "const auto " : "__auto_type ") + outside + "_base = *" + outside + ";");
+        loop.emit((lex_options.cxx ? "const auto " : "__auto_type ") + outside + "_base = "
+                  + (teams ? outside + "_team" : "*" + outside) + ";");
     }
     // Use the global ordinal including the task or schedule chunk offset.
     // Compute modulo 2^64 before converting to signed for negative pointer steps.

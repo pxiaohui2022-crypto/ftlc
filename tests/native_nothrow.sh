@@ -83,7 +83,30 @@ int main(int n,char**) {
     return sum;
 }
 EOF
-    reject 'may escape OpenMP worker'
+    case "$predicate" in
+        *external*|'extern "C" '*)
+            "$c" -std=c++26 -fnative-cxx -fopenmp -O3 -c bad.cpp -o worker.o
+            nm -u worker.o | grep -q '__gxx_personality_v0'
+            cat >callee.cpp <<'EOF'
+#include <cstdlib>
+#include <exception>
+struct Guard {
+    Guard(){std::set_terminate([]{std::_Exit(86);});}
+} guard;
+int external(int){throw 42;}
+extern "C" int callee(int){throw 42;}
+extern "C" void GOMP_parallel(void (*fn)(void*),void* data,unsigned,unsigned){
+    try {fn(data);} catch (...) {std::_Exit(85);}
+    std::_Exit(84);
+}
+EOF
+            "${CXX:-g++}" -fopenmp callee.cpp worker.o -o edge
+            rc=0
+            ./edge || rc=$?
+            test "$rc" = 86
+            ;;
+        *) reject 'may escape OpenMP worker' ;;
+    esac
 done
 cat >bad.cpp <<'EOF'
 struct Base { virtual int size() const { return 3; } };

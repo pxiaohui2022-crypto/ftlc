@@ -730,6 +730,25 @@ struct NativeModules {
         auto declarations = [&](auto&& self, usize i, usize end, bool exported, bool top, bool unnamed) -> void {
             while (i < end && tok(i) != Tok::Eof) {
                 usize start = i;
+                // Preserve declaration-associated directives in the same
+                // fragment as their declaration. Their own parentheses are
+                // not a function declarator and may precede 'export'.
+                auto omp_prefix = [&](usize& k) {
+                    while (k < end) {
+                        StringView name = word(k);
+                        StringView done;
+                        if (name == "__ftl.omp.variant") done = "__ftl.omp.variant.done";
+                        else if (name == "__ftl.omp.declare.simd") done = "__ftl.omp.declare.end";
+                        else if (name == "__ftl.omp.target.associated" || name == "__ftl.omp.target.function")
+                            done = "__ftl.omp.target.done";
+                        else break;
+                        while (k < end && word(k) != done) ++k;
+                        if (k == end) fatal(ts[start].loc(), "incomplete OpenMP declaration in module");
+                        ++k;
+                    }
+                };
+                omp_prefix(i);
+                usize before_export = i;
                 // Retained pragmas have no terminating semicolon. Do not
                 // consume the following import as part of a declaration.
                 if (word(i) == "_Pragma" && tok(i+1) == Tok::LParen && tok(i+2) == Tok::StrLit && tok(i+3) == Tok::RParen) {
@@ -745,6 +764,12 @@ struct NativeModules {
                 }
                 bool exp = word(i) == "export";
                 if (exp) ++i;
+                usize after_export = i;
+                omp_prefix(i);
+                bool annotated = before_export != start || after_export != i;
+                if (annotated && (i == end || tok(i) == Tok::Eof || tok(i) == Tok::LBrace
+                        || word(i) == "module" || word(i) == "import" || tok(i) == Tok::KwNamespace))
+                    fatal(ts[start].loc(), "expected a declaration after OpenMP directive");
                 bool decl = word(i) == "module";
                 // Module control-line keywords must already be present
                 // before macro expansion. An import's operand may expand.
@@ -905,6 +930,10 @@ struct NativeModules {
                 if (block) continue;
                 if (opt.header_unit && body && !keep && !tu_local)
                     fatal(ts[begin].loc(), "non-inline function definition in a header unit is unsupported");
+                if (annotated) {
+                    out.insert(out.end(), ts.begin()+start, ts.begin()+before_export);
+                    out.insert(out.end(), ts.begin()+after_export, ts.begin()+begin);
+                }
                 out.insert(out.end(), ts.begin()+begin, ts.begin()+i);
                 if (!owner.empty() && !visible) note_unexported(ts, begin, i);
                 if (exp) explicit_exports.insert(u64(ts[begin].line) << 32 | ts[begin].col);
@@ -920,6 +949,10 @@ struct NativeModules {
                     fragments.push_back({visible, global, tu_local, definition, {}});
                 String& dest = fragments.back().text;
                 dest += prefix;
+                if (annotated) {
+                    append(dest, start, before_export);
+                    append(dest, after_export, begin);
+                }
                 if (body && !keep) {
                     append(dest, begin, body);
                     dest += "; ";

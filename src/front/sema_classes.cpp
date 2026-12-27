@@ -2123,11 +2123,17 @@ Type* Parser::class_body(Type* st, u32 name) {
             fatal(peek().loc(), "base class '{}' is {}", Types::display(b),
                   b->is_class() ? "incomplete" : "not a class");
     };
-    auto pack_bases = [&](usize n0, BaseFlags f) {
+    auto pack_bases = [&](usize n0, BaseFlags f, usize base_at) {
         for (usize i = n0; i < bases.size(); ++i)
             if (!bases[i]->is_owning() || sd->lib_base) need_class(bases[i]);
             else sd->lib_base = bases[i], bases.erase(bases.begin() + (i--));
         flags.resize(bases.size(), f);
+        if (lex_options.reflection && !in_runtime() && n0 < bases.size()) {
+            meta_type_sites_[st].bases.resize(bases.size(), toks_[base_at].loc());
+            if (!lx_.annotation_tokens.empty())
+                for (usize i = n0; i < bases.size(); ++i)
+                    meta_declaration_annotations({MetaKind::Base, st, i}, base_at);
+        }
     };
     if (accept(Tok::Colon)) {
         do {
@@ -2139,9 +2145,10 @@ Type* Parser::class_body(Type* st, u32 name) {
                 if (!is_ident(S_virtual)) hide = is_ident(S_public) ? 0 : is_ident(S_protected) ? 1 : 2;
                 next();
             }
+            check_implicit_type_name(pos_);
             flags.resize(bases.size());
             if (usize at = pos_, n0 = bases.size(); base_pack_pattern(bases)) {
-                pack_bases(n0, {is_virt, hide, dependent_spec(at, pos_)});
+                pack_bases(n0, {is_virt, hide, dependent_spec(at, pos_)}, base_at);
                 continue;
             }
             usize spec_at = pos_;
@@ -2173,7 +2180,7 @@ Type* Parser::class_body(Type* st, u32 name) {
             bool dep = dependent_spec(spec_at, pos_);
             if (usize n0 = bases.size(); is_arg_pack(b) && accept(Tok::Ellipsis)) {
                 for (Type* el : b->params) complete_lazy(el), bases.push_back(el);
-                pack_bases(n0, {is_virt, hide, dep});
+                pack_bases(n0, {is_virt, hide, dep}, base_at);
                 continue;
             }
             if ((b->is_vector() || b->is_string()) && cxx() && !sd->lib_base) {
@@ -2635,13 +2642,17 @@ Type* Parser::class_body(Type* st, u32 name) {
             if (peek().kind == Tok::Ident && peek(1).kind == Tok::Assign) {
                 SrcLoc alias_site = peek().loc();
                 u32 n = next().sym;
+                usize alias_pos = pos_;
                 next();
                 decl_types_lazy_ = (sd->tmpl || sd->spec_of || in_inst) && !in_runtime();
                 Type* t = alias_type();
                 decl_types_lazy_ = false;
                 sd->add_nested(n, t);
                 if (lex_options.reflection && sd->user_class)
-                    if (auto item = nested_entity(st, n, t); item.index) meta_alias_sites_[item.index] = alias_site;
+                    if (auto item = nested_entity(st, n, t); item.index) {
+                        meta_alias_sites_[item.index] = alias_site;
+                        if (!lx_.annotation_tokens.empty()) meta_declaration_annotations(item, alias_pos);
+                    }
                 declare(n, EntryKind::Type, t, 0, {});
             }
             while (!accept(Tok::Semi)) next();
@@ -2753,8 +2764,10 @@ Type* Parser::class_body(Type* st, u32 name) {
                 t = typedef_type(t);
                 sd->add_nested(n, t);
                 if (lex_options.reflection && sd->user_class)
-                    if (auto item = nested_entity(st, n, t); item.index)
+                    if (auto item = nested_entity(st, n, t); item.index) {
                         meta_alias_sites_[item.index] = meta_name_site(n, alias_start, pos_);
+                        if (!lx_.annotation_tokens.empty()) meta_named_annotations(item, n, member_from, pos_);
+                    }
                 declare(n, EntryKind::Type, t, 0, {});
                 if (!accept(Tok::Comma)) break;
             }
@@ -4560,6 +4573,19 @@ void Parser::member_tail_rest(Func* f, Vec<Var*>& params, bool listed) {
             if (external) use(f);
         }
         skip_method_body();
+        // Reflection in a non-template definition is checked even if no
+        // object is constructed. Parse after completing the enclosing class,
+        // without making the unused member an emitted root.
+        if (lex_options.reflection && f->lazy && !f->queued && !in_runtime()
+            && !f->cls->sd->tmpl && !in_template_code() && !in_pattern_) {
+            for (usize i = f->lazy->pos; i + 1 < pos_; ++i) {
+                if ((toks_[i].kind == Tok::Caret && toks_[i + 1].kind == Tok::Caret)
+                    || (toks_[i].kind == Tok::LBrack && toks_[i + 1].kind == Tok::Colon)) {
+                    lazy_queue_.push_back(f);
+                    break;
+                }
+            }
+        }
         accept(Tok::Semi);
         return;
     }
@@ -4574,6 +4600,15 @@ bool Parser::overrides(Func* m, Func* v) {
     for (usize i = 0; i < m->ty->params.size() - hm; ++i)
         if (!same_type(m->ty->params[hm + i], v->ty->params[hv + i])) return false;
     return true;
+}
+
+bool Parser::overrides_virtual(Func* m, const StructDef* cls) {
+    for (const BaseSpec& b : cls->bases) {
+        for (Func* v : b.ty->sd->methods)
+            if (v->is_virtual && overrides(m, v)) return true;
+        if (overrides_virtual(m, b.ty->sd)) return true;
+    }
+    return false;
 }
 
 bool Parser::overrides_pure(Type* t, Func* p, int depth) {
@@ -4764,15 +4799,7 @@ void Parser::finish_class(Type* st) {
     }
     for (Func* m : sd->methods) {
         if (!m->is_override) continue;
-        auto overrides_any = [&](auto& self, const StructDef* c) -> bool {
-            for (const BaseSpec& b : c->bases) {
-                for (Func* v : b.ty->sd->methods)
-                    if (v->is_virtual && overrides(m, v)) return true;
-                if (self(self, b.ty->sd)) return true;
-            }
-            return false;
-        };
-        if (!overrides_any(overrides_any, sd)) {
+        if (!overrides_virtual(m, sd)) {
             StringView n = interner().name(m->method);
             fatal(m->loc, "'{}' marked 'override' but does not override any member function of a base of '{}'",
                   n, Types::display(st));
@@ -4924,20 +4951,41 @@ Expr* Parser::native_virtual_delete(Type* cls, Expr* self, SrcLoc loc) {
 }
 
 void Parser::finish_native_vtables() {
+    // RTTI for a derived type references the RTTI of each base, including
+    // when a dynamic_cast is the only use and no object was constructed.
+    auto require_bases = [&](auto& self, const StructDef* sd) -> void {
+        for (const BaseSpec& b : sd->bases) {
+            auto& base = native_vtables_.at(b.ty->sd);
+            if (!base.typeinfo->referenced) {
+                base.typeinfo->referenced = true;
+                self(self, b.ty->sd);
+            }
+        }
+    };
+    for (auto& [sd, record] : native_vtables_)
+        if (!record.suppressed && (!sd->tmpl || record.required || record.typeinfo->referenced))
+            require_bases(require_bases, sd);
     // A non-module class with a key function owns these definitions only
     // in the translation unit defining that function. Do not introduce
     // references to undefined methods just by including a class declaration.
     for (auto& [sd, record] : native_vtables_)
-        if (record.key && !record.key->body)
+        if (record.suppressed || (record.key && !record.key->body) || (sd->tmpl && !record.required))
             for (Var* g : {record.table, record.typeinfo, record.name}) {
+                // Even without an object, typeid and dynamic_cast can use
+                // the RTTI of an implicitly instantiated class template.
+                if (sd->tmpl && !record.suppressed && record.typeinfo->referenced && g != record.table) continue;
                 g->undefined = true;
                 g->has_init = g->native_inline_local = false;
                 g->data.clear();
                 g->relocs.clear();
                 prog_.native_weak_data.erase(g);
             }
+    auto defined = [&](Func* f) {
+        auto it = native_instance_funcs_.find(f);
+        return f->body && (it == native_instance_funcs_.end() || it->second);
+    };
     for (auto [dtor, wrapper] : native_deleting_) {
-        if (!dtor->body) continue;
+        if (!defined(dtor)) continue;
         Override in_dtor(fn_, wrapper);
         SrcLoc loc = dtor->loc;
         Expr* self = var_ref(wrapper->params[0], loc);
@@ -4945,6 +4993,20 @@ void Parser::finish_native_vtables() {
         Expr* release = default_delete(dtor->cls, un(ExprKind::Cast, ptr(void_type), self), false, loc);
         wrapper->body = block_of({expr_stmt(destroy, loc), expr_stmt(release, loc), return_of(nullptr, loc)}, loc);
         if (prog_.native_weak_instances.contains(dtor)) prog_.native_weak_instances.insert(wrapper);
+    }
+    // Emit an adjusting entry point in the same TU as the overriding method.
+    // This can be a different TU from the one owning the virtual table.
+    for (auto [target, wrapper, adjustment] : native_thunks_) {
+        if (!defined(target)) continue;
+        Override in_thunk(fn_, wrapper);
+        SrcLoc loc = target->loc;
+        Vec<Expr*> args;
+        for (Var* p : wrapper->params) args.push_back(var_node(p, p->ty, loc));
+        args[0] = bin(ExprKind::Sub, args[0]->ty, args[0], int_lit(adjustment, long_type));
+        Expr* invoke = call(target, args, loc);
+        wrapper->body = target->ty->base == void_type ? block_of({expr_stmt(invoke, loc), return_of(nullptr, loc)}, loc)
+                                                       : block_of({return_of(invoke, loc)}, loc);
+        if (prog_.native_weak_instances.contains(target)) prog_.native_weak_instances.insert(wrapper);
     }
 }
 
@@ -4956,9 +5018,23 @@ void Parser::native_vtable(Type* cls) {
     bool inherits = any_of(sd->bases, [&](const BaseSpec& b) { return native_vtables_.contains(b.ty->sd); });
     Func* dtor = sd->dtor && sd->dtor->is_virtual ? sd->dtor : nullptr;
     SrcLoc loc = toks_[sd->def_pos].loc();
-    if (!sd->user_class || sd->tmpl || sd->local_class || sd->is_closure || sd->is_union
+    bool multiple = sd->bases.size() > 1;
+    // Independent primary chains have no shared or repeated base classes.
+    // A nested group or diamond requires additional address points and RTTI flags.
+    auto supported_bases = [&] {
+        UnorderedSet<StructDef*> seen;
+        for (const BaseSpec& b : sd->bases) {
+            if (!b.is_public || b.is_virtual || !native_vtables_.contains(b.ty->sd)
+                || (b.offset == 0) != (&b == &sd->bases[0])) return false;
+            for (StructDef* base = b.ty->sd; base; base = base->bases.empty() ? nullptr : base->bases[0].ty->sd)
+                if (base->bases.size() > 1 || !seen.insert(base).second) return false;
+        }
+        return true;
+    };
+    bool instance = sd->tmpl && native_class_modules_.contains(sd);
+    if (!sd->user_class || (sd->tmpl && !instance) || sd->local_class || sd->is_closure || sd->is_union
         || sd->packed_layout || sd->pragma_pack || sd->cid_offset || !sd->vbases.empty()
-        || (!sd->bases.empty() && (!inherits || sd->bases.size() != 1 || !sd->bases[0].is_public || sd->bases[0].offset))
+        || !supported_bases()
         || any_of(sd->methods, [](Func* f) {return interner().name(f->method) == "operator delete";})
         || any_of(sd->vtable, [](Func* f) {
             return f->vol_method || f->noexcept_false || f->constexpr_kind >= 2 || !native_callback_type(f->ty);
@@ -4967,7 +5043,9 @@ void Parser::native_vtable(Type* cls) {
         return;
     }
     if (native_vtables_.contains(sd)) return;
-    bool imported = parse_setup.native_module_imported && parse_setup.native_module_imported(loc);
+    // Class template vtables follow instantiation, even when the template
+    // itself was defined in an imported module.
+    bool imported = !instance && parse_setup.native_module_imported && parse_setup.native_module_imported(loc);
     auto object = [&](String name, Type* ty, bool external) {
         Var*& g = native_rtti_[interner().intern(name)];
         if (g) return g;
@@ -4982,9 +5060,19 @@ void Parser::native_vtable(Type* cls) {
         return g;
     };
     String type = mangle(cls);
-    Var* vt = object("_ZTV" + type, array(long_type, 2 + sd->vtable.size() + !!dtor), imported);
-    Var* ti = object("_ZTI" + type, array(long_type, inherits ? 3 : 2), imported);
-    native_vtables_.emplace(sd, NativeVTable{vt, ti});
+    auto table_words = [](StructDef* s) {
+        return 2 + s->vtable.size() + (s->dtor && s->dtor->is_virtual);
+    };
+    usize words = table_words(sd);
+    Vec<Pair<u32, u32>> secondary;
+    for (const BaseSpec& b : sd->bases)
+        if (b.offset) {
+            secondary.push_back({b.offset, u32((words + 2) * 8)});
+            words += table_words(b.ty->sd);
+        }
+    Var* vt = object("_ZTV" + type, array(long_type, words), imported);
+    Var* ti = object("_ZTI" + type, array(long_type, multiple ? 3 + 2 * sd->bases.size() : inherits ? 3 : 2), imported);
+    native_vtables_.emplace(sd, NativeVTable{vt, ti, nullptr, nullptr, std::move(secondary)});
     if (dtor) {
         String name = native_template_scope(dtor, loc);
         if (!name.ends_with("D1Ev")) fatal(loc, "--native-object: invalid destructor name");
@@ -4993,11 +5081,76 @@ void Parser::native_vtable(Type* cls) {
         wrapper->extern_c = true;
         native_deleting_.emplace(dtor, wrapper);
     }
+    // Secondary slots of overridden functions use non-virtual thunks.
+    // An inherited implementation that needs no adjustment stays unchanged.
+    auto adjusting_entry = [&](Func* f, Func* target, u32 delta) {
+        if (!delta || f->cls->sd != sd) return target;
+        String name = target == f ? native_template_scope(f, loc) : String(interner().name(target->name));
+        if (!name.starts_with("_Z") || f->hidden != 1)
+            fatal(loc, "--native-object: unsupported virtual adjustment");
+        String label = "_ZThn" + std::to_string(delta) + "_" + name.substr(2);
+        Func* wrapper = internal_func(interner().intern(label), target->ty->base, target->ty->params);
+        wrapper->extern_c = true;
+        wrapper->loc = loc;
+        native_thunks_.push_back({target, wrapper, delta});
+        return wrapper;
+    };
+    auto emit = [&](Func* f, u32 delta, u32& offset) {
+        auto append = [&](Func* target) {
+            if (!imported) vt->relocs.push_back({offset, -1, native_method_slot(target), 0});
+            offset += 8;
+        };
+        if (f->is_pure) {
+            if (imported) return;
+            Func* pure = internal_func(interner().intern("__cxa_pure_virtual"), void_type, {});
+            pure->extern_c = true;
+            append(pure);
+            if (f->method == S_dtor) append(pure);
+            return;
+        }
+        if (!imported) {
+            if (f->cls->sd->tmpl || f->implicit || f->defaulted || f->declared_inline
+                || (f->in_class && !native_class_modules_.contains(f->cls->sd))) {
+                prog_.native_cxx_names.emplace(f, native_template_scope(f, loc));
+                prog_.native_weak_instances.insert(f);
+                if (f->method == S_dtor) prog_.native_cxx_base_names.emplace(f, native_template_scope(f, loc, true));
+            }
+            if (!instance) use(f);
+        }
+        append(adjusting_entry(f, f, delta));
+        if (f->method == S_dtor) append(adjusting_entry(f, native_deleting_.at(f), delta));
+    };
+    u32 offset = 16;
+    if (!imported) {
+        vt->relocs.push_back({8, -1, ti, 0});
+        for (Func* f : sd->vtable) emit(f, 0, offset);
+    }
+    for (usize i = 0; i < sd->bases.size(); ++i) {
+        const BaseSpec& b = sd->bases[i];
+        u32 point = i ? native_vtables_.at(sd).secondary[i - 1].second : 0;
+        if (i && !imported) {
+            i64 top = -i64(b.offset);
+            std::memcpy(vt->data.data() + point - 16, &top, 8);
+            vt->relocs.push_back({point - 8, -1, ti, 0});
+        }
+        for (Func* base : b.ty->sd->vtable) {
+            Func* target = final_overrider(cls, base);
+            Type* from = target->ty->base;
+            Type* to = base->ty->base;
+            if (!same_type(from, to)) {
+                u32 adjustment = 0;
+                if (!from->is_ptr() || !to->is_ptr() || !from->base->is_class() || !to->base->is_class()
+                    || (from->base->sd != to->base->sd && (!nv_base_offset(to->base, from->base, &adjustment) || adjustment)))
+                    fatal(loc, "--native-object: unsupported covariant virtual return adjustment");
+            }
+            if (i) emit(target, b.offset, point);
+        }
+    }
     if (imported) return;
     Var* name = object("_ZTS" + type, array(char_type, type.size() + 1), false);
+    native_vtables_.at(sd).name = name;
     if (!native_class_modules_.contains(sd)) {
         auto& record = native_vtables_.at(sd);
-        record.name = name;
         for (Func* f : sd->methods)
             if (f->is_virtual && !f->is_pure && !f->in_class && !f->declared_inline && !f->implicit && !f->defaulted) {
                 record.key = f;
@@ -5005,42 +5158,36 @@ void Parser::native_vtable(Type* cls) {
             }
     }
     std::memcpy(name->data.data(), type.data(), type.size());
-    Var* abi = object(inherits ? "_ZTVN10__cxxabiv120__si_class_type_infoE" : "_ZTVN10__cxxabiv117__class_type_infoE",
+    Var* abi = object(multiple ? "_ZTVN10__cxxabiv121__vmi_class_type_infoE"
+                               : inherits ? "_ZTVN10__cxxabiv120__si_class_type_infoE" : "_ZTVN10__cxxabiv117__class_type_infoE",
                       long_type, true);
     ti->relocs.push_back({0, -1, abi, 16});
     ti->relocs.push_back({8, -1, name, 0});
-    if (inherits) ti->relocs.push_back({16, -1, native_vtables_.at(sd->bases[0].ty->sd).typeinfo, 0});
-    vt->relocs.push_back({8, -1, ti, 0});
-    u32 offset = 16;
-    auto append = [&](Func* target) {
-        vt->relocs.push_back({offset, -1, native_method_slot(target), 0});
-        offset += 8;
-    };
-    for (Func* f : sd->vtable) {
-        if (f->is_pure) {
-            Func* pure = internal_func(interner().intern("__cxa_pure_virtual"), void_type, {});
-            pure->extern_c = true;
-            append(pure);
-            if (f->method == S_dtor) append(pure);
-            continue;
+    if (multiple) {
+        u32 count = u32(sd->bases.size());
+        std::memcpy(ti->data.data() + 20, &count, 4);
+        u32 at = 24;
+        for (const BaseSpec& b : sd->bases) {
+            ti->relocs.push_back({at, -1, native_vtables_.at(b.ty->sd).typeinfo, 0});
+            i64 offset_flags = (i64(b.offset) << 8) | 2; // public, non-virtual
+            std::memcpy(ti->data.data() + at + 8, &offset_flags, 8);
+            at += 16;
         }
-        if (f->implicit || f->defaulted || f->declared_inline || (f->in_class && !native_class_modules_.contains(f->cls->sd))) {
-            prog_.native_cxx_names.emplace(f, native_template_scope(f, loc));
-            prog_.native_weak_instances.insert(f);
-            if (f->method == S_dtor) prog_.native_cxx_base_names.emplace(f, native_template_scope(f, loc, true));
-        }
-        use(f);
-        append(f);
-        if (f->method == S_dtor) append(native_deleting_.at(f));
-    }
+    } else if (inherits) ti->relocs.push_back({16, -1, native_vtables_.at(sd->bases[0].ty->sd).typeinfo, 0});
 }
 
 Expr* Parser::store_class_id(Type* cls, Expr* obj) {
     if (!cls->sd->polymorphic) return nullptr;
     if (auto it = native_vtables_.find(cls->sd); it != native_vtables_.end()) {
+        it->second.required = true;
         Expr* table = addr_of(var_ref(it->second.table, obj->loc));
-        Expr* point = bin(ExprKind::Add, long_type, un(ExprKind::Cast, long_type, table), int_lit(16, long_type));
-        return assign(member(obj, 0, long_type), point);
+        auto store = [&](u32 offset, u32 point) {
+            Expr* value = bin(ExprKind::Add, long_type, un(ExprKind::Cast, long_type, table), int_lit(point, long_type));
+            return assign(member(obj, offset, long_type), value);
+        };
+        Expr* r = store(0, 16);
+        for (auto [offset, point] : it->second.secondary) r = comma(r, store(offset, point));
+        return r;
     }
     if (!cls->sd->has_objects) cls->sd->has_objects = true, object_classes_.push_back(cls->sd);
     Expr* r = assign(member(obj, cls->sd->cid_offset, int_type), int_lit(word_class_id(cls, cls->sd->cid_offset), int_type));
@@ -5236,6 +5383,8 @@ Expr* Parser::implicit_init(Type* cls, Expr* obj, SrcLoc loc) {
         usize mark;
         ~Untrack() { p.live_.resize(mark); }
     } untrack{*this, live_mark};
+    const MetaPoint point{fn_, nullptr, cls, nullptr, nullptr, cls->sd->ns, true};
+    Override eval(meta_point_, &point);
     init_fields(cls, obj, seq, loc, nullptr);
     return seq;
 }
@@ -6217,6 +6366,8 @@ Expr* Parser::construct_impl(Type* cls, Expr* obj, Vec<Expr*>& args, SrcLoc loc,
         bool lib = ib == cls->sd->lib_base;
         if (ok || lib) {
             seq = comma(seq, store_class_id(cls, obj));
+            const MetaPoint point{fn_, nullptr, cls, nullptr, nullptr, cls->sd->ns};
+            Override eval(meta_point_, &point);
             if (!init_fields(cls, obj, seq, loc, lib ? &args : nullptr)) return live_.resize(live0), nullptr;
             live_.resize(live0);
             return seq ? seq : int_lit(0, int_type, loc);
@@ -7398,6 +7549,7 @@ void Parser::method_body(Func* f, Vec<Var*>& params, Type* cls) {
             };
             auto one_init = [&]() {
                 SrcLoc l = peek().loc();
+                check_implicit_type_name(pos_);
                 usize init_from = pos_;
                 Type* base_ty = nullptr;
                 u32 field = 0;
@@ -7420,7 +7572,9 @@ void Parser::method_body(Func* f, Vec<Var*>& params, Type* cls) {
                            nb) {
                     next();
                     base_ty = nb;
-                } else if (is_type_start(0) && (peek(1).kind == Tok::ColonColon || !find_field_any(cls, peek().sym))) {
+                } else if (splice_at(is(Tok::KwTemplate))
+                           || (is_type_start(0) && (peek(1).kind == Tok::ColonColon || !find_field_any(cls, peek().sym)))) {
+                    Override type_context(in_type_arg_, in_type_arg_ || splice_at(is(Tok::KwTemplate)));
                     base_ty = decl_spec().ty;
                     if (const StructDef* bs = base_ty && base_ty->is_struct() ? base_ty->sd : nullptr;
                         bs && is(Tok::ColonColon) && peek(1).kind == Tok::Ident
@@ -8443,6 +8597,11 @@ String Parser::mangle_template_arg(const TArg& a) {
 }
 
 String Parser::mangle_plain(Type* t) {
+    // The Itanium grammar puts array cv-qualifiers on the element.
+    // This also keeps those qualified elements available for substitution.
+    if (t->kind == TypeKind::Array && t->cv)
+        return "A" + (t->count == Type::unknown_count ? "" : std::to_string(t->count)) + "_"
+             + mangle_plain(Types::qual(t->base, t->base->cv | t->cv));
     if (t->cv) return String(t->cv & Type::cv_volatile ? "V" : "") + (t->cv & Type::cv_const ? "K" : "") + mangle_plain(t->unq);
     if (t->is_enum)
         if (const EnumDef* d = enum_def(t); d && !d->anon && !d->key.empty()) {
@@ -8513,8 +8672,7 @@ String Parser::mangle_plain(Type* t) {
         case TypeKind::Ref: {
             if (t->copy_in) return mangle_plain(t->base);
             u8 q = t->pcv & ~t->base->cv & (Type::cv_const | Type::cv_volatile);
-            String m = mangle_plain(t->base);
-            if (q) m = String(q & Type::cv_volatile ? "V" : "") + (q & Type::cv_const ? "K" : "") + m;
+            String m = mangle_plain(q ? Types::qual(t->base,t->base->cv | q) : t->base);
             return (t->rref ? "O" : "R") + m;
         }
         case TypeKind::Array:
@@ -9025,9 +9183,9 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
         if (!t || !t->is_struct() || !t->sd) return false;
         const StructDef* sd = t->sd;
         if (!sd->complete || !sd->user_class || sd->is_union || (sd->polymorphic && !native_vtables_.contains(sd)) || sd->lib_base
-            || sd->tmpl || sd->packed_layout || sd->pragma_pack
+            || (sd->tmpl && !native_vtables_.contains(sd)) || sd->packed_layout || sd->pragma_pack
             || !sd->unnamed_bits.empty() || sd->local_class || sd->is_closure
-            || !ident(interner().name(sd->name))) return false;
+            || !ident(interner().name(sd->tmpl ? sd->tmpl->name : sd->name))) return false;
         for (Type* owner = sd->outer; owner; owner = owner->sd->outer)
             if (!owner->is_struct() || !owner->sd || owner->sd->tmpl || owner->sd->local_class || owner->sd->is_closure
                 || !ident(interner().name(owner->sd->name))) return false;
@@ -9072,6 +9230,17 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
         if (scalar(t)) return true;
         if ((t->kind != TypeKind::Ptr && t->kind != TypeKind::Ref) || t->mem_of || t->copy_in || t->nullp) return false;
         Type* p = t->base;
+        // A pointer to a fixed-size row, or a reference to another
+        // pointer, still crosses the boundary in one pointer slot. Check
+        // each layer before passing the original type to the mangler.
+        if (p->kind == TypeKind::Array || p->kind == TypeKind::Ptr) {
+            while (p->kind == TypeKind::Array || p->kind == TypeKind::Ptr) {
+                if (p->kind == TypeKind::Array && (p->count <= 0 || p->vla || !p->size)) return false;
+                if (p->mem_of || p->copy_in || p->nullp) return false;
+                p = p->base;
+            }
+            return (p->kind <= TypeKind::Double && external_enum(p)) || plain_class(p, true);
+        }
         if (native_owned_type(p)) return true;
         if (p->is_struct() && p->sd && (p->sd->std_array || p->sd->std_span)) return native_aggregate_type(p);
         return plain_class(p, true);
@@ -9143,7 +9312,7 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
     }
     // Conversions and nested types can refer back to an enclosing type.
     // Use the full Itanium name parser to register those substitutions.
-    if (method && (op || f->cls->sd->outer)) {
+    if (method && (op || f->cls->sd->outer || f->cls->sd->tmpl)) {
         if (string_arg(f->ty->base)) return {};
         String encoded = native_template_scope(f, f->loc);
         if (special && f->body && !local_scope)
@@ -9235,6 +9404,14 @@ Vec<Type*> Parser::poly_family(Type* t) {
 }
 
 void Parser::finish_polymorphism() {
+    // Instantiating the class in a tentative parse, or asking for its
+    // layout, does not instantiate the bodies of its virtual methods.
+    for (auto& [sd, record] : native_vtables_)
+        if (sd->tmpl && record.required && !record.suppressed)
+            for (Func* f : sd->vtable)
+                if (!f->is_pure && !f->body && !f->queued
+                    && (!native_instance_funcs_.contains(f) || native_instance_funcs_.at(f)))
+                    use(f);
     SrcLoc loc{};
     list_poly_bases();
     u32 epoch = poly_epoch_;
@@ -9432,19 +9609,34 @@ Expr* Parser::static_ref_init(Var* g, Expr* init, SrcLoc loc) {
             : bt;
         Var* t = new_global(String(interner().name(g->name)) + ".ref" + std::to_string(static_counter_++), tt);
         t->tls = g->tls;
-        if (lex_options.reflection) {
-            meta_extended_temporaries_.insert(t);
-            // Preserve the identity of the temporary whose lifetime is
-            // extended by this reference, including in constant evaluation.
-            if (!t->tls && ref_const(g->ty) && tt->is_arith() && tt->size <= 8
-                && (init->kind == ExprKind::Int || init->kind == ExprKind::Float)) {
-                t->data.resize(tt->size);
-                if (write_scalar(t, tt, cast(init, tt), 0)) {
-                    t->has_init = t->is_const = t->ro_image = true;
-                    g->relocs.push_back({0, -1, t});
-                    g->has_init = true;
-                    return nullptr;
+        // The temporary directly bound to an external scalar reference
+        // has its own Itanium name. Importers must relocate the address
+        // of that object, even when they can evaluate its initializer.
+        if (!t->tls && tt->is_arith() && lex_options.native_object) {
+            auto it = prog_.native_data.find(g);
+            if (it != prog_.native_data.end() && !it->second.empty()) {
+                String symbol = "_ZGR" + native_data_encoding(g) + "_";
+                prog_.native_data.emplace(t, std::move(symbol));
+                t->undefined = g->undefined;
+                if (g->native_inline_local) {
+                    t->native_inline_local = true;
+                    prog_.native_weak_data.insert(t);
                 }
+            }
+        }
+        if (lex_options.reflection) meta_extended_temporaries_.insert(t);
+        // A lifetime-extended scalar literal has a constant image even
+        // when reflection is disabled. Keep the identity of the temporary.
+        if (!t->tls && (ref_cv(g->ty) == Type::cv_const || (lex_options.native_object && g->ty->rref))
+            && tt->is_arith() && tt->size <= 8
+            && (init->kind == ExprKind::Int || init->kind == ExprKind::Float)) {
+            t->data.resize(tt->size);
+            if (write_scalar(t, tt, cast(init, tt), 0)) {
+                t->has_init = true;
+                t->is_const = t->ro_image = ref_cv(g->ty) == Type::cv_const;
+                g->relocs.push_back({0, -1, t});
+                g->has_init = true;
+                return nullptr;
             }
         }
         Expr* c = tt->is_class()                                                  ? init_object(t, init, loc)
@@ -9628,6 +9820,10 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
     auto image = [&] {
         Type* e = ty->elem();
         g->has_init = true;
+        // Constant arrays initialized from names go through static_local
+        // too. Their image is usable during constant evaluation just like
+        // the image produced by a brace list of literals.
+        if (ds.is_constexpr && ty->kind == TypeKind::Array) g->is_const = g->const_agg = true;
         g->ro_image = is_const && e->kind != TypeKind::Ptr && e->kind != TypeKind::Ref && !e->mem_of && !e->vol
             && !e->atomic && !(e->cv & Type::cv_volatile) && !(e->is_struct() && e->sd && e->sd->has_volatile);
         return mk_stmt(StmtKind::Block, loc);
@@ -10251,6 +10447,8 @@ Expr* Parser::variant_visit(Expr* f, Expr* v, SrcLoc loc) {
     return res ? comma(chain, var_ref(res, loc)) : chain;
 }
 Expr* Parser::field_init_on(const Field& f, Type* cls, Expr* obj, Expr*& seq, SrcLoc loc) {
+    const MetaPoint point = lex_options.reflection ? reflection_point() : MetaPoint{};
+    Override eval(meta_point_, &point);
     Var* tv = new_temp(ptr(cls), loc);
     seq = comma(seq, assign(var_ref(tv, loc), addr_of(obj)));
     Override in_this(this_var_, tv);
@@ -10260,6 +10458,8 @@ Expr* Parser::field_init_on(const Field& f, Type* cls, Expr* obj, Expr*& seq, Sr
 
 Expr* Parser::field_init(const Field& f, Type* cls) {
     if (f.init || !f.init_pos) return f.init;
+    const MetaPoint point = lex_options.reflection ? reflection_point() : MetaPoint{};
+    Override eval(meta_point_, &point);
     SavedState st = save();
     pos_ = f.init_pos;
     no_gt_ = false;

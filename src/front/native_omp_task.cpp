@@ -132,7 +132,8 @@ static void omp_task_split(Vec<Token>& tokens, usize first, u32 begin, u32 end) 
             auto route = [&](Vec<Token>& dest) { dest.insert(dest.end(), tokens.begin() + a, tokens.begin() + k); };
             if (c == "filter") route(mask);
             else if (!parallel) route(task);
-            else if (!loop || c == "num_threads" || c == "proc_bind" || c == "copyin") route(team);
+            else if (!loop || c == "num_threads" || c == "proc_bind" || c == "copyin"
+                || c == "safesync" || c == "message" || c == "severity") route(team);
             else if (c == "if") {
                 bool modifier = a + 3 < k && at(a + 3) == Tok::Colon;
                 if (!modifier || word(a + 2) == "parallel") route(team);
@@ -204,49 +205,14 @@ static void omp_task_check(const Emit& emit, const Item& v) {
              + ") <= 8, \"expected arithmetic OpenMP task reduction\");");
 }
 
-template<class Emit, class Items>
-static void omp_task_remap(const Emit& emit, Vec<Token>& out, SrcLoc loc, const Items& items,
-                           usize reductions, bool simd) {
-    bool c_lang = !lex_options.cxx;
-    emit("void* __ftl_remap[] = {");
-    for (const auto& v : items) if (!v.op.empty()) emit("(void*)" + v.outside + ",");
-    emit("}; GOMP_task_reduction_remap(" + std::to_string(reductions) + ", 0, __ftl_remap);");
-    usize slot = 0;
-    for (const auto& v : items) if (!v.op.empty()) {
-        String ptr = "__ftl_remap[" + std::to_string(slot++) + "]";
-        String flag = "((unsigned char*)" + ptr + ")[sizeof(" + v.type + ")]";
-        // Keep a SIMD sum in a local accumulator, not a reference to
-        // libgomp's per-thread cell. Publish once per generated task.
-        if (simd && v.op == "+") {
-            emit(v.type);
-            out.push_back(v.var);
-            emit(" = 0;");
-            continue;
-        }
-        if (c_lang) {
-            omp_c_marker(out, loc, "__ftl.omp.c.ref");
-            emit("(");
-        } else emit(v.type + "&");
-        out.push_back(v.var);
-        emit(c_lang ? ", (" + v.type + "*)" + ptr + ");" : "= *(" + v.type + "*)" + ptr + ";");
-        emit("if (!" + flag + ") {" + flag + "=1;");
-        out.push_back(v.var);
-        if (c_lang && (v.op == "max" || v.op == "min")) emit(omp_c_limit(v.type, v.op == "max"));
-        else if (v.op == "max") emit("= std::numeric_limits<" + v.type + ">::lowest();");
-        else if (v.op == "min") emit("= std::numeric_limits<" + v.type + ">::max();");
-        else if (v.op == "&") emit("= ~(" + v.type + ")0;");
-        else emit(v.op == "*" || v.op == "&&" ? "=1;" : "=0;");
-        emit("}");
-    }
-}
-
 #include "front/native_omp_target_reduction.h"
 
 // Consume one task construct. The enclosing dispatcher owns structured-block
 // validation and recursive expansion of directives inside the task.
 template<class Emit, class Body, class Skip>
 static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 end, SrcLoc loc,
-                               Vec<Token>& out, const Emit& emit, const Body& body, const String& leave, const Skip& skip) {
+                               Vec<Token>& out, const Emit& emit, const Body& body, const String& leave, const Skip& skip,
+                               OmpTaskReduction<Emit>& ops) {
     auto kind = [&]() { return i < in.size() ? in[i].kind : Tok::Eof; };
     auto name = [&]() -> StringView {
         if (kind() == Tok::Ident) return interner().name(in[i].sym);
@@ -304,6 +270,7 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
         String type, outside, op;
         bool last = false;
         String step;
+        OmpRedItem red;
         bool registers() const { return clause == "task_reduction" || clause == "reduction"; }
     };
     usize registrations = 0, reductions = 0;
@@ -422,18 +389,8 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
             String op;
             if (c == "lastprivate") plan.lastprivate = true;
             if (c == "reduction" || c == "task_reduction" || c == "in_reduction") {
-                if (name() == "max" || name() == "min") op = String(name());
-                else switch (kind()) {
-                    case Tok::Plus: case Tok::Minus: op = "+"; break;
-                    case Tok::Star: op = "*"; break;
-                    case Tok::Pipe: op = "|"; break;
-                    case Tok::Amp: op = "&"; break;
-                    case Tok::Caret: op = "^"; break;
-                    case Tok::AmpAmp: op = "&&"; break;
-                    case Tok::PipePipe: op = "||"; break;
-                    default: fatal(loc, "unsupported OpenMP task reduction");
-                }
-                ++i;
+                if (c=="reduction" && name()=="default" && i+1<in.size() && in[i+1].kind==Tok::Comma) i+=2;
+                op=ops.rules.identifier(i,loc,!c_lang);
                 take(Tok::Colon);
             }
             do {
@@ -447,8 +404,13 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
                     } else fatal(loc, "repeated OpenMP task data item");
                 }
                 if (merged) continue;
-                registrations += add_item(v, c, op, c == "lastprivate").registers();
-                reductions += !op.empty();
+                Item& item=add_item(v, c, op, c == "lastprivate");
+                registrations += item.registers();
+                if (!op.empty()) {
+                    item.red.id="t"+std::to_string(reductions++);
+                    item.red.task=true;
+                    if (kind()==Tok::LBrack) ops.rules.section(item.red,i,loc);
+                }
             } while (accept(Tok::Comma));
             take(Tok::RParen);
         } else if (c == "default" && sharing.empty()) {
@@ -559,7 +521,7 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
         emit(c_lang ? "),omp_event_handle_t), \"expected OpenMP event handle\"); omp_event_handle_t __ftl_event=0;"
                     : "),omp_event_handle_t>, \"expected OpenMP event handle\"); omp_event_handle_t __ftl_event{};");
     }
-    for (const auto& v : items) {
+    for (auto& v : items) {
         if ((flags & Detach) && v.var.sym == event.sym)
             fatal(loc, "OpenMP detach handle in data-sharing clause");
         if (plan.index(v.var.sym) && (v.clause != "private" && v.clause != "lastprivate"))
@@ -571,7 +533,14 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
         out.push_back(check);
         out.push_back(v.var);
         emit(";");
-        if (v.clause == "private" || v.last || !v.op.empty() || !v.step.empty() || allocation.find(v.var.sym)) {
+        if (!v.op.empty()) {
+            if (auto* spec=allocation.find(v.var.sym)) v.red.alignment=spec->align;
+            bool sync=false;
+            ops.prepare(v,i,sync);
+            if (ops.local(v,simd)) omp_task_check(emit,v);
+            continue;
+        }
+        if (v.clause == "private" || v.last || !v.step.empty() || allocation.find(v.var.sym)) {
             emit(c_lang ? "typedef __typeof__(" : "using " + v.type + " = std::remove_reference_t<decltype(");
             out.push_back(v.var);
             emit(c_lang ? ") " + v.type + ";" : ")>;");
@@ -581,13 +550,12 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
             out.push_back(v.var);
             emit("),"+spec->allocator_arg()+","+spec->align_arg()+");");
         }
-        if (v.last || !v.op.empty() || !v.step.empty()) {
+        if (v.last || !v.step.empty()) {
             emit((c_lang ? v.type : String("auto")) + "* " + v.outside + (c_lang ? " = &" : " = __ftl_omp_address("));
             out.push_back(v.var);
             emit(c_lang ? ";" : ");");
         }
         if (!v.step.empty()) lanes.snapshot(v.type, v.outside);
-        if (!v.op.empty()) omp_task_check(emit,v);
     }
     // libgomp stores one aligned chunk per thread. Its descriptor has a
     // seven-word header followed by sorted address / offset / owner triples.
@@ -597,49 +565,16 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
         flags |= Nogroup;
         emit("GOMP_taskgroup_start();");
     }
-    bool over_aligned=false;
-    auto offset_of=[&](usize slot) {
-        return over_aligned ? std::to_string(slot)+"UL*__ftl_slot_stride" : std::to_string(16*slot);
-    };
+    auto registered=[](const Item& v) { return v.registers(); };
     if (registrations) {
-        // Specify alignment before registration. Both the per-thread
-        // stride and each item's offset have to preserve it. The runtime
-        // remains sole owner of the taskgroup and its backing allocation.
-        for (const auto& v : items) if (v.registers()) {
-            auto* spec=allocation.find(v.var.sym);
-            if (!spec || spec->align.empty()) continue;
-            if (!over_aligned) emit("unsigned long __ftl_slot_stride=64UL;");
-            over_aligned=true;
-            emit("if (__ftl_slot_stride<"+spec->align+") __ftl_slot_stride="+spec->align+";");
-        }
-        String n=std::to_string(registrations);
-        if (over_aligned)
-            emit("if (__ftl_slot_stride>~0UL/"+n+"/omp_get_num_threads()) __builtin_trap();");
-        String layout=over_aligned ? n+"*__ftl_slot_stride,__ftl_slot_stride"
-            : std::to_string(((registrations + 3) / 4) * 64)+",64";
-        emit("unsigned long __ftl_group[] = {" + n + ", " + layout + ", ~0UL, 0, 0, 0");
-        usize slot = 0;
-        for (const auto& v : items) if (v.registers())
-            emit(", (unsigned long)" + v.outside + ", " + offset_of(slot++) + ", 0");
-        emit("}; GOMP_taskgroup_reduction_register(__ftl_group);");
+        ops.descriptor(items,registrations,"__ftl_group",registered);
+        emit("GOMP_taskgroup_reduction_register(__ftl_group);");
     }
     auto finish_group = [&]() {
         emit("GOMP_taskgroup_end();");
         if (registrations) {
-            emit("for (int __ftl_tid=0; __ftl_tid<omp_get_num_threads(); ++__ftl_tid) {"
-                 "unsigned char* __ftl_base=(unsigned char*)__ftl_group[2] + __ftl_tid*__ftl_group[1];");
-            usize slot = 0;
-            for (const auto& v : items) if (v.registers()) {
-                String offset = offset_of(slot++);
-                String dst = "*" + v.outside;
-                emit("if (__ftl_base[" + offset + " + sizeof(" + v.type + ")]) {"
-                     "const " + v.type + " __ftl_value = *(" + v.type + "*)(__ftl_base+" + offset + ");");
-                if (v.op == "min" || v.op == "max")
-                    emit("if (__ftl_value " + String(v.op == "min" ? "<" : ">") + dst + ") " + dst + " = __ftl_value;");
-                else emit(dst + " = " + dst + " " + v.op + " __ftl_value;");
-                emit("}");
-            }
-            emit("} GOMP_taskgroup_reduction_unregister(__ftl_group);");
+            ops.combine(items,"__ftl_group","omp_get_num_threads()",registered);
+            emit("GOMP_taskgroup_reduction_unregister(__ftl_group);");
         }
     };
     if (group) {
@@ -688,6 +623,8 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
         } else emit("(void*)0,");
     }
     emit("[&, __ftl_omp_task" + sharing + "_marker");
+    if (reductions && !loop && !flags && !impex && sharing.empty())
+        ops.readonly_inputs(items,i,skip(skip,i,0));
     if (flags & Untied) emit(", __ftl_omp_untied_marker");
     // libgomp writes the event handle into the first word of the
     // source packet before invoking its copy function.
@@ -705,6 +642,8 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
             out.push_back(v.var);
         }
         if (v.last || !v.op.empty()) emit(", " + v.outside);
+        if (!v.op.empty()) emit(","+v.red.count());
+        if (v.red.section) emit(","+v.red.lo());
         if (!v.step.empty()) emit(", " + v.outside + "_base");
     }
     emit(c_lang ? "] {" : loop ? "](__ftl_omp_u64 __ftl_b, __ftl_omp_u64 __ftl_e) mutable {" : "]() mutable {");
@@ -740,7 +679,7 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
             emit(",*"+src+");");
             allocation.bind(v.var);
         }
-    if (reductions) omp_task_remap(emit,out,loc,items,reductions,simd);
+    if (reductions) ops.remap(items,reductions,simd);
     // The SIMD constituent (including its linear steps and any
     // unmodified if-expression) is encountered in each generated task.
     if (simd) {
@@ -758,7 +697,7 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
     if (simd && lanes.enabled()) {
         Tokens marks;
         if (!lanes.dynamic() && plan.transforms.empty()) lanes.mark(marks, in[i], true);
-        for (const auto& v : items) if (v.op == "+") lanes.mark(marks, v.var);
+        for (const auto& v : items) if (ops.local(v,simd)) lanes.mark(marks, v.var);
         lanes.attach(before, marks);
     }
     if (copy_linear) emit("do {");
@@ -785,7 +724,7 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
         usize slot = 0;
         for (const auto& v : items) if (!v.op.empty()) {
             String ptr = "__ftl_remap[" + std::to_string(slot++) + "]";
-            if (v.op != "+") continue;
+            if (!ops.local(v,simd)) continue;
             String flag = "((unsigned char*)" + ptr + ")[sizeof(" + v.type + ")]";
             String dest = "*(" + v.type + "*)" + ptr;
             emit("if (!" + flag + ") {" + flag + " = 1; " + dest + " = 0;} " + dest + " += ");

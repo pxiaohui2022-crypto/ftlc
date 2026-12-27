@@ -34,23 +34,53 @@ Var* Parser::reflected_parameter(Func* f, usize index) {
     return nullptr;
 }
 
-Expr* Parser::reflection_scope(StringView name, SrcLoc loc) {
+// The evaluation point of default arguments and aggregate member
+// initializers is the use site. Preserve it separately from name lookup.
+Parser::MetaPoint Parser::reflection_point() {
+    if (meta_point_ && fn_ == meta_point_->active) return *meta_point_;
     Func* f = fn_ == consteval_block_fn_ ? reflection_outer_fn_ : fn_;
-    if (f == global_init_) f = nullptr;
+    if (f == global_init_ || f == trailing_fn_) f = nullptr;
+    Type* cls = f && f->cls && f->cls->sd && f->cls->sd->is_closure ? f->cls
+        : cur_class_ ? cur_class_ : f && f->cls ? f->cls : body_class_;
+    return {fn_, f, cls, body_class_, friend_class_, f ? f->ns : cls ? cls->sd->ns : cur_ns_};
+}
+
+Expr* Parser::reflection_scope(StringView name, SrcLoc loc) {
+    MetaPoint p = reflection_point();
     if (name == "current_function") {
-        if (!f) fatal(loc, "current scope does not represent a function");
-        return reflect_entity(reflected_function(f), loc);
+        if (p.implicit) {
+            reflect_specials(p.cls);
+            for (const auto& m : meta_members_[p.cls->sd])
+                if (m.kind == MetaKind::Function && m.function->is_ctor && m.function->defaults_from(0))
+                    return reflect_entity(m, loc);
+        }
+        if (!p.fn) return reflection_query(name, int_lit(0, meta_info_, loc), nullptr, meta_info_, loc);
+        return reflect_entity(reflected_function(p.fn), loc);
     }
-    Type* cls = cur_class_ ? cur_class_ : f && f->cls ? f->cls : body_class_;
     if (name == "current_class") {
-        if (!cls) fatal(loc, "current scope does not represent a class");
-        return reflect_entity({MetaKind::Type, cls}, loc);
+        if (!p.cls) return reflection_query(name, int_lit(0, meta_info_, loc), nullptr, meta_info_, loc);
+        return reflect_entity({MetaKind::Type, p.cls}, loc);
     }
-    return reflect_entity({MetaKind::Namespace, void_type, f ? f->ns : cls ? cls->sd->ns : cur_ns_}, loc);
+    return reflect_entity({MetaKind::Namespace, void_type, p.ns}, loc);
 }
 
 Expr* Parser::reflect_named_entity(const Entry* entry, usize last, SrcLoc loc) {
     if (!entry) return nullptr;
+    if (entry->depth && entry->value == block_extern_mark
+        && (entry->kind == EntryKind::Func || entry->kind == EntryKind::Var))
+        fatal(loc, "cannot reflect a block-scope extern declaration of '{}'", interner().name(peek(last).sym));
+    if (!entry->depth && !entry->member && entry->p
+        && (entry->kind == EntryKind::Func || entry->kind == EntryKind::Template)) {
+        u32 target = entry->kind == EntryKind::Func ? static_cast<Func*>(entry->p)->ns
+                                                     : static_cast<TemplateDef*>(entry->p)->ns;
+        // [namespace.udecl] A using-declaration in the enclosing namespace
+        // is transparent only through inline or unnamed namespaces.
+        while (target != entry->ns) {
+            if (!target || target >= nss_.size() || (!nss_[target].inl && nss_[target].sym))
+                fatal(loc, "'^^' cannot be applied to a using-declaration");
+            target = nss_[target].parent;
+        }
+    }
     if (entry->kind == EntryKind::EnumConst && entry->p) {
         Type* t = static_cast<Type*>(entry->p);
         if (const auto* values = enum_scope(t))
@@ -102,8 +132,10 @@ Expr* Parser::reflect_named_entity(const Entry* entry, usize last, SrcLoc loc) {
 }
 
 Expr* Parser::reflect_qualified_entity(Type* t, usize k, SrcLoc loc) {
-    while (t && peek(k).kind == Tok::ColonColon && peek(k + 1).kind == Tok::Ident) {
-        u32 name = peek(k + 1).sym;
+    while (t && peek(k).kind == Tok::ColonColon
+           && (peek(k + 1).kind == Tok::Ident || peek(k + 1).kind == Tok::Tilde)) {
+        bool dtor = peek(k + 1).kind == Tok::Tilde;
+        u32 name = dtor ? S_dtor : peek(k + 1).sym;
         k += 2;
         if (name == S_operator) {
             usize saved = pos_;
@@ -115,6 +147,16 @@ Expr* Parser::reflect_qualified_entity(Type* t, usize k, SrcLoc loc) {
         t = Types::unqual(t);
         complete_grown(t);
         if (t->is_struct() && t->sd) {
+            if (dtor) {
+                if (peek(k).kind != Tok::Ident) fatal(loc, "expected a class name after '~'");
+                u32 sym = peek(k++).sym;
+                if (sym != t->sd->name && !(t->sd->tmpl && sym == t->sd->tmpl->name)) {
+                    Type* alias = t->sd->nested_named(sym);
+                    if (!alias) alias = typedef_named(sym);
+                    if (!alias || !alias->is_class() || alias->sd != t->sd)
+                        fatal(loc, "destructor name does not match the reflected class");
+                }
+            }
             if (Expr* e = reflect_member_template(t, name, k, loc)) return e;
             if (Type* nested = t->sd->nested_named(name)) {
                 if (peek(k).kind == Tok::ColonColon) {
@@ -133,12 +175,6 @@ Expr* Parser::reflect_qualified_entity(Type* t, usize k, SrcLoc loc) {
                 pos_ += k;
                 return e;
             }
-            for (usize i = 0; i < t->sd->fields.size(); ++i) {
-                if (t->sd->fields[i].name != name) continue;
-                check_member_access(t, name, loc);
-                pos_ += k;
-                return reflect_entity({MetaKind::Member, t, i}, loc);
-            }
         }
         if (const auto* values = enum_scope(t))
             for (usize i = 0; i < values->size(); ++i)
@@ -151,25 +187,35 @@ Expr* Parser::reflect_qualified_entity(Type* t, usize k, SrcLoc loc) {
     return nullptr;
 }
 
-Expr* Parser::reflect_class_entity(Type* owner, u32 name, SrcLoc loc) {
+Expr* Parser::reflect_class_entity(Type* owner, u32 name, SrcLoc loc, Type* naming) {
     owner = Types::unqual(owner);
+    if (!naming) naming = owner;
     StructDef* sd = owner->sd;
+    if (contains(sd->using_members, name))
+        fatal(loc, "'^^' cannot be applied to a using-declaration");
+    Type* scope = cur_class_ ? cur_class_ : fn_ ? fn_->cls : nullptr;
+    Type* object = scope && scope->sd && derives_from(scope->sd, naming->sd) ? scope : nullptr;
+    for (usize i = 0; i < sd->fields.size(); ++i) {
+        if (sd->fields[i].name != name) continue;
+        check_member_access(naming, name, loc, object);
+        return reflect_entity({MetaKind::Member, owner, i}, loc);
+    }
     for (const auto& e : sd->enumerators) {
         if (e.sym != name) continue;
-        check_member_access(owner, name, loc);
+        check_member_access(naming, name, loc);
         if (const auto* values = enum_scope(e.ty))
             for (usize i = 0; i < values->size(); ++i)
                 if ((*values)[i].first == name) return reflect_entity({MetaKind::Enumerator, e.ty, i}, loc);
     }
     for (auto& [sym, v] : sd->statics) {
         if (sym != name) continue;
-        check_member_access(owner, name, loc);
+        check_member_access(naming, name, loc);
         MetaEntity m{MetaKind::Variable, owner};
         m.variable = v;
         return reflect_entity(m, loc);
     }
     if (Type* nested = sd->nested_named(name)) {
-        check_member_access(owner, name, loc);
+        check_member_access(naming, name, loc);
         return reflect_entity(nested_entity(owner, name, nested), loc);
     }
     Func* found = nullptr;
@@ -180,7 +226,8 @@ Expr* Parser::reflect_class_entity(Type* owner, u32 name, SrcLoc loc) {
     }
     // Deleted declarations are kept outside the normal method table.
     // Include them in reflection lookup and in overload-set ambiguity.
-    if (sd->complete && sd->default_cmp == 2 && interner().name(name) == "operator==")
+    if (sd->complete && (name == S_dtor || name == S_assign
+        || (sd->default_cmp == 2 && interner().name(name) == "operator==")))
         reflect_specials(owner);
     if (auto it = meta_members_.find(sd); it != meta_members_.end())
         for (const auto& m : it->second) {
@@ -191,10 +238,28 @@ Expr* Parser::reflect_class_entity(Type* owner, u32 name, SrcLoc loc) {
             found = f;
         }
     if (found) {
-        check_func_access(owner, found, loc);
+        check_func_access(naming, found, loc, object);
         return reflect_entity(reflected_function(found), loc);
     }
-    return nullptr;
+    // A derived-name qualifier affects access checking but the reflection
+    // denotes the original declaration in the base.
+    Expr* inherited = nullptr;
+    if (name != S_dtor) for (const BaseSpec& b : sd->bases) {
+        if (!b.ty->is_class() || !b.ty->sd) continue;
+        // A declaration in a more derived branch hides the lookup set of
+        // a virtual base shared with that branch ([class.member.lookup]).
+        if (b.is_virtual && any_of(sd->bases, [&](const BaseSpec& other) {
+                if (&other == &b || !other.ty->is_class() || !other.ty->sd) return false;
+                auto* derived = other.ty->sd;
+                return derives_from(derived, b.ty->sd) && (own_access(derived, {name, nullptr, nullptr}) != 4
+                       || !methods_named(derived, name).empty());
+            })) continue;
+        Expr* e = reflect_class_entity(b.ty, name, loc, naming);
+        if (!e) continue;
+        if (inherited && e->ival != inherited->ival) fatal(loc, "ambiguous reflected member");
+        inherited = e;
+    }
+    return inherited;
 }
 
 Expr* Parser::reflected_member_pointer(MetaEntity m, SrcLoc loc) {
@@ -407,7 +472,7 @@ Expr* Parser::entity_query(StringView name, MetaEntity m, i64 access, SrcLoc loc
     if (name == "has_default_member_initializer") return pred(member && (member->init || member->init_pos));
     if (name == "is_virtual") return pred(f ? f->is_virtual : m.kind == MetaKind::Base && m.owner->sd->bases[m.index].is_virtual);
     if (name == "is_pure_virtual") return pred(f && f->is_pure);
-    if (name == "is_override") return pred(f && f->is_override);
+    if (name == "is_override") return pred(f && f->cls && f->is_virtual && overrides_virtual(f, f->cls->sd));
     if (name == "is_final") return pred(f ? f->is_final : t && t->is_struct() && t->sd && t->sd->is_final);
     if (name == "is_explicit") return pred(f && f->is_explicit);
     if (name == "is_deleted") return pred(f && entity_deleted(f));
@@ -435,7 +500,7 @@ Expr* Parser::entity_query(StringView name, MetaEntity m, i64 access, SrcLoc loc
         return pred(name == "is_conversion_function" ? conversion
                     : name == "is_literal_operator" ? literal : op && !conversion && !literal);
     }
-    if (name == "is_defaulted") return pred(f && f->defaulted);
+    if (name == "is_defaulted") return pred(f && (f->defaulted || (f->implicit && f->method == S_dtor)));
     if (name == "is_user_declared") return pred(f && !f->implicit);
     if (name == "is_user_provided") return pred(f && !f->implicit && !f->defaulted && !entity_deleted(f));
     if (name == "is_noexcept") {

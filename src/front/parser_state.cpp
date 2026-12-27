@@ -1007,6 +1007,22 @@ bool Parser::module_exposure_body() const {
     return !first.line || fn_->loc.line < first.line || (fn_->loc.line == first.line && fn_->loc.col < first.col);
 }
 
+// [basic.link] An implicit instantiation appears in the importing TU.
+// Unlike a non-inline function body, it cannot name entities local to
+// the provider. Explicit instantiations retain their definition site.
+bool Parser::imported_instantiation() const {
+    return fn_ && fn_->inst_of && !fn_->runtime && !fn_->on_placeholders
+        && parse_setup.native_module_imported && parse_setup.native_module_imported(fn_->loc)
+        && !native_instance_funcs_.contains(fn_) && !native_explicit_funcs_.contains(fn_);
+}
+
+void Parser::check_imported_type(const Type* type, const Token& token) const {
+    if (type && type->is_class() && type->sd && imported_local_types_.contains(type->sd)
+        && imported_instantiation())
+        fatal(token.loc(), "instantiation exposes TU-local type '{}'",
+              interner().name(token.kind == Tok::Ident ? token.sym : type->sd->name));
+}
+
 void Parser::declare(u32 sym, EntryKind kind, void* p, i64 value, SrcLoc loc) {
     // Namespace declarations in a dependency can conflict with a later
     // declaration in this scope even when lookup cannot name the namespace.
@@ -1016,7 +1032,12 @@ void Parser::declare(u32 sym, EntryKind kind, void* p, i64 value, SrcLoc loc) {
             if (!e.depth && e.kind == EntryKind::Namespace && module_scope(e.ns) && nss_[u32(e.value)].sym == sym
                 && same_module_scope(e.ns, cur_ns_))
                 fatal(loc, "'{}' redeclared as a different kind of entity", interner().name(sym));
-    if (!parse_setup.native_module_init.empty() && kind == EntryKind::Var && p && !depth() && !class_body_depth_
+    if (parse_setup.native_module_imported && kind == EntryKind::Type && p && !depth() && !class_body_depth_
+        && !in_runtime() && internal_namespace(cur_ns_) && parse_setup.native_module_imported(loc)) {
+        auto* t = static_cast<Type*>(p);
+        if (t->is_class() && t->sd && t->sd->ns == cur_ns_) imported_local_types_.insert(t->sd);
+    }
+    if (parse_setup.native_module_imported && kind == EntryKind::Var && p && !depth() && !class_body_depth_
         && !in_runtime() && !bringing_ && (decl_internal_ || internal_namespace(cur_ns_)))
         module_local_vars_.insert(static_cast<const Var*>(p));
     if (!parse_setup.native_module_init.empty() && kind == EntryKind::Var && p && depth() && !class_body_depth_

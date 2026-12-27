@@ -535,9 +535,9 @@ constexpr byte& operator<<=(byte& a, int s) { return a = a << s; }
 constexpr byte& operator>>=(byte& a, int s) { return a = a >> s; }
 template <class T> T* launder(T* p) { return p; }
 template <class T> T* __builtin_launder(T* p) { return p; }
-template <class T> constexpr T* addressof(T& x) { return (T*)&reinterpret_cast<char&>(x); }
+template <class T> constexpr T* addressof(T& x) noexcept { return __builtin_ftl_address(x); }
 template <class T> const T* addressof(const T&&) = delete;
-template <class T> constexpr T* __builtin_addressof(T& x) { return (T*)&reinterpret_cast<char&>(x); }
+template <class T> constexpr T* __builtin_addressof(T& x) noexcept { return __builtin_ftl_address(x); }
 inline bool is_constant_evaluated() { return __builtin_is_constant_evaluated(); }
 enum class align_val_t : unsigned long {};
 struct default_sentinel_t {};

@@ -138,6 +138,60 @@ static usize tparam_index(const TemplateDef* t, u32 sym) {
     return SIZE_MAX;
 }
 
+// Function template bodies are parsed lazily. Diagnose syntax whose meaning
+// is fixed at the definition, before binding parameters to concrete types.
+// Only unambiguous forms are checked here: e.g. x < n > (y) can be two
+// comparisons, whereas x < n > () has no right operand.
+static void check_dependent_names(const Vec<Token>& toks, const TemplateDef* td, usize lp, usize body) {
+    usize end = bracket_close(toks.data(), toks.size(), body);
+    if (end <= body || toks[end].kind != Tok::RBrace || toks[lp].kind != Tok::LParen) return;
+    auto param = [&](usize k) {
+        return toks[k].kind == Tok::Ident && tparam_index(td, toks[k].sym) != SIZE_MAX;
+    };
+    Vec<u32> objects, refs;
+    for (auto [begin, last] : param_ranges(toks, lp)) {
+        usize id = param_name(toks, begin, last);
+        if (!id) continue;
+        while (begin < id && (toks[begin].kind == Tok::KwConst || toks[begin].kind == Tok::KwVolatile)) ++begin;
+        if (!param(begin)) continue;
+        while (++begin < id && (toks[begin].kind == Tok::Star || toks[begin].kind == Tok::Amp
+                                || toks[begin].kind == Tok::AmpAmp || toks[begin].kind == Tok::KwConst
+                                || toks[begin].kind == Tok::KwVolatile)) {}
+        if (begin == id) objects.push_back(toks[id].sym);
+    }
+    auto empty_call = [&](usize lt) {
+        if (toks[lt].kind != Tok::Lt) return false;
+        usize p = skip_group(toks, lt);
+        return p > lt + 1 && p + 1 < end && toks[p].kind == Tok::LParen && toks[p+1].kind == Tok::RParen;
+    };
+    for (usize k = body + 1; k < end; ++k) {
+        Tok t = toks[k].kind;
+        // A nested block can introduce a new binding for a parameter name.
+        if (t == Tok::LBrace) { k = skip_group(toks, k) - 1; continue; }
+        if (t == Tok::Ident && k + 4 < end) {
+            Tok op = toks[k+1].kind;
+            if (op == Tok::Assign && toks[k+2].kind == Tok::Caret && toks[k+3].kind == Tok::Caret && param(k+4))
+                refs.push_back(toks[k].sym);
+            if (((op == Tok::ColonColon && param(k))
+                 || ((op == Tok::Dot || op == Tok::Arrow) && contains(objects, toks[k].sym)))
+                && !(toks[k+1].suffix & SufTemplateNext) && toks[k+2].kind == Tok::Ident && empty_call(k+3))
+                error(toks[k+2].loc(), "expected 'template' before a dependent template name");
+        }
+        if (t != Tok::LBrack || toks[k+1].kind != Tok::Colon) continue;
+        usize after = skip_group(toks, k);
+        if (after >= end || after < k + 5) continue;
+        usize operand = k + 2;
+        if (toks[operand].kind == Tok::Caret && toks[operand+1].kind == Tok::Caret) operand += 2;
+        if (!param(operand) && !(toks[operand].kind == Tok::Ident && contains(refs, toks[operand].sym))) continue;
+        Tok before = toks[k-1].kind;
+        if (before != Tok::KwTemplate && !(toks[k-1].suffix & SufTemplateNext) && empty_call(after))
+            error(toks[k].loc(), "expected 'template' before a dependent template splice");
+        if ((before == Tok::LBrace || before == Tok::Semi) && after + 2 < end
+            && toks[after].kind == Tok::ColonColon && toks[after+1].kind == Tok::Ident && toks[after+2].kind == Tok::Ident)
+            error(toks[k].loc(), "expected 'typename' before a dependent splice-qualified type");
+    }
+}
+
 static bool loose_param_token(const Token& t, const TemplateDef* td) {
     return t.kind == Tok::KwAuto || t.kind == Tok::Ellipsis
         || (t.kind == Tok::Ident
@@ -2784,7 +2838,11 @@ void Parser::template_decl(TemplateDef* pre) {
         next();
     }
     if (skipped) {
-    } else if (is(Tok::LBrace)) skip_method_body();
+    } else if (is(Tok::LBrace)) {
+        if (lex_options.reflection && !td->runtime && !td->static_data)
+            check_dependent_names(toks_, td, lp, pos_);
+        skip_method_body();
+    }
     else {
         td->fwd_decl = !owner && !td->static_data;
         if (is(Tok::Semi)) note_deleted_template(td, pos_);
@@ -4603,12 +4661,16 @@ bool Parser::const_copy_into(Var* g, Expr* init, Expr* c) {
 Var* Parser::nttp_object(Type* ty, Expr* init, SrcLoc loc) {
     Func* sv_fn = fn_;
     if (!fn_) fn_ = global_init_func();
+    // The imaginary declaration T x = argument copy-initializes the
+    // parameter. In particular a string literal cannot use an explicit
+    // deduction guide or an explicit converting constructor.
+    bool array_arg = init->ty->kind == TypeKind::Array;
     if (is_ctad_placeholder(ty) && init->ty->is_class() && init->ty->sd->tmpl == ty->tmpl) {
         ty = Types::unqual(init->ty);
     } else if (is_ctad_placeholder(ty)) {
         Vec<Expr*> args{init};
         if (init->kind == ExprKind::InitList) args = init->args();
-        ty = ctad_deduce(ty, args, loc);
+        ty = ctad_deduce(ty, args, loc, array_arg, array_arg);
     }
     if (!structural(ty)) fatal(loc, "'{}' cannot be a template argument: it is not a structural type", Types::display(ty));
     Var* g = nttp_global(ty, nullptr, 0);
@@ -4619,7 +4681,7 @@ Var* Parser::nttp_object(Type* ty, Expr* init, SrcLoc loc) {
         c = init_object(g, init, loc);
     } else {
         Vec<Expr*> args{init};
-        c = construct(ty, var_ref(g, loc), args, loc);
+        c = construct(ty, var_ref(g, loc), args, loc, array_arg ? InitKind::Copy : InitKind::Direct);
     }
     fn_ = sv_fn;
     if (!c || !const_copy_into(g, init, c)) {
@@ -9479,9 +9541,9 @@ bool Parser::native_instantiation(bool declaration) {
         // hierarchy to use ordinary, naturally aligned subobjects.
         auto natural = [&](auto& self, Type* cls) -> bool {
             const StructDef& sd = *cls->sd;
-            if (!sd.complete || sd.polymorphic || sd.packed_layout || sd.pragma_pack || sd.lib_base || sd.is_union
+            if (!sd.complete || (sd.polymorphic && !native_vtables_.contains(&sd)) || sd.packed_layout || sd.pragma_pack || sd.lib_base || sd.is_union
                 || !sd.unnamed_bits.empty() || !sd.vbases.empty()) return false;
-            u32 align = 1;
+            u32 align = sd.polymorphic ? 8 : 1;
             for (const BaseSpec& b : sd.bases) {
                 if (b.is_virtual || !self(self, b.ty) || b.offset % b.ty->align) return false;
                 align = max(align, b.ty->align);
@@ -9494,8 +9556,8 @@ bool Parser::native_instantiation(bool declaration) {
             }
             return cls->align == align && align <= 8;
         };
-        if (t->sd->polymorphic || t->sd->packed_layout || t->sd->pragma_pack
-            || (!t->sd->bases.empty() && !natural(natural, t)))
+        if (t->sd->packed_layout || t->sd->pragma_pack
+            || ((t->sd->polymorphic || !t->sd->bases.empty()) && !natural(natural, t)))
             fatal(loc, "--native-object: unsupported explicit class instantiation layout");
         if (member) {
             expect(Tok::ColonColon);
@@ -9538,6 +9600,12 @@ bool Parser::native_instantiation(bool declaration) {
         }
         if (native_instance_classes_.contains(t)) fatal(loc, "duplicate explicit instantiation of class");
         if (define) native_instance_classes_.insert(t);
+        if (auto it = native_vtables_.find(t->sd); it != native_vtables_.end()) {
+            it->second.suppressed = !define;
+            it->second.required |= define;
+            if (Func* dtor = t->sd->dtor; dtor && dtor->is_virtual && (dtor->implicit || dtor->defaulted))
+                native_instance_funcs_[dtor] = define;
+        }
         for (auto [id, g] : t->sd->statics)
             if (native_template_statics_.contains(g) && (native_instance_data_.contains(g) || !g->undefined)) data(g);
         for (Func* m : t->sd->methods)

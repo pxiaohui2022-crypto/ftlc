@@ -102,7 +102,8 @@ static inline void __ftl_omp_c_dim(unsigned long* first,unsigned long* count,
             else copy(d.length);
             emit(");");
             emit(omp_c_integral(lo)+omp_c_integral(n));
-            emit("if ("+lo+"<0 || "+n+"<=0) __builtin_trap();");
+            if (!r.task || k || !d.single) emit("if ("+lo+"<0) __builtin_trap();");
+            emit("if ("+n+"<=0) __builtin_trap();");
             emit("__ftl_omp_c_dim(&"+r.lo()+",&"+r.count()+","+lo+","+n+","+extent+");");
             array+="[0]";
         }

@@ -544,6 +544,7 @@ DeclSpec Parser::decl_spec() {
     };
     DeclSpec ds;
     if (!lone_type_name(ds)) ds = decl_spec_impl();
+    if (!imported_local_types_.empty()) check_imported_type(ds.ty, toks_[start]);
     if (lex_options.cxx26 && is(Tok::Ellipsis) && peek(1).kind == Tok::LBrack && ds.ty && ds.ty->kind == TypeKind::TParam
         && ds.ty->pack && ds.ty->count == Type::unknown_count && !ds.ty->ntv) {
         Type* pack = ds.ty;
@@ -909,8 +910,7 @@ DeclSpec Parser::decl_spec_impl(Type* base) {
                         base = !cxx() && n == "typeof_unqual" ? unqualified_type(e->ty, false) : e->ty;
                         if (e->kind == ExprKind::FuncRef && e->fn && base->kind == TypeKind::Func)
                             base = visible_func_type(e->fn);
-                        if (e->kind == ExprKind::Var && !vla_types_.empty())
-                            if (auto it = vla_types_.find(e->var); it != vla_types_.end()) base = it->second;
+                        if (Type* array = vla_type_of(e)) base = array;
                         if (!cxx() && (base->kind == TypeKind::Array || base->is_ptr()) && has_effects(e)) {
                             Type* top = nullptr;
                             Type** link = &top;
@@ -927,9 +927,9 @@ DeclSpec Parser::decl_spec_impl(Type* base) {
                             }
                         }
                     }
-                    // A C OpenMP array reduction operates on its leaf type.
+                    // An OpenMP array reduction operates on its leaf type.
                     // Only the compiler-generated typeof carries this marker.
-                    if (!cxx() && (t.suffix & SufOmpReduction))
+                    if (t.suffix & SufOmpReduction)
                         while (base->kind == TypeKind::Array) base = base->base;
                     expect(Tok::RParen);
                     continue;
@@ -1824,6 +1824,19 @@ Type* Parser::out_of_class_nested() {
     return in;
 }
 
+// A base-specifier and a mem-initializer-id take a class-or-decltype.
+// 'typename' can introduce a computed type, but cannot qualify the name
+// when the splice is the nested-name-specifier of a qualified type.
+void Parser::check_implicit_type_name(usize k) {
+    if (toks_[k].kind != Tok::KwTypename || in_runtime()) return;
+    if (lex_options.reflection && toks_[k+1].kind == Tok::LBrack && toks_[k+2].kind == Tok::Colon) {
+        usize after = top_next(k + 1);
+        if (toks_[after].kind == Tok::Lt) after = angle_end(after);
+        if (after && toks_[after].kind != Tok::ColonColon) return;
+    }
+    error(toks_[k].loc(), "'typename' is not permitted before a qualified base or member initializer");
+}
+
 void Parser::skip_to_class_body(const TemplateDef* td) {
     usize k = pos_;
     for (int angles = 0, nested = 0, count = 1;; ++k) {
@@ -1833,7 +1846,10 @@ void Parser::skip_to_class_body(const TemplateDef* td) {
             k = pos_ - 1, angles = nested = count = 0;
             continue;
         }
-        if (t == Tok::LParen) {
+        if (t == Tok::LBrack && lex_options.reflection && toks_[k + 1].kind == Tok::Colon) {
+            usize end = closer(k);
+            if (toks_[end].kind == Tok::RBrack) k = end;
+        } else if (t == Tok::LParen) {
             ++nested;
         } else if (t == Tok::RParen || t == Tok::RBrace) {
             --nested;
@@ -1842,6 +1858,14 @@ void Parser::skip_to_class_body(const TemplateDef* td) {
             ++nested;
         } else if (nested <= 0) {
             if (t == Tok::Semi && angles <= 0) break;
+            if (td && t == Tok::KwTypename && !angles && k > pos_) {
+                usize j = k;
+                while (j > pos_ && toks_[j-1].kind == Tok::Ident
+                       && (toks_[j-1].sym == S_public || toks_[j-1].sym == S_private
+                           || toks_[j-1].sym == S_protected || toks_[j-1].sym == S_virtual)) --j;
+                if (j > pos_ && (toks_[j-1].kind == Tok::Colon || toks_[j-1].kind == Tok::Comma))
+                    check_implicit_type_name(k);
+            }
             if (t != Tok::Lt || angles <= 0 || !lt_compares(k, td)) angles += count * angle_nesting(t);
         }
     }
@@ -1859,11 +1883,25 @@ void Parser::skip_method_body() {
     for (;;) {
         if (is(Tok::LBrace)) {
             Tok prev = toks_[pos_ - 1].kind;
-            if (!(inits && (prev == Tok::Ident || prev == Tok::Gt || prev == Tok::Shr))) break;
+            if (!(inits && (prev == Tok::Ident || prev == Tok::Gt || prev == Tok::Shr || prev == Tok::RBrack))) break;
             skip_braces();
             continue;
         }
         if (is(Tok::Colon)) inits = true;
+        if (inits && is(Tok::Lt)) {
+            if (usize after = angle_end(pos_)) {
+                skip_to(after - 1);
+                continue;
+            }
+        }
+        if (inits && (is(Tok::Colon) || is(Tok::Comma)))
+            check_implicit_type_name(pos_ + 1);
+        if (splice_at()) {
+            usize end = closer(pos_);
+            if (toks_[end].kind != Tok::RBrack) fatal(peek().loc(), "unterminated splice");
+            skip_to(end);
+            continue;
+        }
         if (is(Tok::Eof)) fatal(peek().loc(), "unterminated member function");
         if (is(Tok::LParen)) {
             skip_parens();
@@ -2697,6 +2735,7 @@ Type* Parser::lone_type_id() {
     const Entry* e = lookup_here(t.sym);
     Type* b = e && e->kind == EntryKind::Type ? static_cast<Type*>(e->p) : nullptr;
     if (!b || b->cv || (b->is_struct() && b->sd->deprecated)) return nullptr;
+    if (!imported_local_types_.empty()) check_imported_type(b, t);
     usize at = pos_;
     param_spec_ = false;
     maybe_check_std_prefix();
@@ -5938,7 +5977,8 @@ bool Parser::omp_threadprivate(StructDef* owner) {
         if (cxx() && (!trivially_default_constructible(v->ty->elem()) || destroy_runs_code(v->ty)))
             fatal(id.loc(),"nontrivial OpenMP groupprivate object is not supported");
         if (omp_groupprivate_vars_.contains(v)) fatal(id.loc(),"duplicate OpenMP groupprivate variable");
-        if (omp_declare_target_.contains(v)) fatal(id.loc(),"conflicting OpenMP groupprivate and declare target");
+        if (omp_target_storage_.contains(v) && omp_target_storage_.at(v)!=TargetStorage::Local)
+            fatal(id.loc(),"conflicting OpenMP groupprivate and declare target");
         if (!nohost) {
             omp_groupprivate_vars_.insert(v);
             omp_declare_target_.insert(v);
@@ -6067,6 +6107,7 @@ void Parser::top_level() {
             u32 name = next().sym;
             usize alias_pos = pos_;
             next();
+            Override alias(module_alias_type_, parse_setup.native_module_imported && parse_setup.native_module_imported(loc));
             decl_types_lazy_ = !in_runtime();
             Type* t = alias_type();
             decl_types_lazy_ = false;
@@ -6361,6 +6402,19 @@ void Parser::top_level() {
             else if (e && e->kind == EntryKind::Namespace)
                 for (u32 k = 1; k < nss_.size() && !here; ++k)
                     if (nss_[k].sym == n && member_here(k)) here = k;
+            auto create = [&](u32 name, bool is_inline) {
+                auto is_ns = [](const Entry& x) { return x.kind == EntryKind::Namespace; };
+                if (name < table_.size() && any_of(table_[name], is_ns))
+                    ns_dup_syms_.resize(max<usize>(ns_dup_syms_.size(), name + 1)), ns_dup_syms_[name] = true;
+                nss_.push_back({name, cur_ns_, is_inline, false, {}, {}, toks_[pos_ - 1].loc()});
+                inline_nss_ |= is_inline;
+                u32 id = u32(nss_.size() - 1);
+                if ((in_user_std || in_user_std_) && cur_ns_ == 0
+                    && (interner().name(name) == "ranges" || interner().name(name) == "views"))
+                    std_ranges_ns_.push_back(id);
+                declare(name, EntryKind::Namespace, nullptr, id, peek().loc());
+                cur_ns_ = id;
+            };
             if (here) {
                 cur_ns_ = here;
             } else {
@@ -6368,17 +6422,30 @@ void Parser::top_level() {
                     && !in_runtime())
                     error(toks_[pos_ - 1].loc(), "redefinition of '{}' as a different kind of entity: a namespace",
                           interner().name(n));
-                auto is_ns = [](const Entry& x) { return x.kind == EntryKind::Namespace; };
-                if (n < table_.size() && any_of(table_[n], is_ns))
-                    ns_dup_syms_.resize(max<usize>(ns_dup_syms_.size(), n + 1)), ns_dup_syms_[n] = true;
-                nss_.push_back({n, cur_ns_, inl, false, {}, {}, toks_[pos_ - 1].loc()});
-                inline_nss_ |= inl;
-                u32 id = u32(nss_.size() - 1);
-                if ((in_user_std || in_user_std_) && cur_ns_ == 0
-                    && (interner().name(n) == "ranges" || interner().name(n) == "views"))
-                    std_ranges_ns_.push_back(id);
-                declare(n, EntryKind::Namespace, nullptr, id, peek().loc());
-                cur_ns_ = id;
+                // [namespace.def.general] Reopening a namespace can find
+                // it in an inline ancestor from an earlier module fragment.
+                // Mirror only its namespace path in this visibility scope.
+                if (e && e->kind == EntryKind::Namespace && !e->p && !e->depth
+                    && parse_setup.native_module_dependency && parse_setup.native_module_imported(toks_[pos_ - 1].loc())
+                    && module_scope(e->ns) != module_scope(cur_ns_)) {
+                    u32 target = u32(e->value), parent = nss_[target].parent;
+                    Vec<u32> path;
+                    while (parent && nss_[parent].inl && nss_[parent].sym && !same_module_scope(parent, cur_ns_)) {
+                        path.push_back(nss_[parent].sym);
+                        parent = nss_[parent].parent;
+                    }
+                    if (same_module_scope(parent, cur_ns_)) {
+                        inl |= nss_[target].inl;
+                        while (!path.empty()) {
+                            u32 name = take_back(path);
+                            const Entry* prior = lookup_in(cur_ns_, name, false);
+                            if (prior && prior->kind == EntryKind::Namespace && !prior->p && prior->ns == cur_ns_)
+                                cur_ns_ = u32(prior->value);
+                            else create(name, true);
+                        }
+                    }
+                }
+                create(n, inl);
             }
             if (view_filter_ && !in_runtime() && cxx()) {
                 auto& v = tu_view_decls_[ns_view_key(cur_ns_)];
@@ -6716,7 +6783,11 @@ void Parser::top_level() {
                 else if (n == "wchar_t") ty = wchar_type;
             }
             note_module_alias(name, ty);
-            declare(name, EntryKind::Type, typedef_type(ty), c_decl_const_ ? Entry::c_const_typedef : alias_identity(name), dloc);
+            i64 alias = c_decl_const_ ? Entry::c_const_typedef : alias_identity(name);
+            Type* t = typedef_type(ty);
+            declare(name, EntryKind::Type, t, alias, dloc);
+            if (alias < 0 && !lx_.annotation_tokens.empty())
+                meta_named_annotations({MetaKind::Type, t, usize(-alias)}, name, ds.from, pos_);
         } else if (ty->kind == TypeKind::Func) {
             bool cv = ty->fn_const || (cxx() && last_vol_qual_);
             if ((cv || ty->mref) && !in_runtime())
@@ -6868,6 +6939,12 @@ void Parser::top_level() {
                 f = declare_func(decl_name, ty, dloc, params);
             }
             if (pending_simd_) attach_declare_simd(f, params);
+            if (omp_attached_target_ && !in_runtime()) {
+                if (omp_attached_target_->storage == TargetStorage::Link ||
+                    omp_attached_target_->storage == TargetStorage::Local)
+                    fatal(dloc,"OpenMP link and local clauses require variables");
+                omp_attached_target_->bound = true;
+            }
             if (variant_base || omp_pending_) {
                 if (ds.is_consteval || is(Tok::Assign))
                     fatal(dloc,"invalid OpenMP variant function");
@@ -7990,9 +8067,10 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     // An ordinary imported definition already has a complete type. Its
     // initializer may name TU-local helpers that cannot appear in the FMI.
     // Deduction and constant expressions still require the original tokens.
+    // A reference can be constant-initialized even without constexpr.
     bool import_storage = parse_setup.native_module_imported && parse_setup.native_module_imported(loc)
         && !decl_internal_ && !ds.is_inline && !ds.is_constexpr && !ds.is_auto
-        && ty->kind != TypeKind::Dep && !is_ctad_placeholder(ty) && !is_fn_ctad(ty)
+        && ty->kind != TypeKind::Dep && ty->kind != TypeKind::Ref && !is_ctad_placeholder(ty) && !is_fn_ctad(ty)
         && !(ty->kind == TypeKind::Array && ty->count < 0)
         && !(decl_const(ty, ds) && ty->is_integer());
     if (import_storage && (is(Tok::Assign) || is(Tok::LBrace) || is(Tok::LParen)))
@@ -8076,7 +8154,12 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         fresh = true;
         if (tu_main_lines_ && (!ds.is_extern || init || paren) && !ds.is_inline && !decl_internal_) tu_var_definition(g, loc, !init && !paren);
     }
-    if (!omp_target_regions_.empty() && !in_runtime()) omp_target_variable(g, false, loc);
+    if (omp_attached_target_ && !in_runtime()) {
+        if (omp_attached_target_->procedure) fatal(loc,"OpenMP declare target requires a procedure declaration");
+        omp_attached_target_->bound = true;
+        omp_target_variable(g, omp_attached_target_->storage, loc);
+    } else if (!omp_target_regions_.empty() && !in_runtime())
+        omp_target_variable(g, TargetStorage::Implicit, loc);
     if ((init || paren) && omp_groupprivate_vars_.contains(g))
         fatal(loc,"OpenMP groupprivate variable has an initializer");
     g->align = u16(max<u32>(g->align, ds.align));
@@ -8122,6 +8205,18 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         }
         if (!init) fatal(loc, "reference must be initialized");
         ref_array_elems(ty, init);
+        bool imported = g->undefined && parse_setup.native_module_imported && parse_setup.native_module_imported(loc);
+        if (imported && ty->base->kind == TypeKind::Func && comma_last(init)->kind == ExprKind::FuncRef) {
+            Expr* e = comma_last(init);
+            Func* f = target_overload(e, ty->base);
+            if (!f) f = e->fn;
+            // A TU-local function cannot supply a callback address in the importer.
+            if ((f->attrs & FnAttr::Internal) || internal_namespace(f->ns)) return;
+        }
+        if (!ds.is_auto && !in_runtime() && !ty->rref && ty->base->is_scalar()
+            && !((ty->pcv | ty->base->cv) & Type::cv_const) && init->kind == ExprKind::Deref
+            && points_to_const(init->a) && same_type(Types::unqual(init->ty), Types::unqual(ty->base)))
+            fatal(loc, "binding reference of type '{}' discards const qualifier", Types::display(ty));
         if (ty->rref && !in_runtime() && init->kind == ExprKind::Var && !init->xvalue && !init->var->prvalue
             && !init->var->is_temp && same_type(init->ty, ty->base))
             warning(Warn::RvalueRefToLvalue, init->loc, "cannot bind rvalue reference of type '{}' to an lvalue of type '{}'",
@@ -8129,6 +8224,16 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         if (Expr* c = static_ref_init(g, init, loc)) {
             if (!dynamic) fatal(loc, "global reference needs dynamic initialization");
             global_init_->body->list().push_back(expr_stmt(c, loc));
+        } else if (imported && ty->base->kind != TypeKind::Func
+                   && any_of(g->relocs, [&](const Var::Reloc& r) {
+                       return r.target && (module_local_vars_.contains(r.target)
+                           || (!r.target->undefined && !r.target->native_inline_local));
+                   })) {
+            // A private static or lifetime-extended temporary belongs to
+            // the defining TU. Keep the external reference opaque so the
+            // importer cannot substitute the address of its own copy.
+            g->relocs.clear();
+            g->has_init = false;
         }
         return;
     }
@@ -8185,7 +8290,7 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         }
         if (!c) fatal(loc, "cannot initialize the global '{}'", String(interner().name(g->name)));
         bool observable = full_dtor(ty) && ty->sd->dtor_observable;
-        if (ds.is_constexpr && const_eval_into(g, c, g->data)) {
+        if (ds.is_constexpr && const_eval_into(g, c, g->data, nullptr, true)) {
             check_consteval_relocs(g, loc);
             g->has_init = true;
             g->const_agg = true;
@@ -8278,8 +8383,13 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
             return;
         }
         if (init && !paren) check_owning_init(ty, init, OwnInit::Copy);
-        if (Expr* c = paren ? owning_ctor(g, args, loc) : init ? assign(var_ref(g, loc), init) : nullptr)
+        if (Expr* c = paren ? owning_ctor(g, args, loc) : init ? assign(var_ref(g, loc), init) : nullptr) {
+            if (ds.is_constexpr && ty->is_string() && const_eval_into(g, c, g->data, nullptr, true)) {
+                g->const_agg = g->has_init = true;
+                return;
+            }
             global_init_->body->list().push_back(expr_stmt(c, loc));
+        }
         if (Expr* d = ty->is_vector() && !g->tls ? register_static_dtor(g, nullptr, loc) : nullptr)
             global_init_->body->list().push_back(expr_stmt(d, loc));
         return;
@@ -8326,8 +8436,10 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
             return (t->is_scalar() || (t->is_class() && !full_dtor(t))) && !is_sf(t) && !is_i128(t);
         };
         bool computed = dynamic && !constant_init(c);
-        if (computed && ds.is_constexpr && ty->is_aggregate() && const_eval_data(c, ty, img, nullptr, union_output(g))) {
+        if (computed && ds.is_constexpr && ty->is_aggregate()
+            && const_eval_data(c, ty, img, lex_options.native_object ? &relocs : nullptr, union_output(g))) {
             g->data = std::move(img);
+            if (lex_options.native_object) g->relocs = std::move(relocs);
             g->has_init = true;
             g->const_agg = true;
             g->ro_image = const_object(ty, ds);
@@ -8911,6 +9023,13 @@ Expr* Parser::aggregate_init(Expr* obj, Expr* list) {
     Expr* seq = raw_storage(obj, loc);
     usize i = 0;
     usize elems_mark = live_.size();
+    // Omitted elements in a braced aggregate are initialized from {}.
+    // A nested aggregate's member initializers therefore use the same
+    // evaluation point, not a synthesized default constructor.
+    auto empty_aggregate = [&](Type* t) {
+        return cxx() && !list->lv_comma && t->is_class() && t->sd->user_class && !t->sd->is_union
+            && aggregate_class(t->sd);
+    };
     const BaseSpec* prev_base = nullptr;
     for (const BaseSpec& b : ty->sd->bases) {
         if (prev_base) track_constructed(seq, member(obj, prev_base->offset, prev_base->ty), prev_base->ty, loc, true);
@@ -8923,7 +9042,7 @@ Expr* Parser::aggregate_init(Expr* obj, Expr* list) {
             seq = comma(seq, a->kind != ExprKind::InitList ? copy_into(m, a, loc, true)
                              : needs_construction(b.ty) ? list_init(b.ty, m, a, loc)
                                                         : aggregate_init(m, a));
-        } else if (needs_construction(b.ty)) {
+        } else if (needs_construction(b.ty) && !empty_aggregate(b.ty)) {
             last_ctor_ = nullptr;
             Type *sv_cur = cur_class_, *sv_inh = inheriting_cls_;
             if (list->lv_comma && list->args().empty()) cur_class_ = inheriting_cls_ = Types::unqual(obj->ty);
@@ -9106,6 +9225,8 @@ Expr* Parser::aggregate_init(Expr* obj, Expr* list) {
                   Types::display(ty));
         } else if (f.ty->is_scalar()) {
             seq = comma(seq, assign(m, scalar_zero(f.ty, loc)));
+        } else if (empty_aggregate(f.ty)) {
+            seq = comma(seq, aggregate_init(m, mk(ExprKind::InitList, void_type, loc)));
         } else if (f.ty->copies_by_ctor()) {
             last_ctor_ = nullptr;
             Expr* c = value_construct(f.ty, m, loc);

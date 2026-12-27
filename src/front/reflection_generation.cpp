@@ -72,6 +72,8 @@ Expr* Parser::meta_generation_call(StringView name, Expr* arg, SrcLoc loc) {
     else if (init->kind == ExprKind::InitList) init = meta_options_init(init);
     else if (Types::unqual(init->ty) != meta_options_type_) fatal(init->loc, "expected std::meta::data_member_options");
     e->b = init;
+    if (name == "data_member_spec" && exc_active_ && !no_exc_check_ && live_.size() > exc_boundary_)
+        meta_unwind_[e] = exc_cleanup();
     return e;
 }
 
@@ -148,24 +150,11 @@ i64 Parser::meta_intern_options(MetaMemberOptions opts) {
     for (; k < meta_member_options_.size(); ++k) {
         const auto& o = meta_member_options_[k];
         if (o.name == opts.name && o.alignment == opts.alignment && o.width == opts.width
+            && o.bad_name == opts.bad_name && o.bad_alignment == opts.bad_alignment && o.bad_width == opts.bad_width
             && o.no_unique == opts.no_unique && o.annotations == opts.annotations) break;
     }
     if (k == meta_member_options_.size()) meta_member_options_.push_back(std::move(opts));
     return i64(k);
-}
-
-Expr* Parser::meta_member_spec(MetaEntity m, i64 index, SrcLoc loc) {
-    Type* t = m.owner;
-    if (m.kind != MetaKind::Type || t->kind == TypeKind::Void || t->kind == TypeKind::Func)
-        fatal(loc, "data_member_spec requires an object or reference type");
-    if (index < 0 || u64(index) >= meta_member_options_.size()) fatal(loc, "invalid data member options");
-    const MetaMemberOptions& o = meta_member_options_[usize(index)];
-    if (!o.name && (o.width < 0 || !o.annotations.empty()))
-        fatal(loc, "an unnamed data member must be an unannotated bit-field");
-    if (o.width >= 0 && (!t->is_integer() || o.alignment || o.no_unique || (!o.width && o.name) || (!o.name && t->cv)))
-        fatal(loc, "invalid bit-field data member specification");
-    if (o.alignment && o.alignment < t->align) fatal(loc, "member alignment is weaker than its natural alignment");
-    return reflect_entity({MetaKind::DataSpec, t, usize(index)}, loc);
 }
 
 i64 Parser::meta_define_aggregate(i64 id, const Vec<i64>& specs, SrcLoc loc) {

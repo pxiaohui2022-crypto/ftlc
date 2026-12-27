@@ -185,7 +185,27 @@ reject() {
     if "$c" -std=c17 -fopenmp -c bad.c -o bad.o 2>err; then exit 1; fi
     grep -q "$3" err
 }
-reject 'parallel' '{ escape(2); }' 'may escape OpenMP worker'
+# A separately compiled function is callable. Its exception boundary is
+# checked by native_omp_virtual.sh using a throwing C-linkage definition.
+cat >foreign.c <<'EOF'
+extern void escape(int);
+void work(void) {
+    #pragma omp parallel num_threads(3)
+    { escape(2); }
+}
+EOF
+cat >record.c <<'EOF'
+extern void work(void);
+static int sum;
+void escape(int v) {
+    #pragma omp atomic update
+    sum+=v;
+}
+int main(void) { work(); return sum!=6; }
+EOF
+"$host" -fopenmp -c record.c -o record.o
+"$c" -std=c17 -fopenmp foreign.c record.o -o foreign
+./foreign
 reject 'parallel' '{ return 2; }' 'control flow'
 reject 'parallel num_threads(1.5)' '{}' 'integral OpenMP thread count'
 reject 'parallel for' 'for(double i=0; i<5; ++i) {}' 'integral OpenMP'

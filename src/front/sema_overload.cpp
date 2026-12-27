@@ -419,6 +419,9 @@ void Parser::add_sret_param(Type*& fty, Vec<Var*>& params, const Type* shared) {
 
 Func* Parser::declare_func(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& params) {
     Func* f = declare_func_impl(name, ty, loc, params);
+    // Pure C declarations do not set the C++ extern "C" linkage bit.
+    if (lex_options.native_object && !cxx() && !decl_internal_ && !lx_.asm_labels.empty())
+        if (u32 label = asm_label(name, loc)) f->name = label;
     if (lex_options.native_object && cxx() && user_linkage_spec_ && !in_runtime() && !f->runtime
         && !decl_internal_ && !cur_class_ && !f->cls && !block_fn_decl_ && f->extern_c != user_extern_c_)
         fatal(loc, "conflicting language linkage for '{}'", interner().name(name));
@@ -1792,6 +1795,8 @@ classify:
             }
         if (user) return seq(ConvSeq::User, ConvSeq::Exact);
     }
+    if (meta_options_type_ && a->kind == ExprKind::InitList && Types::unqual(q) == meta_options_type_)
+        return softly([&] { return meta_options_init(a) != nullptr; }) ? seq(ConvSeq::Standard, ConvSeq::Exact) : bad;
     if (a->kind == ExprKind::InitList && a->args().size() <= 1) {
         Type* t = unref(q);
         if (t->is_scalar() && q->kind == TypeKind::Ref && !q->rref && !q->copy_in
@@ -2770,6 +2775,8 @@ bool Parser::operands_better(Func* x, Func* y, Expr* l, Expr* r) {
 }
 
 Expr* Parser::default_arg(Func* f, u32 pos, SrcLoc use) {
+    const MetaPoint point = lex_options.reflection ? reflection_point() : MetaPoint{};
+    Override eval(meta_point_, &point);
     SavedState st = save();
     SavedSite sv = enter_site(f->is_ctor ? Site::Ctor : Site::Call, st.pos, use);
     push_floor_scope();
@@ -2988,9 +2995,16 @@ Expr* Parser::floatn_call(StringView name, SrcLoc loc) {
 }
 
 Expr* Parser::call_func(Func* f, Vec<Expr*> args, SrcLoc loc, bool obj_first) {
-    if (!parse_setup.native_module_init.empty() && !f->runtime
-        && ((f->attrs & FnAttr::Internal) || internal_namespace(f->ns)) && module_exposure_body())
-        fatal(loc, "inline definition exposes TU-local function '{}'", interner().name(f->name));
+    if (parse_setup.native_module_imported && !f->runtime
+        && ((f->attrs & FnAttr::Internal) || internal_namespace(f->ns))) {
+        if (!f->cls && imported_instantiation() && parse_setup.native_module_imported(f->loc)) {
+            StringView name = interner().name(f->name);
+            if (usize at = name.rfind("::"); at != StringView::npos) name.remove_prefix(at + 2);
+            fatal(loc, "instantiation exposes TU-local function '{}'", name);
+        }
+        if (module_exposure_body())
+            fatal(loc, "inline definition exposes TU-local function '{}'", interner().name(f->name));
+    }
     if (fold_wide() && !cxx() && f->c_runtime && !rt_folding_ && !in_runtime() && !unevaluated())
         if (Expr* e = rt_fold(f, args, loc)) return e;
     if (f->attrs & FnAttr::Deprecated) warn_deprecated_call(f, loc);
@@ -3056,8 +3070,11 @@ Expr* Parser::call_func(Func* f, Vec<Expr*> args, SrcLoc loc, bool obj_first) {
         return int_lit(0, int_type, loc);
     }
     for (usize i = has_this(f) ? 1 : 0, sk = drop_obj ? 1 : 0; i + sk < args.size() && sret + i < ps.size(); ++i)
-        if (args[i + sk]->kind == ExprKind::InitList)
-            if (Expr* x = list_ref_elem(ps[sret + i], args[i + sk])) args[i + sk] = x;
+        if (args[i + sk]->kind == ExprKind::InitList) {
+            if (meta_options_type_ && Types::unqual(ps[sret + i]) == meta_options_type_)
+                args[i + sk] = meta_options_init(args[i + sk]);
+            else if (Expr* x = list_ref_elem(ps[sret + i], args[i + sk])) args[i + sk] = x;
+        }
     if (usize d = const_dropped(f, args, drop_obj ? 1 : 0)) {
         if (sfinae_fails()) return int_lit(0, int_type, loc);
         const_drop_error(f, args, drop_obj ? 1 : 0, d, loc);
@@ -3455,6 +3472,12 @@ const Parser::AdlSet& Parser::adl_set(const Vec<Expr*>& args) {
         while (t && (t->kind == TypeKind::Ref || t->kind == TypeKind::Ptr || t->kind == TypeKind::Array) && !t->mem_of)
             t = t->base;
         if (!t) return;
+        if (meta_info_ && reflection_type(Types::unqual(t))) {
+            fresh.meta_class = true;
+            // The parser's compact representation of vector<meta::info>
+            // has associated namespaces std and std::meta.
+            if (Types::unqual(t) == meta_range_) fresh.lib_class = true;
+        }
         if (t->mem_of || t->kind == TypeKind::Func || is_arg_pack(t) || t->is_vector()) {
             if (contains(seen, t)) return;
             seen.push_back(t);
@@ -3512,7 +3535,7 @@ const Parser::AdlSet& Parser::adl_set(const Vec<Expr*>& args) {
         if (work[i]->sd->lazy || !work[i]->sd->complete) complete = false;
 #ifdef FTL_CHECKED
     if (same && (c->nss != fresh.nss || c->classes != fresh.classes || c->lib_class != fresh.lib_class
-                 || c->global_user != fresh.global_user))
+                 || c->global_user != fresh.global_user || c->meta_class != fresh.meta_class))
         fatal(peek().loc(), "internal: the memoized associated namespaces and classes differ from a fresh computation");
 #endif
     if (!complete) return fresh;

@@ -132,6 +132,7 @@ enum : u8 { SufChar8 = 0x08, SufChar16 = 0x10, SufChar32 = 0x20, SufWide = 0x08 
 enum : u8 { SufUnevalEscape = 0x01, SufStr8 = 0x04 };
 enum : u8 { SufRestrictName = 0x80 };
 enum : u8 { SufOmpReduction = 0x20 }; // Ident in a declare reduction expression
+enum : u8 { SufOmpInduction = 0x40 }; // Ident in a declare induction expression
 enum : u8 { SufFallthrough = 1 };
 
 struct Token {

@@ -777,9 +777,9 @@ static void collect_calls(Expr* e, Vec<Func*>& out, const ThrowFilter& tf) {
     }
 }
 
-// Native callbacks and contract checks have no landing pad. FTLC's internal
-// exception flags cannot prove external or indirect calls safe. Walk the
-// complete set of direct callees after lazy definitions have been resolved.
+// Inspect the complete set of direct callees after resolving lazy definitions.
+// Contract predicates require a proof of safety. Native workers can also
+// contain foreign exceptions at their entry using the GNU personality.
 Func* Parser::native_unwind_target(Func* root, bool worker, UnorderedSet<Func*>& visited) {
     Vec<Func*> pending{root};
     while (!pending.empty()) {
@@ -788,9 +788,9 @@ Func* Parser::native_unwind_target(Func* root, bool worker, UnorderedSet<Func*>&
         while (f->link) f = f->link;
         if (!visited.insert(f).second) continue;
         if (worker && native_host_libc(f)) continue;
-        if (worker && !cxx() && f->native_indirect) {
-            // A C function pointer may refer to a C-linkage function in
-            // a C++ object. Terminate at the outlined entry if it throws.
+        if (worker && f->native_indirect && !f->body_errors) {
+            // Even a C function pointer may refer to a C-linkage function
+            // in a C++ object. Guard each outlined entry independently.
             root->strict_noexcept = true;
             root->attrs |= FnAttr::NoInline;
             continue;
@@ -810,7 +810,7 @@ Func* Parser::native_unwind_target(Func* root, bool worker, UnorderedSet<Func*>&
         // A virtual call can select a host override or an override whose
         // definition is outside this translation unit. Contain an exception
         // at every worker entry just as for a host allocator. Never use this
-        // rule for a contract, initializer, or unresolved ordinary call.
+        // rule for a contract or initializer.
         bool dynamic = f->cls && !f->body_errors
             && (f->dispatch_of || (f->is_virtual && (!f->is_pure || f->body)));
         if (worker && (host_storage_call() || dynamic || native_virtual_indirect_.contains(f))) {
@@ -844,6 +844,14 @@ Func* Parser::native_unwind_target(Func* root, bool worker, UnorderedSet<Func*>&
                 if (n == "omp_get_num_threads" || n == "omp_get_thread_num" || n == "GOMP_barrier"
                     || n == "GOMP_atomic_start" || n == "GOMP_atomic_end" || n == "GOMP_critical_start"
                     || n == "GOMP_critical_end") continue;
+            }
+            if (worker && !f->runtime && !f->compiler_helper && !f->dispatcher) {
+                // Neither a declaration imported from a module nor a
+                // precompiled library provides the callee's body. Keep
+                // the worker's termination boundary even after inlining.
+                root->strict_noexcept = true;
+                root->attrs |= FnAttr::NoInline;
+                continue;
             }
             return f;
         }

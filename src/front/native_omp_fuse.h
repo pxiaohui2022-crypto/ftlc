@@ -88,6 +88,7 @@ void fuse(const StatementEnd& statement_end, Body body) {
         if (!d.decl.empty()) emit(d.type);
         out.push_back(d.var);
         emit(" = " + value(d,"__ftl_fused_pos") + ";");
+        bind_range(d);
         // A continue ends this component, not the whole fused iteration.
         emit("do {");
         i = loops[k].start;

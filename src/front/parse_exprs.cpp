@@ -560,15 +560,29 @@ static bool string_lit_behind(const Expr* x, bool user) {
     return x->kind == ExprKind::Str;
 }
 
+// Inspect constants only. Re-evaluating an arbitrary condition here can
+// repeat a constexpr side effect or force lazy template instantiation.
+int Parser::meta_condition(const Expr* e) const {
+    if (e->kind == ExprKind::Int && !e->ty->is_enum) return e->ival != 0;
+    if (e->kind == ExprKind::Reflection && e->a && e->b &&
+        e->a->kind == ExprKind::Int && e->b->kind == ExprKind::Int) {
+        StringView op = interner().name(u32(e->ival));
+        if (op == "==" || op == "!=") return (op == "==") == (e->a->ival == e->b->ival);
+    }
+    return -1;
+}
+
 Expr* Parser::conditional_parse(Expr* c) {
     usize q0 = pos_;
     if (!accept(Tok::Question)) return c;
     usize t0 = temps_.size();
+    int selected = meta_info_ ? meta_condition(c) : -1;
     Expr* a;
     if (is(Tok::Colon)) a = omitted_middle_arm(c);
     else {
         int known = bounds_cond(c);
         bounds_quiet_ += known == 0;
+        Override inactive(meta_inactive_arm_, selected == 0 ? fn_ : meta_inactive_arm_);
         a = expression();
         bounds_quiet_ -= known == 0;
     }
@@ -577,7 +591,11 @@ Expr* Parser::conditional_parse(Expr* c) {
     expect(Tok::Colon);
     int known_b = toks_[q0 + 1].kind != Tok::Colon ? bounds_cond(c) : -1;
     bounds_quiet_ += known_b == 1;
-    Expr* b = assignment();
+    Expr* b;
+    {
+        Override inactive(meta_inactive_arm_, selected == 1 ? fn_ : meta_inactive_arm_);
+        b = assignment();
+    }
     bounds_quiet_ -= known_b == 1;
     return finish_cond(c, a, b, {q0, a1, pos_, t0, t1, is_assign_or_incdec(peek(is(Tok::RParen) ? 1 : 0).kind)});
 }
@@ -1409,7 +1427,13 @@ Expr* Parser::binary_expr(int min_prec, bool spaceship_rhs, int fold) {
             fatal(peek().loc(), "binary expression in operand of fold-expression");
         SrcLoc loc = next().loc();
         usize r0 = temps_.size();
-        Expr* r = fold == 2 ? binary_expr(p, false, 2) : fold ? pm_expr() : binary_expr(p + 1);
+        auto rhs = [&] { return fold == 2 ? binary_expr(p, false, 2) : fold ? pm_expr() : binary_expr(p + 1); };
+        Expr* r;
+        if (meta_info_ && (op == ExprKind::LogAnd || op == ExprKind::LogOr)
+            && meta_condition(l) == (op == ExprKind::LogOr)) {
+            Override inactive(meta_inactive_arm_, fn_);
+            r = rhs();
+        } else r = rhs();
         l = finish_binary(op, l, r, {loc, l_start, op_at, r0, temps_.size()});
     }
 }
@@ -1590,13 +1614,17 @@ Expr* Parser::unary_full() {
             }
             break;
         case Tok::Amp: {
-            next();
+            bool reduction = (next().suffix & SufOmpReduction) && lex_options.native_omp;
             if (cxx())
                 if (Expr* pm = member_pointer(loc)) return pm;
             usize sv_amp = amp_pos_;
             amp_pos_ = pos_;
             Expr* a = unary();
             amp_pos_ = sv_amp;
+            if (reduction) {
+                Override builtin_address(amp_op_,false);
+                return finish_unary(Tok::Amp,a,{loc});
+            }
             return finish_unary(Tok::Amp, a, {loc});
         }
         case Tok::KwNoexcept:
@@ -1954,8 +1982,7 @@ Expr* Parser::finish_unary(Tok op, Expr* a, const UnarySyntax& syntax) {
                 if (a == ub_index_result_ && ub_index_bound_) ++ub_index_bound_->ival;
                 if (a->kind == ExprKind::Member) a->loc = loc;
             }
-            if (a->kind == ExprKind::Var && !vla_types_.empty())
-                if (auto it = vla_types_.find(a->var); it != vla_types_.end()) return cast(a, ptr(it->second));
+            if (Type* array = vla_type_of(a)) return cast(a, ptr(array));
             if (amp_op_ && (a->ty->is_class() || a->ty->is_enum) && !in_runtime())
                 if (Expr* u = user_operator("operator&", {a}, loc)) return u;
             if (const Expr* l = a->kind == ExprKind::Comma ? a->b : a;
@@ -2234,8 +2261,6 @@ Expr* Parser::postfix(Expr* e) {
         if (!find_field(meta_exception_, interner().intern("__origin"), &off)) fatal(e->loc, "invalid exception layout");
         return postfix(scalar_prvalue(member(e, off, meta_info_)));
     }
-    if (meta_access_ && k == Tok::Dot && Types::unqual(e->ty) == meta_access_)
-        return postfix(reflection_access(e));
     if (meta_options_type_ && k == Tok::Dot && Types::unqual(e->ty) == meta_options_type_)
         return meta_options_update(e);
     if (meta_range_ && (k == Tok::LBrack || k == Tok::Dot) && Types::unqual(e->ty) == meta_range_)
@@ -2284,6 +2309,12 @@ Expr* Parser::field_of(Expr* e, u32 off, const Field* fd, bool xv, const SrcLoc*
 Expr* Parser::postfix_full(Expr* e) {
     for (;;) {
         SrcLoc loc = peek().loc();
+        if (meta_access_ && ((is(Tok::Dot) && Types::unqual(e->ty) == meta_access_)
+            || (is(Tok::Arrow) && e->ty->is_ptr() && Types::unqual(e->ty->base) == meta_access_))) {
+            if (is(Tok::Arrow)) e = deref(e, loc);
+            e = reflection_access(e);
+            continue;
+        }
         if (accept(Tok::LBrack)) {
             if (cxx() && e->ty->is_class()) {
                 Vec<Expr*> ops{e};
@@ -2616,6 +2647,9 @@ Expr* Parser::finish_member_ptr(Expr* e, Expr* pm, bool via_ptr, SrcLoc loc) {
 
 Expr* Parser::finish_call(Expr* e, Vec<Expr*> args, const CallSyntax& syntax) {
     SrcLoc loc = syntax.loc;
+    if (omp_dispatch_ && pos_ == omp_dispatch_->end && cxx()
+        && (e->ty->mem_of || e->ty->is_ptr() || e->kind == ExprKind::Deref || is_function_wrapper(e->ty)))
+        fatal(loc, "OpenMP dispatch requires a direct call in C++");
     if (e->ty->kind == TypeKind::Void && e->ty->mem_of && e->kind == ExprKind::Comma) {
         Expr *obj = e->a, *pmf = e->b, *pre = nullptr;
         bool fx_obj = has_effects(obj), fx_pmf = has_effects(pmf);
@@ -3998,9 +4032,12 @@ Expr* Parser::var_value(Var* v, SrcLoc loc, i64 entry_value) {
         v = var_value_rare(v, loc);
     // Constant-expression objects and references can be named without
     // odr-use. Mutable storage and taking the object's address cannot.
-    if (v->global && !module_local_vars_.empty() && module_local_vars_.contains(v)
-        && v->ty->kind != TypeKind::Ref && (!v->is_const || address_of()) && module_exposure_body())
-        fatal(loc, "inline definition exposes TU-local variable '{}'", interner().name(v->name));
+    if (v->global && !module_local_vars_.empty() && module_local_vars_.contains(v)) {
+        if (imported_instantiation() && parse_setup.native_module_imported(v->loc))
+            fatal(loc, "instantiation exposes TU-local variable '{}'", interner().name(v->name));
+        if (v->ty->kind != TypeKind::Ref && (!v->is_const || address_of()) && module_exposure_body())
+            fatal(loc, "inline definition exposes TU-local variable '{}'", interner().name(v->name));
+    }
     if (v->const_init) {
         if (!address_of()) return folded_const(v, loc);
         if (lambdas_.empty() && !v->global && !v->nttp && fn_ && fn_->cls && fn_->cls->is_struct()
@@ -4009,6 +4046,8 @@ Expr* Parser::var_value(Var* v, SrcLoc loc, i64 entry_value) {
     }
     if (pos_ && toks_[pos_-1].kind == Tok::Ident && (toks_[pos_-1].suffix & SufOmpReduction)) [[unlikely]]
         fatal(loc, "invalid reference to variable '{}' in OpenMP declare reduction", interner().name(v->name));
+    if (pos_ && toks_[pos_-1].kind == Tok::Ident && (toks_[pos_-1].suffix & SufOmpInduction)) [[unlikely]]
+        fatal(loc, "invalid reference to variable '{}' in OpenMP declare induction", interner().name(v->name));
     if (in_contract()) [[unlikely]] return contract_var(v, loc);
     Expr* r = use_var(v, loc);
     if (entry_value == ref_nttp_const && r->kind == ExprKind::Var) r->ty = Types::qual(r->ty, r->ty->cv | Type::cv_const);
@@ -4717,6 +4756,16 @@ Expr* Parser::primary_full(int pre_ns) {
         auto caps = capture_marks();
         auto args = call_args();
         if (Expr* r = adl_call(id.sym, args, nullptr, loc)) return r;
+        if (meta_sym_ && !in_runtime() && args.size() == 1 && has_meta_header(loc)
+            && (meta_std_builtin(name) || name == "reflect_constant_array" || name == "reflect_constant_string")) {
+            const auto& as = adl_set(args);
+            bool outer = meta_std_builtin(name);
+            if (outer ? as.lib_class : as.meta_class)
+                if (Expr* r = reflection_promotion_call(name, outer, loc, args.front(), n_temps)) {
+                    ++reflection_queries_;
+                    return r;
+                }
+        }
         pos_ = save;
         temps_.resize(n_temps);
         undo_captures(caps);
@@ -4964,6 +5013,13 @@ Expr* Parser::primary_full(int pre_ns) {
         if (!is_variant(x->ty) || idx < 0 || idx + 1 >= i64(x->ty->sd->fields.size()))
             fatal(loc, "__ftl_alt<%lld> of a non-variant", static_cast<long long>(idx));
         return variant_field(x, int(idx));
+    }
+    if (cxx() && name == "__builtin_ftl_address" && peek(1).kind == Tok::LParen && in_runtime()) {
+        // addressof bypasses overloaded operator& without reinterpreting
+        // the object representation (not permitted for reflection types).
+        auto a = call_args();
+        if (a.size() != 1) fatal(loc, "expected one address operand");
+        return addr_of(a.front());
     }
     if (cxx() && name == "__builtin_ftl_user_class" && peek(1).kind == Tok::LParen) {
         next();

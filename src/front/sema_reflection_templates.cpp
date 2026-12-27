@@ -316,6 +316,15 @@ bool Parser::reflection_template_arg(TemplateDef* td, Vec<TArg>& args, MetaEntit
         if (m.kind == MetaKind::Variable) m = reflected(reflect_object_var(m.variable, loc));
         if (m.kind != MetaKind::Value && m.kind != MetaKind::Enumerator && m.kind != MetaKind::Object
             && m.kind != MetaKind::Function) return false;
+        if (m.kind == MetaKind::Object && m.owner->kind == TypeKind::Array) {
+            // Preserve the array bound through deduction of a structural
+            // class parameter, e.g. template<FixedString S>.
+            if (Type* ct = nttp_class_type(td, args.size())) {
+                if (!m.variable->const_agg && !m.variable->is_const) return false;
+                args.push_back({nullptr, 0, nttp_object(ct, reflection_value(m, loc), loc)});
+                return true;
+            }
+        }
         auto i = usize(p - td->params.data());
         bool automatic = p->type_pos && toks_[p->type_pos].kind == Tok::KwAuto;
         Func* fn = m.kind == MetaKind::Function ? m.function : nullptr;
@@ -456,6 +465,31 @@ Expr* Parser::reflect_nonclass_specialization(TemplateDef* td, Vec<TArg> args, S
         meta_specialization_args_[v->var] = {td, std::move(args)};
         MetaEntity m{MetaKind::Variable, td->owner ? td->owner : void_type, td->owner ? 0 : td->ns};
         m.variable = v->var;
+        if (!lx_.annotation_tokens.empty() && !td->runtime && td->var_init) {
+            // Bind the parameters at the declaration, including specializations
+            // that normal constant folding materializes only on reflection.
+            SavedState st = save();
+            push_floor_scope();
+            cur_ns_ = td->ns;
+            if (td->owner) enter_class_scope(td->owner);
+            Vec<TArg> actual = meta_specialization_args_[m.variable].second, partial;
+            TemplateDef* pattern = pick_partial(td, actual, partial);
+            Vec<Pair<u32, TArg>> bindings;
+            if (pattern) pair_params(pattern->params, partial, bindings);
+            else pattern = td, pair_params(td->params, actual, bindings);
+            bind_template_params(bindings);
+            usize from = pattern->pos;
+            while (from && (toks_[from - 1].kind == Tok::KwConstexpr || toks_[from - 1].kind == Tok::KwInline
+                            || toks_[from - 1].kind == Tok::KwStatic)) --from;
+            if (pattern != td && pattern->args_pos) {
+                meta_declaration_annotations(m, from);
+                if (usize end = targs_end(pattern->args_pos)) meta_declaration_annotations(m, end);
+            } else {
+                meta_named_annotations(m, td->name, from, pattern->var_init);
+            }
+            pop_scope();
+            restore(st);
+        }
         return reflect_entity(m, loc);
     }
     Func* f = instantiate_func(td, args);

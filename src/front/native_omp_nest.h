@@ -118,6 +118,7 @@ void open_nest() {
         emit("{ " + dims[k].type);
         out.push_back(dims[k].var);
         emit(" = " + value(dims[k], ordinal(k)) + ";");
+        bind_range(dims[k]);
     }
 }
 

@@ -112,9 +112,22 @@ StringView read_included_file(const char* path, String& owned) {
 }
 
 String (*included_text_filter)(StringView) = nullptr;
+#include "front/native_omp_allocator_header.h"
 StringView read_included(const char* path, String& owned) {
     StringView s = read_included_file(path, owned);
     if (included_text_filter) owned = included_text_filter(s), s = owned;
+    if (StringView(path).ends_with("/omp.h")) s=omp_allocator_header(s,owned);
+    if (StringView(path).ends_with("/omp.h") && s.find("_LIBGOMP_OMP_LOCK_DEFINED")!=StringView::npos
+        && s.find("omp_curr_progress_width")==StringView::npos) {
+        if (s.data()!=owned.data()) owned=String(s);
+        owned+=R"(
+#if defined(__FTLC_OPENMP_SUBSET__) && !defined(__FTLC_OMP_PROGRESS_WIDTH)
+#define __FTLC_OMP_PROGRESS_WIDTH 1
+enum { omp_curr_progress_width = 1 };
+#endif
+)";
+        s=owned;
+    }
     // Older GNU headers do not provide the OpenMP 6.0 free-agent
     // queries. An assigned thread always has a valid team index. Check
     // membership at the requested level, including inactive teams.

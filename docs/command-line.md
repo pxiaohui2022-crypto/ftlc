@@ -296,10 +296,13 @@ exception types in typed handlers and aggregate results at calls needing
 an unwind edge. A `noexcept` function with a handler requires `catch (...)`.
 Do not allow exceptions to escape an OpenMP worker, a contract predicate
 or an initializer with no supported cleanup path.
-For C++ OpenMP workers with virtual calls, an unhandled exception invokes
-`std::terminate` at the worker boundary. The compiler still rejects unresolved
-ordinary calls that cannot be proven safe. Run
-`CXX=g++-16 sh tests/native_omp_virtual.sh ./ftlc` to test both cases.
+An unhandled exception from a precompiled function, a function pointer
+or a virtual call invokes `std::terminate` at the OpenMP worker boundary.
+This applies even to C-linkage callbacks. If linking such objects with
+a C driver outside FTLC, add `-lstdc++` for the GNU exception personality.
+The compiler still rejects explicit unhandled throws inside the region.
+Run `CXX=g++-16 sh tests/native_omp_virtual.sh ./ftlc` and
+`CXX=g++-16 sh tests/native_nothrow.sh ./ftlc` to check the boundaries.
 
 ### Native C++26 contracts
 

@@ -30,6 +30,7 @@ cat >gate.cpp <<'EOF'
 extern "C" void launch(int);
 static int expected;
 extern "C" int event(int i){if(i!=expected)std::_Exit(81);throw 42;}
+extern "C" void external(){throw 42;}
 extern "C" void GOMP_parallel(void (*fn)(void*),void* data,unsigned,unsigned){
     try {fn(data);}
     catch (...) {std::_Exit(82);}
@@ -42,13 +43,21 @@ int main(int argc,char**){
     return 84;
 }
 EOF
-cat >ordinary.cpp <<'EOF'
-extern "C" void external();
-extern "C" void launch(){
+cat >ordinary.c <<'EOF'
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern void external(void);
+void launch(int which){
+    (void)which;
     #pragma omp parallel
     {external();}
 }
+#ifdef __cplusplus
+}
+#endif
 EOF
+cp ordinary.c ordinary.cpp
 cat >safe.cpp <<'EOF'
 #include <omp.h>
 struct Base {virtual int value()const=0;virtual ~Base(){}};
@@ -72,6 +81,13 @@ int main(){
 }
 EOF
 for opt in -O0 -O3; do
+    for file in ordinary.c ordinary.cpp; do
+        "$c" -fopenmp "$opt" -c "$file" -o ordinary.o
+        "$host" gate.cpp ordinary.o -o gate
+        rc=0
+        ./gate || rc=$?
+        test "$rc" -eq 87 || { echo "exception from $file crossed a worker boundary ($rc)" >&2; exit 1; }
+    done
     for abi in --native-link -fnative-cxx; do
         "$c" -std=c++23 -fopenmp "$abi" "$opt" -c worker.cpp -o worker.o
         "$host" gate.cpp worker.o -o gate
@@ -84,6 +100,4 @@ for opt in -O0 -O3; do
     "$c" -std=c++23 -fopenmp -fnative-cxx "$opt" safe.cpp -o run
     for threads in 1 4; do OMP_NUM_THREADS=$threads ./run; done
 done
-if "$c" -std=c++23 -fopenmp -fnative-cxx -c ordinary.cpp -o ordinary.o 2>err; then exit 1; fi
-grep -q 'may escape OpenMP worker' err
 echo 'native OpenMP virtual worker tests passed'

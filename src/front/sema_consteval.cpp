@@ -124,7 +124,7 @@ struct ConstEval {
     }
     static bool reg_type(const Type* t) {
         if (long_double_width(t)) return true;
-        return (t->is_arith() && scalar_width(t->size) && !t->is_enum) || t->is_ptr();
+        return (t->is_arith() && scalar_width(t->size) && !t->is_enum) || (t->is_ptr() && !t->native_pmf());
     }
     [[gnu::always_inline]] static i64 norm(Type* t, i64 v) { return t->is_float() ? fval(dbl(v), t) : wrap(v, t); }
     void reg_set(Var* v, i64 val) {
@@ -1038,6 +1038,7 @@ struct ConstEval {
         if (e->kind >= ExprKind::Add && e->kind <= ExprKind::Ge) return binary(e);
         switch (e->kind) {
             case ExprKind::Int:
+                if (e->ty->native_pmf()) return e->pmf_image ? var_addr(e->pmf_image) : (fail(), 0);
                 if (!e->ty->is_float()) return e->ival;
                 break;
             case ExprKind::Var:
@@ -1259,6 +1260,7 @@ struct ConstEval {
                 i64 aux = e->b ? eval(e->b) : 0;
                 if (!ok) return 0;
                 StringView op = interner().name(u32(e->ival));
+                if (op == "data_member_spec") return meta_member_spec(e, id, aux);
                 if (op == "#aggregate") return reflect_aggregate(e, id);
                 if (op == "#checked_copy") return checked_template_copy(e, id, aux);
                 if (op == "#array" || op == "#string" || op == "#scalar") return promote_array(e, op, id, aux);
@@ -1527,7 +1529,7 @@ struct ConstEval {
     }
     i64 operand(Expr* x) {
         if (steps >= max_steps) return eval(x);
-        if (x->kind == ExprKind::Int && !x->ty->is_float()) return ++steps, x->ival;
+        if (x->kind == ExprKind::Int && !x->ty->is_float() && !x->ty->native_pmf()) return ++steps, x->ival;
         if (x->kind == ExprKind::Var && !x->var->global && !x->ty->is_aggregate() && !no_reads)
             if (Slot* s = env_slot(x->var); s && (s->b != reg || x->ty->kind == x->var->ty->kind)) {
                 if (s->b == reg) return ++steps, cur = x, s->val;
@@ -1550,6 +1552,15 @@ struct ConstEval {
         if (cmp && !projected_pointers.empty()) {
             if (e->a->ty->is_ptr() || from_ptr(e->a)) a = projection_storage(a);
             if (e->b->ty->is_ptr() || from_ptr(e->b)) b = projection_storage(b);
+        }
+        if (cmp && ot->native_pmf()) {
+            if (e->kind != ExprKind::Eq && e->kind != ExprKind::Ne) return fail(), 0;
+            // The constexpr heap stores the same pair as the native ABI.
+            // The first word is a symbolic callback address. A null pointer
+            // compares equal regardless of its adjustment.
+            i64 left = load(a, Types::long_type), right = load(b, Types::long_type);
+            bool equal = left == right && (!left || load(a + 8, Types::long_type) == load(b + 8, Types::long_type));
+            return equal == (e->kind == ExprKind::Eq);
         }
         if (!ot->is_float() && !ot->is_ptr() && !e->a->ty->is_ptr() && !e->b->ty->is_ptr()
             && !(((cmp && e->kind >= ExprKind::Lt) || e->kind == ExprKind::Sub) && from_ptr(e->a)))
@@ -2191,6 +2202,21 @@ struct ConstEval {
         return t;
     }
     i64 call_with(Expr* e, Func* f, usize base) {
+        if (f->native_indirect && base < argstack.size()) {
+            i64 value = argstack[base];
+            u64 b = blk_of(value);
+            Var* v = b < mem.size() && !u32(value) ? block_var(b) : nullptr;
+            Func* resolved = nullptr;
+            if (v)
+                for (auto [target, slot] : p->prog_.native_callbacks)
+                    if (slot == v) { resolved = target; break; }
+            if (!resolved || !resolved->cls || resolved->is_static || resolved->is_virtual
+                || resolved->ty->params.size() + base + 1 != argstack.size())
+                return fail(), 0;
+            f = resolved;
+            argstack.erase(argstack.begin() + base);
+            if (f->constexpr_kind < 2) return hard_fail(), 0;
+        }
         if (f->dispatcher) [[unlikely]] {
             if (!(f = fnptr_target(f, base))) return fail(), 0;
             if (f->constexpr_kind == 1) {
@@ -2524,7 +2550,7 @@ bool Parser::const_eval_data(Expr* e, Type* t, Vec<u8>& out, Vec<Var::Reloc>* re
     return true;
 }
 
-bool Parser::const_eval_into(Var* v, Expr* init, Vec<u8>& out, Vec<Var::Reloc>* relocs_out) {
+bool Parser::const_eval_into(Var* v, Expr* init, Vec<u8>& out, Vec<Var::Reloc>* relocs_out, bool required) {
     ce_hard_ = ce_off_end_ = false;
     ce_last_ = {2, init, nullptr, v};
     if (!cxx()) return false;
@@ -2540,14 +2566,14 @@ bool Parser::const_eval_into(Var* v, Expr* init, Vec<u8>& out, Vec<Var::Reloc>* 
     ce_identity_ = ev.identity || ev.addr_ints;
     if (!ev.ok) return false;
     Vec<Var::Reloc> relocs;
-    if (!image_relocs(ev, b, v->ty, v, ptrs, out, relocs)) return false;
+    if (!image_relocs(ev, b, v->ty, v, ptrs, out, relocs, required)) return false;
     if (relocs_out) *relocs_out = std::move(relocs);
     else if (relocatable) v->relocs = std::move(relocs);
     return true;
 }
 
 bool Parser::image_relocs(ConstEval& ev, u32 b, Type* t, Var* self, const Vec<u32>& ptrs, Vec<u8>& out,
-                          Vec<Var::Reloc>& relocs) {
+                          Vec<Var::Reloc>& relocs, bool required) {
     Vec<u8> img(ev.data(b), ev.data(b) + t->size);
     UnorderedMap<u64, i64> str_of;
     UnorderedMap<u64, Var*> global_of;
@@ -2560,6 +2586,22 @@ bool Parser::image_relocs(ConstEval& ev, u32 b, Type* t, Var* self, const Vec<u3
     for (u32 off : filter ? selected : ptrs) {
         i64 ptr;
         bool null_only = off & null_only_offset, in_union = off & union_offset;
+        // The inline string stores characters, not an address. Validate
+        // its length tag and terminator before recording the image. Never
+        // persist the interpreter heap pointer of an allocated string.
+        if ((off & inline_string_offset) == inline_string_offset) {
+            off &= ~(inline_string_offset | union_offset);
+            usize flag = str_flag_off();
+            if (off + flag >= img.size()) return false;
+            usize length = img[off + flag];
+            if (required && length >= 128 && self && !in_pattern_ && !in_runtime()) {
+                u64 allocation = ConstEval::blk_of(ConstEval::get_ptr(img.data() + off));
+                if (allocation < ev.mem.size() && ev.mem[allocation].heap)
+                    fatal(self->loc, "constexpr string refers to allocated storage");
+            }
+            if (length >= flag || img[off + length]) return false;
+            continue;
+        }
         if constexpr (target_ptr_size == 4)
             if (off & fn_offset) {
                 off &= ~(union_offset | fn_offset);
@@ -2570,10 +2612,14 @@ bool Parser::image_relocs(ConstEval& ev, u32 b, Type* t, Var* self, const Vec<u3
                 std::memcpy(img.data() + off, &id, 4);
                 continue;
             }
-        off &= ~(null_only_offset | union_offset);
+        // The low bit of an Itanium member function pointer selects a
+        // vtable slot. A tagged slot has no symbolic relocation.
+        bool pmf = target_ptr_size == 8 && (off & fn_offset);
+        off &= ~(null_only_offset | union_offset | fn_offset);
         if (off + target_ptr_size > img.size()) return false;
         ptr = ConstEval::get_ptr(img.data() + off);
         if (!ptr) continue;
+        if (pmf && (ptr & 1)) continue;
         if (null_only) return false;
         if (in_union && ConstEval::blk_of(ptr) >= ev.mem.size()) continue;
         u32 path = 0;
@@ -2643,12 +2689,14 @@ bool Parser::pointer_offsets(Type* t, u32 base, Vec<u32>& out, const UnionImage*
                 return true;
             }
             // Native callbacks carry symbolic addresses, not dispatch IDs.
-            if (t->base->kind != TypeKind::Func || lex_options.native_object) out.push_back(base);
+            if (t->native_pmf()) out.push_back(base | fn_offset);
+            else if (t->base->kind != TypeKind::Func || lex_options.native_object) out.push_back(base);
             else if constexpr (target_ptr_size == 4) out.push_back(base | fn_offset);
             return true;
         case TypeKind::String:
-            for (u32 k = 0; k < t->size / 8; ++k) out.push_back((base + 8 * k) | null_only_offset);
-            return t->size % 8 == 0;
+            if (base >= fn_offset || t->size != str_flag_off() + 1) return false;
+            out.push_back(base | inline_string_offset);
+            return true;
         default: return t->is_arith();
     }
 }
@@ -2663,7 +2711,7 @@ bool Parser::plain_data(Type* t) {
             for (const BaseSpec& b : t->sd->bases)
                 if (!plain_data(b.ty)) return false;
             return !t->sd->polymorphic || t->sd->vbases.empty();
-        default: return t->is_arith() || (t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func);
+        default: return t->is_arith() || (!lex_options.native_object && t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func);
     }
 }
 

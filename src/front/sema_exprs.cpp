@@ -41,7 +41,11 @@ Expr* Parser::int_lit(i64 v, Type* ty, SrcLoc loc) {
     Expr* e = mk(ExprKind::Int, ty, loc);
     e->ival = v;
     if (!v && ty && ty->native_pmf()) {
-        if (!native_pmf_null_) native_pmf_null_ = new_global("__ftl_null_pmf", array(long_type, 2));
+        if (!native_pmf_null_) {
+            native_pmf_null_ = new_global("__ftl_null_pmf", array(long_type, 2));
+            native_pmf_null_->data.resize(16);
+            native_pmf_null_->has_init = native_pmf_null_->is_const = true;
+        }
         e->pmf_image = native_pmf_null_;
     }
     return e;
@@ -350,7 +354,9 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
         exc_calls_.push_back({e, fn_, temps_.size(), nullptr, outer, slot});
     }
     e->set_args(std::move(args));
-    if (f->constexpr_kind == 3 && cxx()) return immediate_call(e);
+    // A constructor's destination is not a discarded void expression.
+    // construct() evaluates it with its storage in immediate_construct.
+    if (f->constexpr_kind == 3 && !f->is_ctor && cxx()) return immediate_call(e);
     return e;
 }
 

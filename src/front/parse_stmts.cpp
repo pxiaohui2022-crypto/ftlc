@@ -1988,7 +1988,11 @@ Stmt* Parser::local_decl() {
                 group->list().push_back(expr_stmt(pre, dloc));
             if (cxx() && ds.align > ty->align && ty->kind != TypeKind::Void && ty->kind != TypeKind::Func)
                 ty = aligned_type(ty, ds.align);
-            declare(name, EntryKind::Type, typedef_type(ty), c_const ? Entry::c_const_typedef : alias_identity(name), dloc);
+            i64 alias = c_const ? Entry::c_const_typedef : alias_identity(name);
+            Type* t = typedef_type(ty);
+            declare(name, EntryKind::Type, t, alias, dloc);
+            if (alias < 0 && !lx_.annotation_tokens.empty())
+                meta_named_annotations({MetaKind::Type, t, usize(-alias)}, name, spec_from, decl_end);
         } else if (ty->kind == TypeKind::Func) {
             if (!cxx() && is(Tok::LBrace)) fatal_unsupported(dloc, Unsupported::nested_functions);
             if (cxx() && is(Tok::LBrace) && !in_runtime()) [[unlikely]]
@@ -2015,7 +2019,7 @@ Stmt* Parser::local_decl() {
                 else o.f->defaults = std::move(o.outer);
             force_global_ = sv;
             if (const Entry* e = lookup(name); (!cxx() || !in_runtime()) && (!e || e->depth != depth()))
-                declare(name, EntryKind::Func, df, 1, dloc);
+                declare(name, EntryKind::Func, df, lex_options.reflection ? block_extern_mark : 1, dloc);
         } else if (ds.is_extern) {
             need_decl(name);
             u32 gname = name;
@@ -2063,7 +2067,7 @@ Stmt* Parser::local_decl() {
                 && ty->count >= 0)
                 g->ty = ty, g->data.resize(max<usize>(g->data.size(), ty->size));
             if (const Entry* e = lookup(name); !e || e->p != g || e->depth != depth())
-                declare(name, EntryKind::Var, g, 0, dloc);
+                declare(name, EntryKind::Var, g, lex_options.reflection ? block_extern_mark : 0, dloc);
         } else if (at_load()) {
             bool cnst = ds.is_const || ds.is_constexpr;
             if (Var* g = load_variable(name, ty, ds.is_auto, cnst, dloc)) {
@@ -2221,6 +2225,8 @@ Stmt* Parser::local_decl() {
             }
             if (ty->is_ptr() && (!cxx() || has_vla(ty->base)))
                 if (Expr* pre = freeze_vla_bounds(ty, dloc)) group->list().push_back(expr_stmt(pre, dloc));
+            if (cxx() && ty->kind == TypeKind::Ref && has_vla(ty->base))
+                if (Expr* pre = freeze_vla_bounds(ty->base,dloc)) group->list().push_back(expr_stmt(pre,dloc));
             Var* early = nullptr;
             bool sized_array = ty->kind == TypeKind::Array && ty->count >= 0 && (!cxx() || ty->base->is_scalar());
             if (!ds.is_auto && (ty->is_scalar() || (!cxx() && ty->is_struct()) || sized_array) && is(Tok::Assign))
@@ -2256,10 +2262,16 @@ Stmt* Parser::local_decl() {
                     }
                 }
             }
-            bool init_parens = false;
+            bool init_parens = false, omp_range = false;
             usize init_from = pos_ + 1, init_last = 0;
             if (accept(Tok::Assign)) {
                 if (lex_options.native_omp && is(Tok::Ident) && interner().name(peek().sym) == "__ftl.omp.first") next();
+                else if ((lex_options.native_omp || lex_options.omp_simd_only) && is(Tok::Ident)
+                         && interner().name(peek().sym) == "__ftl.omp.range") {
+                    next();
+                    init_from = pos_;
+                    omp_range = true;
+                }
                 init_parens = paren_init(ds.decltype_auto);
                 init = initializer();
                 init_last = pos_ - 1;
@@ -2283,6 +2295,8 @@ Stmt* Parser::local_decl() {
                 init = paren_list(parse_args(), at);
                 paren_array_elems(ty, init);
             }
+            // Match the lifetime of nested temporaries in an ordinary range-for.
+            if (omp_range) extend_range_temps(tmark);
             finish_local({ds, ty, dcv, init, args, paren, spec_from, init_from, init_last, tmark, prv_mark, arr_rb, early, group,
                           auto_first, name, dloc, init_parens, c_const});
         }
@@ -2585,6 +2599,10 @@ void Parser::finish_local(const LocalDeclarator& ld) {
             init = paren_list(args, dloc);
         }
         if (!init) fatal(dloc, "reference must be initialized");
+        // A VLA local is represented by its storage pointer. Bind the
+        // array lvalue, not the local slot containing that pointer.
+        if (cxx() && ty->base->kind==TypeKind::Array)
+            if (Type* actual=vla_type_of(init)) init=pointee_obj(actual,cast(init,ptr(actual)));
         if (cxx() && init->kind == ExprKind::InitList && init->args().size() == 1
             && init->args()[0]->kind != ExprKind::InitList) {
             Type *e = Types::unqual(init->args()[0]->ty), *b = Types::unqual(ty->base);
@@ -2729,7 +2747,7 @@ void Parser::finish_local(const LocalDeclarator& ld) {
             temp_ctor_access(ty, dloc);
         }
         if (ds.is_constexpr && d->expr) {
-            if (const_eval_into(v, d->expr, v->data)) {
+            if (const_eval_into(v, d->expr, v->data, nullptr, true)) {
                 check_consteval_relocs(v, dloc);
                 v->const_agg = true;
                 v->is_const = true;
@@ -2950,7 +2968,7 @@ void Parser::finish_local(const LocalDeclarator& ld) {
                 && const_eval_into(v, bin(ExprKind::Assign, ty, var_ref(v, dloc), checked), v->data))
                 image = constexpr_image_of_[v] = constant_object(ty, v->data, v->relocs, dloc);
             if (ds.is_constexpr && checked && ty->is_aggregate()) {
-                if (const_eval_data(checked, ty, v->data, nullptr, union_output(v))) {
+                if (const_eval_data(checked, ty, v->data, lex_options.native_object ? &v->relocs : nullptr, union_output(v))) {
                     v->const_agg = true;
                     auto numbers = [](auto& self, const Type* t) -> bool {
                         if (t->kind == TypeKind::Array) return self(self, t->base);
@@ -4343,6 +4361,15 @@ Stmt* Parser::statement_inner() {
             // its shape without acquiring ownership of the target storage.
             Type* ty = unref(source->ty);
             Type* vla = vla_types_.contains(source) ? vla_types_[source] : nullptr;
+            if (!lambdas_.empty() && fn_==lambdas_.back()->fn) {
+                // The alias is local to this worker. Its VLA metadata
+                // must not read a bound from the submitting stack.
+                auto level=lambdas_.size()-1;
+                if (vla) {
+                    vla=vla_in_lambda(vla,level,loc);
+                    ty=ptr(vla->base);
+                } else if (variably_modified(ty)) ty=vla_in_lambda(ty,level,loc);
+            }
             bool pointer = vla || (op != "__ftl.omp.use.addr" && ty->is_ptr());
             Type* storage = pointer ? ty : ptr(ty);
             Var* local = add_local(id.sym, pointer ? ty : Types::ref(ty), loc);
@@ -5023,9 +5050,13 @@ Stmt* Parser::statement_inner() {
         next();
         if (peek().kind == Tok::Ident && peek(1).kind == Tok::Assign) {
             u32 name = next().sym;
+            usize alias_pos = pos_;
             next();
             Type* ty = alias_type();
-            declare(name, EntryKind::Type, ty, alias_identity(name), loc);
+            i64 alias = alias_identity(name);
+            declare(name, EntryKind::Type, ty, alias, loc);
+            if (alias < 0 && !lx_.annotation_tokens.empty())
+                meta_declaration_annotations({MetaKind::Type, ty, usize(-alias)}, alias_pos);
             expect(Tok::Semi);
             return mk_stmt(StmtKind::Empty, loc);
         }

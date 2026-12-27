@@ -54,12 +54,11 @@
             }
         }
         if (!ok) return 0;
-        if (!n) fatal(e->loc, "empty member identifier");
+        if (!n) return 0;
         const u8* bytes = at(ptr, usize(n), false);
         if (!bytes) return 0;
         StringView id(reinterpret_cast<const char*>(bytes), usize(n));
-        if (!meta_identifier(id)) fatal(e->loc, "invalid member identifier '{}'", id);
-        return interner().intern(id);
+        return meta_identifier(id) ? interner().intern(id) : 0;
     }
 
     i64 meta_options(Expr* e, i64 base) {
@@ -70,27 +69,73 @@
             if (!(e->ival & (1 << i))) continue;
             Expr* item = e->cargs()[k++];
             if (i < 4 && item->kind == ExprKind::InitList) {
-                if (i == 0) opts.name = 0;
-                if (i == 1) opts.alignment = 0;
-                if (i == 2) opts.width = -1;
+                if (i == 0) { opts.name = 0; opts.bad_name = false; }
+                if (i == 1) { opts.alignment = 0; opts.bad_alignment = false; }
+                if (i == 2) { opts.width = -1; opts.bad_width = false; }
                 if (i == 3) opts.no_unique = false;
-            } else if (i == 0) opts.name = meta_field_name(item);
-            else if (i == 4) {
-                Vec<i64> entries = meta_sequence(item);
-                if (!ok) return 0;
-                opts.annotations.clear();
-                for (i64 value : entries) opts.annotations.push_back(p->meta_annotation_constant(value, item->loc));
-            } else {
+            } else if (i == 0) {
+                opts.name = meta_field_name(item);
+                opts.bad_name = !opts.name;
+            } else if (i == 4) opts.annotations = meta_sequence(item);
+            else {
                 i64 n = eval(item);
                 if (!ok) return 0;
                 if (i == 1) {
-                    if (n < 1 || n > INT32_MAX || (n & (n - 1))) fatal(item->loc, "invalid member alignment");
+                    opts.bad_alignment = n < 1 || n > INT32_MAX || (n & (n - 1));
                     opts.alignment = u32(n);
                 } else if (i == 2) {
-                    if (n < 0 || n > INT32_MAX) fatal(item->loc, "invalid member bit width");
+                    opts.bad_width = n < 0 || n > INT32_MAX;
                     opts.width = n;
                 } else opts.no_unique = n != 0;
             }
         }
         return ok ? p->meta_intern_options(std::move(opts)) : 0;
+    }
+
+    i64 meta_member_spec(Expr* e, i64 type, i64 index) {
+        using Kind = Parser::MetaKind;
+        auto reject = [&](const char* reason) { return throw_meta_exception(e, "data_member_spec", reason); };
+        if (type <= 0 || u64(type) > p->meta_entities_.size()) return reject("expected a valid reflection");
+        auto subject = p->meta_entities_[usize(type - 1)];
+        Type* t = subject.owner;
+        if (subject.kind != Kind::Type || t->kind == TypeKind::Void || t->kind == TypeKind::Func)
+            return reject("data_member_spec requires an object or reference type");
+        if (index < 0 || u64(index) >= p->meta_member_options_.size()) return hard_fail(), 0;
+        auto o = p->meta_member_options_[usize(index)];
+        if (o.bad_name) return reject("invalid member identifier");
+        if (o.bad_alignment) return reject("invalid member alignment");
+        if (o.bad_width) return reject("invalid member bit width");
+        if (!o.name && (o.width < 0 || !o.annotations.empty()))
+            return reject("an unnamed data member must be an unannotated bit-field");
+        if (o.width >= 0 && (!t->is_integer() || o.alignment || o.no_unique || (!o.width && o.name) || (!o.name && t->cv)))
+            return reject("invalid bit-field data member specification");
+        if (o.alignment && o.alignment < t->align) return reject("member alignment is weaker than its natural alignment");
+
+        // The options store reflections. Read the values only when the
+        // description is requested and its other constraints are satisfied.
+        for (i64& id : o.annotations) {
+            if (id <= 0 || u64(id) > p->meta_entities_.size())
+                return reject("invalid annotation reflection");
+            auto m = p->meta_entities_[usize(id - 1)];
+            if (m.kind == Kind::Annotation) { id = m.value; continue; }
+            if (m.kind == Kind::Value) continue;
+            if (m.kind != Kind::Enumerator && ((m.kind != Kind::Variable && m.kind != Kind::Object) || !m.variable
+                || m.variable->ty->kind == TypeKind::Array || m.variable->ty->kind == TypeKind::Ref))
+                return reject("expected a reflection of a non-array object");
+            if (Var* v = m.variable; v && v->global && !v->const_init && !v->const_agg && !v->is_const)
+                return hard_fail(), 0;
+            Expr* arg = p->int_lit(id, p->meta_info_, e->loc);
+            Expr* query = p->defer_reflection("constant_of", arg, e->loc);
+            id = eval(query);
+            // An exception escaping constant_of is a domain error of the
+            // enclosing specification. Preserve failures of constant evaluation.
+            if (!ok && pending_exception.type) {
+                ok = true;
+                finish_exception(exchange(pending_exception, Exception{}));
+                if (ok) return reject("invalid annotation constant");
+            }
+            if (!ok) return 0;
+        }
+        if (!o.annotations.empty()) index = p->meta_intern_options(std::move(o));
+        return p->reflect_entity({Kind::DataSpec, t, usize(index)}, e->loc)->ival;
     }
