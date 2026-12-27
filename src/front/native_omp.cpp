@@ -25,6 +25,8 @@ static void expand_omp(LexResult& lx, usize base) {
 extern "C" void GOMP_parallel(void*, void*, unsigned, unsigned);
 extern "C" void GOMP_atomic_start();
 extern "C" void GOMP_atomic_end();
+extern "C" void GOMP_critical_start();
+extern "C" void GOMP_critical_end();
 extern "C" void GOMP_barrier();
 extern "C" int omp_get_num_threads();
 extern "C" int omp_get_thread_num();
@@ -57,10 +59,11 @@ template<class F> static void __ftl_omp_run(unsigned n, F f) {
             return;
         }
         bool single = in_team && word("single");
+        bool critical = in_team && word("critical");
         if (!in_team && !word("parallel")) fatal(loc, "unsupported OpenMP directive (expected parallel or parallel for)");
-        if (!in_team || single) ++i;
+        if (!in_team || single || critical) ++i;
         bool loop = word("for");
-        if (in_team && loop == single) fatal(loc, "expected OpenMP for, single or barrier in parallel block");
+        if (in_team && loop == (single || critical)) fatal(loc, "expected OpenMP for, single, critical or barrier in parallel block");
         if (loop) ++i;
         bool scheduled = false, cyclic = false, team = false, dynamic = false;
         bool collapse = false;
@@ -144,7 +147,7 @@ for (int __ftl_s = 1; __ftl_s <= __ftl_slots; ++__ftl_s)
             emit(";");
         }
         Token index{}, inner{};
-        bool inclusive = false;
+        bool inclusive = false, strided = false;
         auto dimension = [&](Token& var, bool second) {
             if (!word("for")) fatal(loc, "expected canonical OpenMP for loop");
             ++i;
@@ -160,44 +163,90 @@ for (int __ftl_s = 1; __ftl_s <= __ftl_slots; ++__ftl_s)
             String type = second ? "__ftl_inner" : "__ftl_index";
             String lower = second ? "__ftl_inner_lo" : "__ftl_lo";
             String upper = second ? "__ftl_inner_hi" : "__ftl_hi";
+            String stride = second ? "__ftl_inner_step" : "__ftl_step";
             String count = second ? "__ftl_cols" : collapse ? "__ftl_rows" : "__ftl_n";
             emit("using " + type + " = ");
             out.insert(out.end(), in.begin() + type_at, in.begin() + i);
             emit("; static_assert(std::is_integral_v<" + type + "> && sizeof(" + type + ") <= 8, \"expected integral OpenMP index\");");
             var = take(Tok::Ident);
+            if (second && var.sym == index.sym) fatal(loc, "expected distinct OpenMP collapse(2) indices");
+            // Copy complete expressions, evaluating them before creating the
+            // team. Operators weaker than '<' cannot be part of its ungrouped
+            // right operand. Both dimensions must be loop-invariant.
+            auto bound = [&](Tok stop, bool upper_bound) {
+                usize start = i;
+                int parens = 0, brackets = 0;
+                bool cast_type = false;
+                while (parens || brackets || kind() != stop) {
+                    Tok t = kind();
+                    if (t == Tok::Eof || t == Tok::Semi || t == Tok::LBrace || t == Tok::RBrace || marker(i, begin)
+                        || t == Tok::PlusPlus || t == Tok::MinusMinus || t == Tok::Assign
+                        || (t >= Tok::PlusEq && t <= Tok::ShrEq) || word("throw") || word("return") || word("goto"))
+                        fatal(loc, "invalid OpenMP loop bound or increment");
+                    if (t == Tok::Ident && (in[i].sym == var.sym || (second && in[i].sym == index.sym)))
+                        fatal(loc, "expected loop-invariant rectangular OpenMP bounds");
+                    if (upper_bound && !parens && !brackets && (t == Tok::Lt || t == Tok::Gt)) {
+                        if (t == Tok::Lt && !cast_type && i > start && marker(i - 1, S_static_cast)) cast_type = true;
+                        else if (t == Tok::Gt && cast_type) cast_type = false;
+                        else fatal(loc, "expected canonical OpenMP loop condition");
+                    }
+                    if (!parens && !brackets && (t == Tok::Comma || (upper_bound &&
+                        (t == Tok::AmpAmp || t == Tok::PipePipe || t == Tok::EqEq || t == Tok::Ne
+                         || t == Tok::Question || t == Tok::Amp || t == Tok::Pipe || t == Tok::Caret
+                         || t == Tok::Le || t == Tok::Ge))))
+                        fatal(loc, "expected canonical OpenMP loop condition");
+                    parens += t == Tok::LParen ? 1 : t == Tok::RParen ? -1 : 0;
+                    brackets += t == Tok::LBrack ? 1 : t == Tok::RBrack ? -1 : 0;
+                    if (parens < 0 || brackets < 0) fatal(loc, "unbalanced OpenMP loop expression");
+                    ++i;
+                }
+                if (i == start || cast_type) fatal(loc, "expected an OpenMP loop expression");
+                return Vec<Token>(in.begin() + start, in.begin() + i);
+            };
             take(Tok::Assign);
-            Token lo = scalar();
+            Vec<Token> lo = bound(Tok::Semi, false);
             take(Tok::Semi);
             if (take(Tok::Ident).sym != var.sym) fatal(loc, "expected the OpenMP loop index");
             bool closed = kind() == Tok::Le;
             if (!second) inclusive = closed;
             take(closed ? Tok::Le : Tok::Lt);
-            Vec<Token> hi{scalar()};
-            if (second && (var.sym == index.sym || (lo.kind == Tok::Ident && lo.sym == index.sym)
-                           || (hi[0].kind == Tok::Ident && hi[0].sym == index.sym)))
-                fatal(loc, "expected rectangular OpenMP collapse(2) with distinct indices");
-            while (kind() == Tok::Dot || kind() == Tok::Arrow) {
-                hi.push_back(in[i++]);
-                hi.push_back(take(Tok::Ident));
-                if (kind() == Tok::LParen) {
-                    hi.push_back(in[i++]);
-                    hi.push_back(take(Tok::RParen));
-                }
-            }
+            Vec<Token> hi = bound(Tok::Semi, true);
             take(Tok::Semi);
             bool prefix = kind() == Tok::PlusPlus;
             if (prefix) ++i;
             if (take(Tok::Ident).sym != var.sym) fatal(loc, "expected the OpenMP loop index");
-            if (!prefix) take(Tok::PlusPlus);
+            Vec<Token> step;
+            if (!prefix && kind() == Tok::PlusEq) {
+                ++i;
+                step = bound(Tok::RParen, false);
+                if ((step.size() == 1 && step[0].kind == Tok::IntLit && step[0].ival == 0)
+                    || (step.size() == 2 && step[0].kind == Tok::Minus && step[1].kind == Tok::IntLit))
+                    fatal(loc, "expected a positive OpenMP step");
+                strided = true;
+            } else if (!prefix) take(Tok::PlusPlus);
             take(Tok::RParen);
             emit("const " + type + " " + lower + "{");
-            out.push_back(lo);
+            out.insert(out.end(), lo.begin(), lo.end());
             emit("}; const " + type + " " + upper + "{");
             out.insert(out.end(), hi.begin(), hi.end());
-            emit("}; const unsigned long long " + count + " = " + upper);
+            emit("};");
+            if (!step.empty()) {
+                emit("const auto " + stride + " = (");
+                out.insert(out.end(), step.begin(), step.end());
+                emit("); static_assert(std::is_integral_v<decltype(" + stride + ")> && sizeof(" + stride
+                     + ") <= 8, \"expected integral OpenMP step\");");
+                emit("if (" + stride + " <= 0) __builtin_trap();");
+            } else if (collapse) emit("const unsigned long long " + stride + " = 1;");
+            String distance = "((unsigned long long)" + upper + " - (unsigned long long)" + lower + ")";
+            emit("const unsigned long long " + count + " = " + upper);
             emit(closed ? ">=" : ">");
-            emit(lower + " ? (unsigned long long)" + upper + " - (unsigned long long)" + lower);
+            emit(lower + " ? " + distance);
+            if (!step.empty()) {
+                emit("/ " + stride);
+                if (!closed) emit("+ (" + distance + " % " + stride + " != 0)");
+            }
             emit(closed ? "+ 1 : 0;" : ": 0;");
+            if (closed) emit("if (" + upper + " >= " + lower + " && !" + count + ") __builtin_trap();");
         };
         if (loop) dimension(index, false);
         if (collapse) {
@@ -222,6 +271,8 @@ for (int __ftl_s = 1; __ftl_s <= __ftl_slots; ++__ftl_s)
             // A single region may choose any team member. All members
             // encounter the implicit barrier emitted after the block.
             emit("if (omp_get_thread_num() == 0)");
+        } else if (critical) {
+            emit("GOMP_critical_start();");
         }
         for (const auto& r : reductions) {
             emit(r.type);
@@ -288,10 +339,10 @@ unsigned long long __ftl_e = __ftl_b + __ftl_q + (__ftl_tid < __ftl_r);
                 if (!cyclic) emit("for (unsigned long long __ftl_i = __ftl_b; __ftl_i < __ftl_e; ++__ftl_i) {");
                 emit("__ftl_index");
                 out.push_back(index);
-                emit("= (__ftl_index)(__ftl_lo + __ftl_i / __ftl_cols); __ftl_inner");
+                emit("= (__ftl_index)(__ftl_lo + (__ftl_i / __ftl_cols) * __ftl_step); __ftl_inner");
                 out.push_back(inner);
-                emit("= (__ftl_inner)(__ftl_inner_lo + __ftl_i % __ftl_cols);");
-            } else if (!cyclic && !inclusive) {
+                emit("= (__ftl_inner)(__ftl_inner_lo + (__ftl_i % __ftl_cols) * __ftl_inner_step);");
+            } else if (!cyclic && !inclusive && !strided) {
                 // Exclusive contiguous bounds fit the declared index. Keep
                 // the induction in that type so SIMD sees a unit stride.
                 emit("const __ftl_index __ftl_stop = (__ftl_index)(__ftl_lo + __ftl_e);");
@@ -306,59 +357,104 @@ unsigned long long __ftl_e = __ftl_b + __ftl_q + (__ftl_tid < __ftl_r);
                 if (!cyclic) emit("for (unsigned long long __ftl_i = __ftl_b; __ftl_i < __ftl_e; ++__ftl_i) {");
                 emit("__ftl_index");
                 out.push_back(index);
-                emit("= (__ftl_index)(__ftl_lo + __ftl_i);");
+                emit(strided ? "= (__ftl_index)(__ftl_lo + __ftl_i * __ftl_step);" : "= (__ftl_index)(__ftl_lo + __ftl_i);");
             }
         }
-        // A nested ordinary for is a single statement. Consume its entire
-        // header before looking for the semicolon or block ending its body.
-        bool nested_for = false;
-        while (loop && word("for")) {
-            nested_for = true;
-            out.push_back(in[i++]);
-            out.push_back(take(Tok::LParen));
-            int parens = 1;
-            while (parens) {
-                if (kind() == Tok::Eof || marker(i, begin) || kind() == Tok::LBrace || kind() == Tok::RBrace
-                    || word("return") || word("goto") || word("throw") || word("co_return"))
-                    fatal(loc, "unsupported nested loop header in OpenMP block");
-                parens += kind() == Tok::LParen ? 1 : kind() == Tok::RParen ? -1 : 0;
-                out.push_back(in[i++]);
+        auto at = [&](usize p) { return p < in.size() ? in[p].kind : Tok::Eof; };
+        // Find the end of a whole statement, including any dangling else.
+        // Never split on semicolons inside a loop header or a lambda.
+        auto group_end = [&](usize p) {
+            Tok open = at(p);
+            Tok close = open == Tok::LBrace ? Tok::RBrace : open == Tok::LParen ? Tok::RParen : Tok::RBrack;
+            int depth = 1;
+            while (depth) {
+                Tok t = at(++p);
+                if (t == Tok::Eof) fatal(loc, "unterminated OpenMP statement");
+                depth += t == open ? 1 : t == close ? -1 : 0;
             }
-        }
-        bool braced = kind() == Tok::LBrace;
-        if (!braced && (!loop || (kind() != Tok::Ident && kind() != Tok::PlusPlus && kind() != Tok::MinusMinus)))
-            fatal(loc, "expected an OpenMP block or simple loop body");
-        int depth = 0, break_depth = nested_for && braced ? 1 : 0;
-        usize nested_body = in.size();
-        do {
-            if (marker(i, begin) && !loop && !in_team && depth == 1) {
+            return p + 1;
+        };
+        auto statement_end = [&](auto&& skip, usize p, int nesting) -> usize {
+            if (nesting > 256) fatal(loc, "excessive nesting in OpenMP statement");
+            Tok k = at(p);
+            if (k == Tok::LBrace) return group_end(p);
+            if (k == Tok::KwFor || k == Tok::KwIf || k == Tok::KwWhile || k == Tok::KwSwitch) {
+                ++p;
+                if (k == Tok::KwIf && at(p) == Tok::KwConstexpr) ++p;
+                if (at(p) != Tok::LParen) fatal(loc, "expected parenthesized OpenMP statement header");
+                p = skip(skip, group_end(p), nesting + 1);
+                if (k == Tok::KwIf && at(p) == Tok::KwElse) p = skip(skip, p + 1, nesting + 1);
+                return p;
+            }
+            if (k == Tok::KwDo) {
+                p = skip(skip, p + 1, nesting + 1);
+                if (at(p) != Tok::KwWhile || at(p + 1) != Tok::LParen) fatal(loc, "malformed do loop in OpenMP block");
+                p = group_end(p + 1);
+                if (at(p) != Tok::Semi) fatal(loc, "expected semicolon after OpenMP do loop");
+            }
+            while (at(p) != Tok::Semi) {
+                Tok t = at(p);
+                if (t == Tok::RBrace || t == Tok::Eof || marker(p, begin)) fatal(loc, "expected a complete OpenMP statement");
+                p = t == Tok::LBrace || t == Tok::LParen || t == Tok::LBrack ? group_end(p) : p + 1;
+            }
+            return p + 1;
+        };
+        if (!loop && kind() != Tok::LBrace) fatal(loc, "expected an OpenMP block");
+        usize stop = statement_end(statement_end, i, 0);
+        usize break_end = 0, continue_end = loop ? stop : 0, lambda_end = 0, caught_end = 0;
+        int depth = 0;
+        while (i < stop) {
+            if (marker(i, begin) && ((!loop && !in_team && depth == 1)
+                    || (!critical && marker(i + 1, interner().intern("critical"))))) {
                 SrcLoc outer = loc;
                 self(self, i, true);
                 loc = outer;
                 continue;
             }
-            // A break may leave an ordinary nested loop, but never the
-            // distributed loop. Only recognize braced bodies with a complete
-            // parenthesized header, not arbitrary blocks inside an if.
-            if (braced && !break_depth && (word("for") || word("while") || word("switch"))
-                && i + 1 < in.size() && in[i + 1].kind == Tok::LParen) {
-                int parens = 1;
-                usize k = i + 2;
-                while (parens && k < in.size()) {
-                    parens += in[k].kind == Tok::LParen ? 1 : in[k].kind == Tok::RParen ? -1 : 0;
-                    ++k;
-                }
-                if (k < in.size() && in[k].kind == Tok::LBrace) nested_body = k;
+            // Only an ordinary inner loop (or switch for break) may be
+            // exited. The distributed loop and a critical region may not.
+            if (word("for") || word("while") || word("switch") || word("do")) {
+                usize after = statement_end(statement_end, i, 0);
+                break_end = max(break_end, after);
+                if (!word("switch")) continue_end = max(continue_end, after);
             }
-            if (i == nested_body) break_depth = depth + 1;
-            if (kind() == Tok::Eof || marker(i, begin) || word("return") || word("goto") || (word("break") && !break_depth)
-                || word("throw") || word("co_return"))
-                fatal(loc, "unsupported control flow or nested directive in OpenMP block");
-            if (!braced && (kind() == Tok::LBrace || kind() == Tok::RBrace)) fatal(loc, "expected a simple OpenMP loop body");
+            if (kind() == Tok::LBrack && i > 0 && i >= lambda_end) {
+                Tok prev = at(i - 1);
+                if (prev == Tok::Assign || prev == Tok::LParen || prev == Tok::Comma || prev == Tok::LBrace
+                    || prev == Tok::Semi || prev == Tok::Colon || prev == Tok::Question) {
+                    usize p = group_end(i);
+                    if (at(p) == Tok::LParen) p = group_end(p);
+                    if (marker(p, S_mutable)) ++p;
+                    if (at(p) == Tok::KwNoexcept) {
+                        ++p;
+                        if (at(p) == Tok::LParen) p = group_end(p);
+                    }
+                    if (at(p) == Tok::Arrow) {
+                        ++p;
+                        while (p < stop && at(p) != Tok::LBrace && at(p) != Tok::Semi && at(p) != Tok::RBrace) ++p;
+                    }
+                    if (at(p) == Tok::LBrace) lambda_end = group_end(p);
+                }
+            }
+            // An explicit exception must be handled by this worker. Do not
+            // let it unwind across the C callback or an OpenMP region.
+            if (word("try") && at(i + 1) == Tok::LBrace) {
+                usize body_end = group_end(i + 1);
+                for (usize p = body_end; marker(p, S_catch) && at(p + 1) == Tok::LParen;) {
+                    usize block = group_end(p + 1);
+                    if (at(block) != Tok::LBrace) break;
+                    if (at(p + 2) == Tok::Ellipsis && block == p + 4) caught_end = max(caught_end, body_end);
+                    p = group_end(block);
+                }
+            }
+            if (word("throw") && i >= caught_end)
+                fatal(in[i].loc(), "exception may escape OpenMP worker; catch it within the same region");
+            if (marker(i, begin) || (word("return") && i >= lambda_end) || word("goto") || word("co_return")
+                || (word("break") && i >= break_end) || (word("continue") && i >= continue_end))
+                fatal(in[i].loc(), "unsupported control flow or nested directive in OpenMP block");
             depth += kind() == Tok::LBrace ? 1 : kind() == Tok::RBrace ? -1 : 0;
-            if (depth < break_depth) break_depth = 0;
             out.push_back(in[i++]);
-        } while (braced ? depth != 0 : out.back().kind != Tok::Semi);
+        }
         if (loop) emit("}");
         if (dynamic) emit("if (__ftl_nt == 1) break; } if (++__ftl_owner == __ftl_parts) __ftl_owner = 0; }");
         if (!reductions.empty()) {
@@ -374,7 +470,7 @@ unsigned long long __ftl_e = __ftl_b + __ftl_q + (__ftl_tid < __ftl_r);
             }
             emit("GOMP_atomic_end();");
         }
-        emit(in_team ? "GOMP_barrier(); }" : "}); }");
+        emit(critical ? "GOMP_critical_end(); }" : in_team ? "GOMP_barrier(); }" : "}); }");
     };
     for (usize i = base; i < in.size();) {
         if (marker(i, begin)) directive(directive, i, false);
