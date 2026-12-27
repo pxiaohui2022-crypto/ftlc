@@ -964,8 +964,8 @@ class Lowerer {
     }
 
     [[gnu::always_inline]] bool vol_lvalue(const Expr* e) const {
-        if (!prog_.volatile_seen) return false;
         if (vol_objs_) return obj_vol(e);
+        if (!prog_.volatile_seen) return false;
         while (e->kind == ExprKind::Member) e = e->a;
         if (e->kind != ExprKind::Deref) return false;
         const Expr* p = e->a;
@@ -1179,7 +1179,8 @@ class Lowerer {
             f->fnptr_table.assign(usize(top) + 1, func_of(src->fp_table[0].second));
             for (auto [id, t] : src->fp_table) f->fnptr_table[id] = func_of(t);
         }
-        vol_objs_ = prog_.has_volatile || src->vol_locals;
+        vol_objs_ = prog_.has_volatile || src->vol_locals
+            || (src->c_runtime && prog_.cxx && (src->rt_vol || prog_.rt_vol_global));
         f->user_body = src->user_def;
         tbaa_ = opts_.strict_aliasing && !src->c_runtime;
         vec_tbaa_ = opts_.strict_aliasing && src->c_runtime;

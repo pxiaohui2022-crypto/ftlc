@@ -725,6 +725,7 @@ struct Func {
     bool native_comparator = false;
     bool compiler_helper = false;
     bool vol_locals = false;
+    bool rt_vol = false;
     bool uses_alloca = false;
     bool always_inline = false;
     bool conv_by_name = false;
@@ -826,6 +827,7 @@ struct Program {
     bool has_coroutines = false;
     bool has_volatile = false;
     bool volatile_seen = false;
+    bool rt_vol_global = false;
     bool cxx = false;
     u32 vec_layout = 0;
     u32 str_layout = 0;

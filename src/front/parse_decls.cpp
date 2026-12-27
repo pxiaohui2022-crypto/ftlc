@@ -540,6 +540,13 @@ DeclSpec Parser::decl_spec() {
     };
     DeclSpec ds;
     if (!lone_type_name(ds)) ds = decl_spec_impl();
+    if (lex_options.cxx26 && is(Tok::Ellipsis) && peek(1).kind == Tok::LBrack && ds.ty && ds.ty->kind == TypeKind::TParam
+        && ds.ty->pack && ds.ty->count == Type::unknown_count && !ds.ty->ntv) {
+        Type* pack = ds.ty;
+        ds.ty = pack->params[pack_index(pack->params.size())];
+        spec_qualifiers(ds, ds.cv & Type::cv_volatile);
+        ds.cv = spec_cv_, spec_const_ = ds.is_const, spec_const_kw_ = ds.const_kw;
+    }
     ds.from = u32(start);
     if (ds.ty && ds.ty->is_struct() && ds.ty->sd->deprecated) [[unlikely]]
         warn_deprecated_use(ds.ty, start);
@@ -1358,7 +1365,7 @@ Expr* e = expression();
 
 void Parser::spec_qualifiers(DeclSpec& ds, bool vol) {
     u8 cv = u8((ds.const_kw ? Type::cv_const : 0) | (vol ? Type::cv_volatile : 0));
-    if (vol && !in_runtime()) prog_.volatile_seen = true;
+    if (vol) note_volatile();
     if (Type* t = ds.ty; t->cv) {
         cv |= t->cv;
         if (t->cv & Type::cv_const) ds.is_const = ds.const_kw = true;
@@ -3332,7 +3339,7 @@ Type* Parser::paren_declarator(Type* base, Type* refd, u32* name, Vec<Var*>* par
         while (is(Tok::KwConst) || is(Tok::KwVolatile) || (!cxx() && is_ident(S__Atomic) && peek(1).kind != Tok::LParen))
             if (!cxx() && !is(Tok::KwConst) && !is(Tok::KwVolatile)) next(), atom = true;
             else if (!cxx()) vol |= next().kind == Tok::KwVolatile;
-            else if (accept(Tok::KwVolatile)) cptr |= Type::cv_volatile, prog_.volatile_seen |= !in_runtime();
+            else if (accept(Tok::KwVolatile)) cptr |= Type::cv_volatile, note_volatile();
             else next(), cptr |= Type::cv_const;
         if (cxx() && accept(Tok::Ellipsis)) saw_ellipsis_ = pack_types_;
         u32 inner = qualified_id(declarator_id(name));
@@ -3515,6 +3522,7 @@ Type* Parser::declarator(Type* base, u32* name, Vec<Var*>* params, bool direct_i
         decl_cv_ |= Var::obj_vol;
         if (fn_ && fn_ != trailing_fn_ && !param_declarator_) fn_->vol_locals = true;
         else if (!in_runtime()) prog_.has_volatile = true;
+        else prog_.rt_vol_global = true;
     };
     if (Tok k = peek().kind; !name && (k == Tok::Comma || k == Tok::Gt || k == Tok::RParen || k == Tok::Shr || k == Tok::Semi)) {
         decl_cv_ = cxx() && spec_const_kw_ ? Var::obj_const : 0;
@@ -3541,7 +3549,7 @@ Type* Parser::declarator(Type* base, u32* name, Vec<Var*>* params, bool direct_i
                 bool c = next().kind == Tok::KwConst;
                 c_pointee_const |= c;
                 if (cxx()) pending_cv |= c ? Type::cv_const : Type::cv_volatile;
-                if (!c && cxx() && !in_runtime()) prog_.volatile_seen = true;
+                if (!c && cxx()) note_volatile();
                 if (!c && !cxx()) base = qualified_type(base, false);
             } else if (!cxx() && is_ident(S__Atomic) && peek(1).kind != Tok::LParen) {
                 next();
@@ -6396,9 +6404,12 @@ void Parser::top_level() {
                 );
             if (cxx() && is(Tok::Assign) && is_ident(S_delete, 1)) {
                 if (last_contracts_) fatal(toks_[last_contracts_].loc(), "a deleted function cannot have contract specifiers");
+                pos_ += 2;
+                u32 reason = delete_reason();
                 if (!spec_pending_ && !in_runtime() && depth() == 0 && !lookup_in(cur_ns_, name, false)
                     && interner().name(name) != "swap") {
                     Func* f = declare_func(decl_name, ty, dloc, params);
+                    if (reason) delete_reasons_[f] = reason;
                     deleted_specs_.insert(f);
                     deleted_templates_ = true;
                 }
@@ -6407,6 +6418,7 @@ void Parser::top_level() {
                     d->name = name;
                     d->ns = cur_ns_;
                     d->ty = ty;
+                    if (reason) delete_reasons_[d] = reason, d->loc = dloc;
                     deleted_fns_[name].push_back(d);
                     if (tu_main_lines_ && depth() == 0) unit_edit(UnitEdit::Deleted, name, d, 0, dloc);
                 } else if (spec_pending_ && !in_runtime()) {
@@ -6418,11 +6430,11 @@ void Parser::top_level() {
                         Func* f = declare_func(decl_name, ty, dloc, params);
                         td->func_inst[targ_key(template_args(td, spec_args_))] = f, ++td->func_epoch, forget_func_hits();
                         f->tmpl_inst = true;
+                        if (reason) delete_reasons_[f] = reason;
                         deleted_specs_.insert(f);
                         deleted_templates_ = true;
                     }
                 }
-                pos_ += 2;
                 spec_pending_ = false;
                 spec_td_ = nullptr;
                 spec_args_.clear();
@@ -6833,6 +6845,7 @@ void Parser::function_body(Func* f, Vec<Var*>& params) {
     if (lex_options.native_object && !in_runtime() && f->runtime && f->name == S_handle_contract_violation)
         fatal(f->def_loc, "--native-object: custom contract violation handlers are unsupported");
     if (f->runtime && !in_runtime()) f->user_def = true;
+    if (!f->cls && !in_runtime() && interner().name(f->name) == "malloc") user_malloc_ = true;
     if (!cxx()) f->constexpr_kind = 0;
     Override saved_class(cur_class_, cur_class_);
     Override saved_this(this_var_, this_var_);
@@ -7565,7 +7578,7 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     }
     if (cxx() && !init && !paren && ty->is_class() && !in_runtime() && implicit_default_ctor_deleted(ty)) [[unlikely]] {
         diag_kind(DiagKind::DeletedFunction, {{DiagEntity::Type, ty}});
-        fatal(loc, "call to deleted default constructor of '{}'", Types::display(ty));
+        fatal(loc, "call to deleted default constructor of '{}'{}", Types::display(ty), deleted_special_reason(ty, SmCtor));
     }
     if (dynamic && cxx()) flex_storage(g, ty, init);
     // A namespace-scope constexpr initializer_list and its backing array

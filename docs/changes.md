@@ -1,5 +1,10 @@
 # Changes
 
+## 0.4.27 (2026-12-27)
+
+- An executable for x64-windows.
+- Various bug fixes and performance improvements.
+
 ## 0.4.26 (2026-12-26)
 
 - Various bug fixes and performance improvements.

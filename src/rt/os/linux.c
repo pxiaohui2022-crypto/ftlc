@@ -154,8 +154,8 @@ int sched_getcpu(void) {
 int mlock(const void* a, unsigned long n) { return __ftl_sysret(__builtin_syscall(__FTL_NR_mlock, (long)a, (long)n)); }
 int munlock(const void* a, unsigned long n) { return __ftl_sysret(__builtin_syscall(__FTL_NR_munlock, (long)a, (long)n)); }
 #if defined(__aarch64__) && defined(__linux__)
-int getpagesize(void);
-#define __FTL_PAGE ((unsigned long)getpagesize())
+int __ftl_page_size(void);
+#define __FTL_PAGE ((unsigned long)__ftl_page_size())
 #else
 #define __FTL_PAGE 4096UL
 #endif

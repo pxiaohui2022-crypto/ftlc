@@ -354,7 +354,8 @@ void Parser::check_implicit_assign(Expr* l, Expr* r, SrcLoc loc) {
         if (fn_ && fn_ == trait_fn_ ? user || !implicit_assign_deleted(t, is_rvalue(r)) : probe_assignable(ref(t), from))
             return;
     } else if (!implicit_assign_deleted(t, is_rvalue(r))) return;
-    fatal(loc, "call to deleted {} assignment operator of '{}'", is_rvalue(r) ? "move" : "copy", Types::display(t));
+    fatal(loc, "call to deleted {} assignment operator of '{}'{}", is_rvalue(r) ? "move" : "copy", Types::display(t),
+          deleted_special_reason(t, is_rvalue(r) ? SmMoveAssign : SmCopyAssign));
 }
 
 bool Parser::user_copy_deep(Type* t) {
@@ -2297,6 +2298,7 @@ Expr* Parser::postfix_full(Expr* e) {
                      && (is_type_start(0) || is(Tok::KwBool))) {
                 Type* to = conversion_type_id();
                 conv_ref_ = 1;
+                conv_alias_ = to->kind == TypeKind::Ref ? to : nullptr;
                 if ((is(Tok::Amp) || is(Tok::AmpAmp)) && peek(1).kind == Tok::LParen) conv_ref_ = next().kind == Tok::Amp ? 2 : 3;
                 if (is_function_wrapper(e->ty) && to->kind == TypeKind::Bool && is(Tok::LParen)) {
                     parse_args();
@@ -2729,6 +2731,7 @@ Expr* Parser::finish_member(Expr* e, u32 name, const MemberSyntax& syntax, Membe
     }
     qualified_call_ = false;
     conv_ref_ = 0;
+    conv_alias_ = nullptr;
     u32 off;
     const VBase* via = nullptr;
     const Field* fd = fields ? find_field(e->ty, name, &off, &via) : nullptr;
@@ -3197,6 +3200,19 @@ Expr* Parser::primary() {
 
 Expr* Parser::primary_cxx_local() {
     Tok after = peek(1).kind;
+    if (lex_options.cxx26 && after == Tok::Ellipsis && peek(2).kind == Tok::LBrack) {
+        usize at = pos_;
+        u32 name = peek().sym;
+        int n = param_pack_size(name);
+        Type* pack = n < 0 ? value_pack(name) : nullptr;
+        if (n >= 0 || (pack && pack->count == Type::unknown_count)) {
+            next();
+            int i = pack_index(pack ? pack->params.size() : usize(n));
+            Vec<Token> tk;
+            pack_tokens(at, at + 1, i, tk, {{at, pack}});
+            return parse_synthetic(tk, false);
+        }
+    }
     if (after == Tok::ColonColon || after == Tok::Lt || after == Tok::LBrace) return nullptr;
     const Token& id = peek();
     u32 sym = id.sym;
@@ -5447,7 +5463,7 @@ Expr* Parser::finish_class_cast(Type* ty, Vec<Expr*>& args, Expr* list, bool is_
         if (args.empty() && ty->is_class() && ty->sd && deleted_default_ctors_.contains(ty->sd)) {
             if (sfinae_fails()) return int_lit(0, int_type, loc);
             diag_kind(DiagKind::DeletedFunction, {{DiagEntity::Type, ty}});
-            fatal(loc, "call to deleted default constructor of '{}'", Types::display(ty));
+            fatal(loc, "call to deleted default constructor of '{}'{}", Types::display(ty), deleted_special_reason(ty, SmCtor));
         }
         if (args.empty() && ty->is_class() && ty->sd && !ty->sd->polymorphic && !has_user_ctor(ty)
             && none_of(ty->sd->fields, [](const Field& f) { return f.init_pos != 0; })) {

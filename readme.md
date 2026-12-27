@@ -16,7 +16,7 @@ FTLC is a fast C23 and C++23 compiler with its own runtime and library.
 curl -fsSL https://ftlc.sh | bash
 ```
 
-This release has binaries for x86-64 (2013+) Linux and, experimental, arm64 Linux and macOS on Apple silicon. On other machines, [build from source](docs/build.md).
+This release has binaries for x86-64 (2013+) Linux and, experimental, arm64 Linux, macOS on Apple silicon and x86-64 Windows. On other machines, [build from source](docs/build.md).
 
 ## More
 

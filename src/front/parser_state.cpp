@@ -822,9 +822,29 @@ Type* Parser::pattern_pack(usize from, usize to) {
     return nullptr;
 }
 
+u32 Parser::delete_reason() {
+    if (!is(Tok::LParen)) return 0;
+    if (!lex_options.cxx26) fatal(peek().loc(), "a deletion reason requires C++26");
+    next();
+    if (!is(Tok::StrLit) || (peek().suffix & (SufWide | u8(SufStr8))))
+        fatal(peek().loc(), "expected an ordinary string literal as the deletion reason");
+    if (peek().suffix & SufUnevalEscape)
+        fatal(peek().loc(), "numeric and conditional escapes are not allowed in a deletion reason");
+    u32 reason = next().str + 1;
+    expect(Tok::RParen);
+    return reason;
+}
+
 void Parser::note_deleted_template(TemplateDef* td, usize semi) {
-    if (semi >= 2 && toks_[semi - 2].kind == Tok::Assign && toks_[semi - 1].kind == Tok::Ident
-        && toks_[semi - 1].sym == S_delete) {
+    usize after = semi;
+    if (semi && toks_[semi - 1].kind == Tok::RParen && !td->static_data && !td->is_var)
+        after = opener(semi - 1);
+    if (after != SIZE_MAX && after >= 2 && toks_[after - 2].kind == Tok::Assign && toks_[after - 1].kind == Tok::Ident
+        && toks_[after - 1].sym == S_delete) {
+        if (after != semi) {
+            Override saved(pos_, after);
+            delete_reasons_[td] = delete_reason();
+        }
         td->deleted = deleted_templates_ = true;
         if (view_filter_) tu_view_decls_[td].push_back({static_cast<u32>(tu_count_), read_of_line(toks_[semi].loc().line)});
     }

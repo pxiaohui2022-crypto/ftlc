@@ -63,6 +63,30 @@ __attribute__((noinline)) int __ftl_vec_set_capacity_slow(struct __ftl_vec* v, l
   v->cap = c;
   return zeroed;
 }
+int __ftl_um_vec_set_capacity(struct __ftl_vec* v, long c, long esz) {
+  if ((unsigned long)(c | esz) >> 23 && (unsigned long)c > 0x7fffffffffffUL / (unsigned long)esz)
+    __ftl_out_of_memory();
+  long bytes = c * esz, keep = v->n * esz;
+  char* o = v->p;
+  if (bytes <= 0) {
+    v->cap = c;
+    return 0;
+  }
+  char* p = __ftl_vec_alloc(bytes, esz);
+  if (!p) p = __ftl_alloc(bytes);
+  if (__FTL_VEC_POISON) memset(p + keep, 0xAB, (unsigned long)(bytes - keep));
+  if (o) {
+    memcpy(p, o, (unsigned long)keep);
+    __ftl_free_later(o);
+  }
+  v->p = p;
+  v->cap = c;
+  return 0;
+}
+void __ftl_um_all(void) {
+  (void)__ftl_um_alloc, (void)__ftl_um_node_free, (void)__ftl_um_calloc, (void)__ftl_um_alloc_exc, (void)__ftl_um_aligned;
+  (void)__ftl_um_alloc_aligned, (void)__ftl_um_vec_set_capacity, (void)__ftl_um_str_usable_for;
+}
 int __ftl_vec_set_capacity(struct __ftl_vec* v, long c, long esz) {
   if (!__FTL_VEC_POISON && !v->p && !((unsigned long)(c | esz) >> 23) && c * esz <= 1024) {
     long k = (c * esz + 15) >> 4;

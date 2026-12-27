@@ -392,6 +392,10 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
     last_requires_ = 0;
     usize decl_from = pos_;
     if (is(Tok::LParen)) {
+        // No decl-specifier sequence precedes a lambda's parameter list.
+        // The trailing return type supplies its own qualifiers.
+        spec_cv_ = 0;
+        spec_const_ = spec_const_kw_ = false;
         last_ret_cv_ = 0;
         fty = declarator(void_type, nullptr, &params);
         decl_cv = fty->base == auto_ref_ret_ || fty->base == auto_ret_ ? last_ret_cv_ : 0;
@@ -1042,6 +1046,9 @@ Func* Parser::instantiate_generic_lambda(Type* cls, Vec<Expr*>& args, SrcLoc loc
             declare(c.name, EntryKind::Var, v, 0, loc);
         }
     }
+    // A previous instantiation may have ended with a const parameter.
+    spec_cv_ = 0;
+    spec_const_ = spec_const_kw_ = false;
     last_ret_cv_ = 0;
     Type* fty = declarator(void_type, nullptr, &params);
     u8 decl_cv = fty->base == auto_ref_ret_ || fty->base == auto_ret_ ? last_ret_cv_ : 0;

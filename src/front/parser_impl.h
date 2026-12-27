@@ -1584,6 +1584,7 @@ class Parser {
     bool force_global_ = false;
     bool qualified_call_ = false;
     u8 conv_ref_ = 0;
+    Type* conv_alias_ = nullptr;
     struct LambdaCtx {
         struct Cap {
             Var* var;
@@ -1738,7 +1739,8 @@ class Parser {
     Type* closure_base_to(Type* t, Type* fty);
     Expr* closure_as_fn_ptr(Expr* e, SrcLoc loc);
     bool alias_retyped(Type* a, Type* t);
-    bool alias_thunk(Func* af, Func* tf);
+    bool scalar_signature(const Type* f);
+    bool alias_thunk(Func* af, Func* tf, bool any_type = false);
     Expr* abi_value(Expr* e, Type* to);
     Vec<Expr*> abi_args(const Vec<Type*>& ps, usize from, const Vec<Expr*>& args, SrcLoc loc);
     Expr* abi_result(Expr* c, Type* want, SrcLoc loc);
@@ -2078,6 +2080,7 @@ class Parser {
     int pack_size(usize from, usize to);
     void inner_expansions(usize from, usize to, Vec<Pair<usize, usize>>& out);
     int param_pack_size(u32 sym);
+    int pack_index(usize size);
     bool is_param_pack(u32 sym);
     u32 pack_elem_sym(u32 sym, int i);
     UnorderedMap<Type*, Vec<u32>> fn_packs_;
@@ -2870,6 +2873,11 @@ class Parser {
         return parse_setup.native_cxx && !f->declared_inline && f->constexpr_kind < 2
             && f->cls && f->cls->sd && !f->cls->sd->tmpl && !f->cls->sd->local_class
             && native_class_modules_.contains(f->cls->sd);
+    }
+    bool user_malloc_ = false;
+    void note_volatile() {
+        if (!in_runtime()) prog_.volatile_seen = true;
+        else if (fn_) fn_->rt_vol = true;
     }
     bool lang_at(usize pos) const;
     u32 hook_sym_[hook_count] = {};
@@ -3931,7 +3939,12 @@ class Parser {
     UnorderedSet<const Func*> deleted_specs_;
     UnorderedSet<const Func*> kept_specs_;
     UnorderedSet<const Func*> deleted_convs_;
-    UnorderedMap<const TemplateDef*, Vec<String>> deleted_member_specs_;
+    UnorderedMap<const TemplateDef*, Vec<Pair<String, u32>>> deleted_member_specs_;
+    // One-based literal indices, keyed by the selected Func or its TemplateDef.
+    UnorderedMap<const void*, u32> delete_reasons_;
+    Vec<Pair<Func*, u8>> deleted_special_reasons_;
+    String deleted_special_reason(Type* t, u8 bit);
+    u32 delete_reason();
     void note_deleted_template(TemplateDef* td, usize semi);
     void deleted_overload_check(const Vec<Func*>& cands, Func* best, const Vec<Expr*>& args, SrcLoc loc,
                                 const char* what, bool obj_first, bool copy_init);
@@ -5938,7 +5951,7 @@ class Parser {
     X(GenericLambda*, pattern_lambda_) X(Func*, default_arg_fn_) X(usize, temps_floor_) X(u32, cond_body_depth_)       \
     X(u32, cond_decl_depth_) X(int, conv_ctor_depth_) X(bool, in_pattern_) X(bool, sfinae_) X(bool, sfinae_fail_)      \
     X(bool, spec_pending_) X(bool, no_exc_check_) X(bool, trait_in_context_)
-#define FTL_SOFT_FAIL_STATE(X) X(bool, qualified_call_) X(u8, conv_ref_) X(Type*, qual_obj_) X(QualSelf, qual_self_)
+#define FTL_SOFT_FAIL_STATE(X) X(bool, qualified_call_) X(u8, conv_ref_) X(Type*, conv_alias_) X(Type*, qual_obj_) X(QualSelf, qual_self_)
     struct SoftMark {
         SavedState st;
         usize n_scopes, n_temps, n_queue, n_def, n_live, n_inst, n_pat, n_renamed, n_hidden, n_bodies, n_lazy;
@@ -6019,13 +6032,13 @@ class Parser {
     Vec<LazyBusy> lazy_busy_;
     Vec<u32> pending_bindings_;
     Vec<Pair<const Stmt*, Vec<u32>>> range_bindings_;
-    void bind_names(Var* obj, const Vec<u32>& names, Vec<Stmt*>& out, SrcLoc loc, bool global = false);
+    void bind_names(Var* obj, const Vec<u32>& names, Vec<Stmt*>& out, SrcLoc loc, bool global = false, int pack_at = -1);
     UnorderedMap<u32, Vec<u32>> sb_rewritten_;
     const Vec<u32>* static_binding(usize at);
     Expr* sb_array_copy(Var* hidden, Expr* init, bool copy_init, SrcLoc loc);
     void extend_temp(Expr* x, usize tmark);
     Expr* temp_root(Expr* x, usize tmark);
-    Vec<u32> binding_names();
+    Vec<u32> binding_names(int* pack_at = nullptr);
     bool is_init_list(Type* t);
     Expr* make_init_list(Type* il_ty, Expr* list, SrcLoc loc);
     Expr* list_init(Type* cls, Expr* obj, Expr* list, SrcLoc loc, InitKind k = InitKind::List);

@@ -43,6 +43,12 @@ char* __ftl_mmap_raw(long n) {
   if (r < 0 && r > -4096) return 0;
   return (char*)r;
 }
+#if defined(__aarch64__) && defined(__linux__)
+int __ftl_page_size(void);
+#define __FTL_PAGE_MASK ((unsigned long)__ftl_page_size() - 1)
+#else
+#define __FTL_PAGE_MASK 4095UL
+#endif
 void __ftl_huge(char* p, long n) { __builtin_syscall(__FTL_NR_madvise, (long)p, n, 14); }
 __thread char* __ftl_dirty_end;
 void __ftl_zero_dirty(char* p, long n) {
@@ -118,7 +124,7 @@ long __ftl_purge_list(char* p, int drop) {
     char* next = __FTL_HARD ? __ftl_reveal(p) : *(char**)p;
     if (drop) {
 #if !defined(__wasm__)
-      unsigned long a = ((unsigned long)p + 32 + 4095) & ~4095UL, e = ((unsigned long)p + sz) & ~4095UL;
+      unsigned long a = ((unsigned long)p + 32 + __FTL_PAGE_MASK) & ~__FTL_PAGE_MASK, e = ((unsigned long)p + sz) & ~__FTL_PAGE_MASK;
       if (e > a) __builtin_syscall(__FTL_NR_madvise, (long)a, (long)(e - a), 4);
 #endif
       *(long*)(p - 8) = 1;
@@ -538,7 +544,7 @@ __attribute__((noinline)) void __ftl_purge_lists(void) {
   for (long k = __FTL_PURGE_CLASS; k < 105; k++)
     for (char* p = __ftl_free_lists[k]; p && *(long*)(p - 8) != 1; p = *(char**)p) {
       long sz = __FTL_SIZE(*(long*)(p - 16));
-      unsigned long a = ((unsigned long)p + 16 + 4095) & ~4095UL, e = ((unsigned long)p + sz) & ~4095UL;
+      unsigned long a = ((unsigned long)p + 16 + __FTL_PAGE_MASK) & ~__FTL_PAGE_MASK, e = ((unsigned long)p + sz) & ~__FTL_PAGE_MASK;
       if (e > a) __builtin_syscall(__FTL_NR_madvise, (long)a, (long)(e - a), 4);
       *(long*)(p - 8) = 1;
       if (__FTL_HARD) {
@@ -737,6 +743,25 @@ char* __ftl_alloc_exc(long n) {
   if (n > 496) __ftl_out_of_memory();
   p = __ftl_exc_spare[__FTL_XADD4(&__ftl_exc_turn, 1) & 3] + 16;
   return (char*)memset(p, 0, 496);
+}
+char* __ftl_um_alloc(long n) {
+  char* u = n < 0 ? 0 : (char*)malloc((unsigned long)(n ? n : 1));
+  if (!u) __ftl_out_of_memory();
+  return (char*)memset(u, 0, (unsigned long)n);
+}
+void __ftl_um_node_free(char* p, long n) { (void)n, free(p); }
+void* __ftl_um_calloc(unsigned long n, unsigned long m) {
+  unsigned long t = n * m;
+  if ((m && t / m != n) || t > 0x7fffffffffffUL) { errno = 12; return 0; }
+  void* p = malloc(t ? t : 1);
+  return p ? memset(p, 0, t) : 0;
+}
+char* __ftl_um_alloc_exc(long n) {
+  char* u = (char*)malloc((unsigned long)n);
+  if (u) return (char*)memset(u, 0, (unsigned long)n);
+  if (n > 496) __ftl_out_of_memory();
+  u = __ftl_exc_spare[__FTL_XADD4(&__ftl_exc_turn, 1) & 3] + 16;
+  return (char*)memset(u, 0, 496);
 }
 void* memcpy(void* d, const void* s, unsigned long n);
 void* realloc(void* p, unsigned long n) {

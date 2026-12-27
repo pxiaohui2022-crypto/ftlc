@@ -1087,7 +1087,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
             u32 d = dbl_of(x->ty);
             bool zero = y->op == Op::FConst && y->fimm == 0;
             u32 b = zero ? 0 : F(y, FS1), a = F(x, FS0);
-            a_.ins(zero ? fcmp(d, a, 0) | 8 : fcmp(d, a, b));
+            u32 w = c->op == Op::FEq || c->op == Op::FNe ? fcmp(d, a, b) : fcmpe(d, a, b);
+            a_.ins(zero ? w | 8 : w);
             return cond_of(c->op);
         }
         if (skip_[x->id] == Fold::Operand) {
@@ -1929,7 +1930,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::FMin:
             case Op::FMax: {
                 u32 d = D(i, FS0), a = F(x, FS0), b = F(i->ops[1], FS1);
-                a_.ins(fcmp(dbl_of(i->ty), a, b));
+                a_.ins(fcmpe(dbl_of(i->ty), a, b));
                 a_.ins(fcsel(dbl_of(i->ty), d, a, b, i->op == Op::FMin ? MI : GT));
                 return done(i, d);
             }

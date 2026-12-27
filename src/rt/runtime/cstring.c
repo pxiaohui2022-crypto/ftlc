@@ -666,17 +666,18 @@ char* strsignal(int sig) {
   return buf;
 }
 #if defined(__APPLE__)
-int getpagesize(void) { return 16384; }
+int __ftl_page_size(void) { return 16384; }
 #elif defined(__aarch64__) && defined(__linux__)
 unsigned long __ftl_auxval(unsigned long type);
-int getpagesize(void) {
+int __ftl_page_size(void) {
   static int n;
   if (!n) n = (int)__ftl_auxval(6);
   return n ? n : 4096;
 }
 #else
-int getpagesize(void) { return 4096; }
+int __ftl_page_size(void) { return 4096; }
 #endif
+int getpagesize(void) { return __ftl_page_size(); }
 long getrandom(void* p, unsigned long n, unsigned flags);
 __attribute__((pure)) unsigned long strnlen(const char* s, unsigned long n) {
   const char* e = (const char*)memchr(s, 0, n);
@@ -795,12 +796,28 @@ const char* strerrorname_np(int e) {
   };
   return e >= 0 && e < 134 ? name[e] : 0;
 }
-static void* __ftl_aligned(unsigned long al, unsigned long n) {
+void* __ftl_aligned(unsigned long al, unsigned long n) {
   if (al <= 16) return malloc(n);
   if (n > 0x7fffffffffffUL || al > 0x7fffffffffffUL) { errno = 12; return 0; }
   unsigned long r = (n + al - 1) & ~(al - 1);
   if (r <= 1024 && al <= 1024) return malloc(r ? r : al);
   char* p = (char*)malloc(n + al + 16 > 1040 ? n + al + 16 : 1040);
+  if (!p) return 0;
+  char* q = (char*)(((unsigned long)p + 16 + al - 1) & ~(al - 1));
+  *(long*)(q - 16) = (long)(q - p) | (254L << 48);
+  *(long*)(q - 8) = __FTL_TAG(q);
+  return q;
+}
+void* __ftl_um_aligned(unsigned long al, unsigned long n) {
+  if (al <= 16) return malloc(n);
+  if (n > 0x7fffffffffffUL || al > 0x7fffffffffffUL) { errno = 12; return 0; }
+  unsigned long r = (n + al - 1) & ~(al - 1);
+  void* u = malloc(r ? r : al);
+  if (!((unsigned long)u & (al - 1))) return u;
+  free(u);
+  char* p = (char*)__ftl_malloc_slow(r <= 1024 && al <= 1024 ? (r ? r : al) : n + al + 16 > 1040 ? n + al + 16 : 1040);
+  __ftl_last_block_zeroed = 0;
+  if (r <= 1024 && al <= 1024) return p;
   if (!p) return 0;
   char* q = (char*)(((unsigned long)p + 16 + al - 1) & ~(al - 1));
   *(long*)(q - 16) = (long)(q - p) | (254L << 48);
@@ -816,6 +833,11 @@ void free_aligned_sized(void* p, unsigned long al, unsigned long n) { (void)al, 
 unsigned long memalignment(const void* p) { return (unsigned long)p & -(unsigned long)p; }
 void* __ftl_alloc_aligned(unsigned long al, unsigned long n) {
   void* p = __ftl_aligned(al, n);
+  if (!p) __ftl_out_of_memory();
+  return p;
+}
+void* __ftl_um_alloc_aligned(unsigned long al, unsigned long n) {
+  void* p = aligned_alloc(al, n);
   if (!p) __ftl_out_of_memory();
   return p;
 }

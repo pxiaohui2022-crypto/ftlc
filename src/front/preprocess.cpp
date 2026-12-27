@@ -1529,6 +1529,7 @@ struct Preprocessor {
                 int_macro("__cpp_lib_replaceable_contract_violation_handler", 202603, true);
             }
             if (lex_options.cxx26) {
+                int_macro("__cpp_deleted_function", 202403, true);
                 int_macro("__cpp_lib_constrained_equality", 202403, true);
                 int_macro("__cpp_lib_saturation_arithmetic", 202603, true);
                 int_macro("__cpp_lib_tuple_like", 202311, true);
@@ -1740,7 +1741,7 @@ struct Preprocessor {
         return true;
     }
     Token paste(const Token& a, const Token& b) {
-        if (b.kind == Tok::StrLit && b.suffix == 0 && a.kind == Tok::Ident) {
+        if (b.kind == Tok::StrLit && !(b.suffix & ~SufUnevalEscape) && a.kind == Tok::Ident) {
             StringView n = interner().name(a.sym);
             if (n == "L" || n == "u" || n == "U" || n == "u8") {
                 Token t = b;
@@ -2777,7 +2778,7 @@ struct Preprocessor {
             Vec<Token> ex = expand_tokens(raw);
             String name;
             bool angle = !ex.empty() && ex[0].kind == Tok::Lt;
-            bool quoted = ex.size() == 1 && ex[0].kind == Tok::StrLit && !ex[0].suffix;
+            bool quoted = ex.size() == 1 && ex[0].kind == Tok::StrLit && !(ex[0].suffix & ~SufUnevalEscape);
             if (quoted) name = lx.strings[ex[0].str];
             for (usize k = 1; angle && k < ex.size() && ex[k].kind != Tok::Gt; ++k) name += spell(ex[k]);
             if (name.empty() && !quoted)

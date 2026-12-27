@@ -933,15 +933,15 @@ bool Parser::alias_retyped(Type* a, Type* t) {
     if (a->noproto || t->noproto) return false;
     return !same_type(a, t);
 }
-bool Parser::alias_thunk(Func* af, Func* tf) {
+bool Parser::scalar_signature(const Type* f) {
+    auto scalar = [](Type* x) { return x->is_arith() || x->is_enum || x->kind == TypeKind::Ptr; };
+    return (f->base->kind == TypeKind::Void || scalar(f->base)) && std::ranges::all_of(f->params, scalar);
+}
+bool Parser::alias_thunk(Func* af, Func* tf, bool any_type) {
     Type* at = af->ty;
     Type* tt = tf->ty;
-    if (!alias_retyped(at, tt) || af->cls || tf->cls) return false;
-    auto scalar = [](Type* x) { return x->is_arith() || x->is_enum || x->kind == TypeKind::Ptr; };
-    auto scalars = [&](Type* f) {
-        return (f->base->kind == TypeKind::Void || scalar(f->base)) && std::ranges::all_of(f->params, scalar);
-    };
-    if (!scalars(at) || !scalars(tt)) return false;
+    if ((!any_type && !alias_retyped(at, tt)) || af->cls || tf->cls) return false;
+    if (!scalar_signature(at) || !scalar_signature(tt)) return false;
     SrcLoc loc = af->loc;
     af->params.clear();
     af->locals.clear();

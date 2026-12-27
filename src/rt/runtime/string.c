@@ -9,6 +9,9 @@ int __builtin_is_constant_evaluated(void);
 static inline long __ftl_str_usable_for(char* p, long c) {
   return c <= 1024 && !__builtin_is_constant_evaluated() ? (c + 15) & ~15L : __ftl_str_usable(p);
 }
+long __ftl_um_str_usable_for(char* p, long c) {
+  return __builtin_is_constant_evaluated() ? __ftl_str_usable(p) : c;
+}
 void __ftl_str_reserve(struct __ftl_string* s, long need) {
   long cap = __ftl_scap(s);
   if (need <= cap) return;

@@ -913,8 +913,9 @@ static void memo_lookup(Module& m, FunctionSink* sink, int level) {
 
 void optimize(Module& m, int level, FunctionSink* sink) {
     auto mark_allocators = [&] {
-        bool own_malloc
-            = any_of(m.funcs, [](const Function* f) { return f->user_body && f->name == "malloc"; });
+        bool own_malloc = any_of(m.funcs, [](const Function* f) {
+            return (!f->is_runtime || f->user_body) && !f->blocks.empty() && f->name == "malloc";
+        });
         for (Function* f : m.funcs)
             f->allocator = f->is_runtime && !f->user_body
                 && (f->name == "__ftl_alloc" || (f->name == "__ftl_alloc_raw" && !own_malloc) || f->name == "malloc"

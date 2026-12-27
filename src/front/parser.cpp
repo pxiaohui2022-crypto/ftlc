@@ -45,7 +45,11 @@ Program Parser::run() {
             af->link = tf;
     };
     unit_weak_end();
-    for (auto [af, tf] : alias_to_) link_to(af, tf);
+    for (auto [af, tf] : alias_to_) {
+        link_to(af, tf);
+        if (af->c_runtime && !af->user_def && !af->ty->variadic && tf->body && !tf->runtime && alias_thunk(af, tf, true))
+            af->user_def = true, user_malloc_ |= interner().name(af->name) == "malloc";
+    }
     for (auto& [wf, wg] : prog_.weak_addrs)
         if (Func* t = wf->link) {
             while (t->link) t = t->link;
@@ -74,6 +78,14 @@ Program Parser::run() {
                 while (r->link) r = r->link;
                 if (!r->body) f->link = nullptr, r->link = f;
             }
+    if (user_malloc_ && runtime_func("__ftl_um_all"))
+        for (auto [from, to] : {Pair<const char*, const char*>{"alloc", "alloc"}, {"node_take", "alloc"},
+                 {"node_alloc", "alloc"}, {"node_free", "node_free"}, {"", "calloc"}, {"alloc_exc", "alloc_exc"},
+                 {"alloc_aligned", "alloc_aligned"}, {"aligned", "aligned"}, {"vec_set_capacity", "vec_set_capacity"},
+                 {"vec_set_capacity_slow", "vec_set_capacity"}, {"str_usable_for", "str_usable_for"}})
+            if (String um = String("__ftl_um_all").substr(0, 9);
+                Func* r = runtime_func(*from ? um.substr(0, 6) + from : String(to)))
+                if (!r->link && !r->user_def) r->link = rt(um + to);
     if (!asm_files_.empty()) define_asm_functions();
     if (!vtmpl_pending_.empty()) define_pending_var_templates();
     for (Var* g : explicit_vtmpls_)

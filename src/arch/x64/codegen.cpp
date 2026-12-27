@@ -3949,6 +3949,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
             else if (is_xmm(m.dst)) a_.movq_xr(m.dst, m.src);
             else a_.mov_rr(m.dst, m.src, true);
         };
+        for (const RegMove& m : rr)
+            if (is_xmm(m.dst)) xmm_held |= RegMask{1} << m.dst, xmm_late |= RegMask{1} << m.dst;
         sequence_moves(rr, emit, [&](Vec<RegMove>& rr) {
             if (auto l = find_if(rr, [](const RegMove& m) { return m.load; }); l != rr.end()) {
                 Reg t = is_xmm(l->dst) ? cycle_xmm(rr, xmm_held, xmm_late) : gpr_tmp == NoReg ? try_scratch1() : NoReg;

@@ -214,6 +214,7 @@ inline u32 fp_unary(FpUnary op, u32 dbl, u32 rd, u32 rn) {
 inline u32 fcvt_d_s(u32 rd, u32 rn) { return 0x1E22C000u | rn << 5 | rd; }
 inline u32 fcvt_s_d(u32 rd, u32 rn) { return 0x1E624000u | rn << 5 | rd; }
 inline u32 fcmp(u32 dbl, u32 rn, u32 rm) { return 0x1E202000u | dbl << 22 | rm << 16 | rn << 5; }
+inline u32 fcmpe(u32 dbl, u32 rn, u32 rm) { return fcmp(dbl, rn, rm) | 0x10; }
 inline u32 fcsel(u32 dbl, u32 rd, u32 rn, u32 rm, Cond c) {
     return 0x1E200C00u | dbl << 22 | rm << 16 | c << 12 | rn << 5 | rd;
 }

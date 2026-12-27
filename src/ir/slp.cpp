@@ -310,7 +310,7 @@ class Pass {
                 for (int k = 1; k < lanes_; ++k)
                     if (at(l[k]) > p && may_touch(x, a[k], w_, l[k]->ops[0])) return gather(n, l, use);
             }
-            n.anchor = lo ? blk->insts[lo - 1] : nullptr;
+            n.anchor = blk->insts[lo], n.where = 3;
             return add(n);
         }
         Inst *x[4], *y[4];
@@ -642,7 +642,7 @@ class Pass {
                         k->imm = -8;
                         addr = make(Op::Add, Ty::I64, {n.lane[1]->ops[0], k}, n.anchor, n.blk);
                     }
-                    v = make(Op::Load, vt_, {addr}, n.anchor, n.blk);
+                    v = make(Op::Load, vt_, {addr}, n.anchor, n.blk, n.where);
                     v->mem = vt_;
                 }
                 break;
@@ -706,15 +706,17 @@ class Pass {
         for (Place& p : placed_)
             if (p.blk == blk && p.where == 0 && !p.anchor) out.push_back(p.v);
         for (Inst* v : after_phis) out.push_back(v);
-        Vec<Vec<Inst*>> after(blk->insts.size());
+        Vec<Vec<Inst*>> after(blk->insts.size()), before(blk->insts.size());
         for (Place& p : placed_)
             if (p.blk == blk && p.where == 0 && p.anchor && p.anchor->op != Op::Phi)
                 after[at(p.anchor)].push_back(p.v);
+            else if (p.blk == blk && p.where == 3) before[at(p.anchor)].push_back(p.v);
         for (; k < blk->insts.size(); ++k) {
             Inst* i = blk->insts[k];
             if (is_terminator(i->op))
                 for (Place& p : placed_)
                     if (p.blk == blk && p.where == 2) out.push_back(p.v);
+            for (Inst* v : before[k]) out.push_back(v);
             if (!std::binary_search(dropped.begin(), dropped.end(), i)) out.push_back(i);
             for (Inst* v : after[k]) out.push_back(v);
         }
