@@ -135,8 +135,10 @@ Ordinary `-c` retains the original FTLC unit format. Link native objects with th
 On Linux x86-64, add `-fnative-cxx` after the native mode option to import
 and export ordinary non-inline free functions with Itanium C++ linkage.
 Names can include namespaces and overloads. Signatures can use built-in
-integers up to 64 bits, float, double, void, and single-level pointers
-or references to those scalar types. Keep the same declarations in both
+integers up to 64 bits, float, double, void, named enumerations and single-level
+pointers or references to those scalar types. Enum names include the declaring
+namespace, class and named module as applicable. Local and anonymous enums are
+unsupported. Keep the same declarations in both
 translation units and use the host C++ driver when linking its runtime.
 
 Non-inline out-of-class definitions of ordinary methods also work for
@@ -156,6 +158,7 @@ this subset.
 ftlc --native-link -fnative-cxx -O3 -c math.cpp -o math.o
 g++ -O3 main.cpp math.o -o run
 sh tests/native_cxx.sh ./ftlc
+sh tests/native_enums.sh ./ftlc
 sh tests/native_members.sh ./ftlc
 sh tests/native_lifetime.sh ./ftlc
 sh tests/native_stdarray.sh ./ftlc

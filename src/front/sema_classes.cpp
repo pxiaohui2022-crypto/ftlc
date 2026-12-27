@@ -8025,11 +8025,22 @@ static Type* native_vector_element(Type* t) {
 
 String Parser::mangle_plain(Type* t) {
     if (t->cv) return String(t->cv & Type::cv_volatile ? "V" : "") + (t->cv & Type::cv_const ? "K" : "") + mangle_plain(t->unq);
-    if (t->chr) return t->chr == 1 ? "Du" : t->chr == 2 ? "Ds" : t->chr == 3 ? "Di" : "w";
     if (t->is_enum)
         if (const EnumDef* d = enum_def(t); d && !d->anon && !d->key.empty()) {
             StringView k(d->key);
             k = k.substr(0, k.find('#'));
+            if (!d->native_module.empty()) {
+                // Use the declaring module, including when a different module
+                // imports the enum and uses it in an exported signature.
+                String scope;
+                for (u32 n = d->ns; n && !module_root(n); n = nss_[n].parent) {
+                    StringView id = interner().name(nss_[n].sym);
+                    scope = std::to_string(id.size()) + String(id) + scope;
+                }
+                if (usize c = k.rfind("::"); c != StringView::npos) k.remove_prefix(c + 2);
+                String r = scope + itanium_module(d->native_module) + std::to_string(k.size()) + String(k);
+                return scope.empty() ? r : "N" + r + "E";
+            }
             if (usize c = k.rfind("::");
                 d->cls && c != StringView::npos && (!d->cls->sd->local_fn || k.find('<') != StringView::npos)) {
                 String o = mangle_plain(d->cls);
@@ -8051,6 +8062,7 @@ String Parser::mangle_plain(Type* t) {
                 return parts.size() > (in_std ? 2u : 1u) ? "N" + r + "E" : r;
             }
         }
+    if (t->chr) return t->chr == 1 ? "Du" : t->chr == 2 ? "Ds" : t->chr == 3 ? "Di" : "w";
     if (t->mem_of && !t->nullp && t->mem_of->is_class()) {
         if (t->kind != TypeKind::Ptr) return "M" + mangle_plain(t->mem_of) + mangle_plain(t->base);
         const Type* f = t->base;
@@ -8457,13 +8469,21 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
     bool has_this = method && !f->is_static;
     bool sret = !method && f->ty->base->is_struct();
     if (f->hidden != (has_this || sret ? 1 : 0) || f->va || f->ty->variadic || f->ty->kind != TypeKind::Func) return {};
-    auto scalar = [](Type* t) {
+    auto scalar = [&](Type* t) {
         if (t->kind == TypeKind::Ptr && !t->mem_of && native_callback_type(t->base)) return true;
         if (t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref) {
             if (t->mem_of || t->copy_in || t->nullp) return false;
             t = t->base;
         }
-        return !t->is_enum && t->kind <= TypeKind::Double;
+        if (!t->is_enum) return t->kind <= TypeKind::Double;
+        const EnumDef* d = enum_def(Types::unqual(t));
+        if (!d || d->anon || d->local || d->lib || d->c || d->key.empty() || !t->is_integer() || t->size > 8)
+            return false;
+        if (d->cls && (!d->cls->sd || d->cls->sd->tmpl || d->cls->sd->outer || d->cls->sd->local_class))
+            return false;
+        for (u32 n = d->ns; n && !module_root(n); n = nss_[n].parent)
+            if (!nss_[n].sym || interner().name(nss_[n].sym) == "std") return false;
+        return true;
     };
     StringView name = interner().name(method ? f->method : f->name);
     if (!method) {

@@ -5370,10 +5370,12 @@ class Parser {
         Vec<Pair<u32, i64>> scope;
         mutable NameSlots slots;
         String key, c_name;
+        StringView native_module;
         Pair<usize, usize> at{SIZE_MAX, 0};
         Type* cls = nullptr;
         u32 ns = 0;
         bool defined = false, scoped = false, user_scoped = false, fixed = false, anon = false, lib = false;
+        bool local = false;
         bool c = false, c_fwd = false;
         bool c_fwd_packed = false;
     };

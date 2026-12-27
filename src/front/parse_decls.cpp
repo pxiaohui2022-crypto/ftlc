@@ -1848,6 +1848,8 @@ Type* Parser::enum_spec(StructDef* owner) {
         enum_key_used_.insert(key);
         EnumDef& d = enums_[t];
         d.key = std::move(key), d.ns = owner ? owner->ns : cur_ns_, d.lib = in_runtime(), ++enum_count_;
+        d.local = owner ? owner->local_class : fn_ != nullptr;
+        if (!owner) d.native_module = native_module_at(name_at);
         for (Type* c : {cur_class_, body_class_})
             if (owner && !d.cls && c && c->is_struct() && c->sd == owner) d.cls = c;
         return t;
