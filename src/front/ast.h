@@ -103,6 +103,18 @@ struct Type {
     bool compare_unrolls_within(i64 budget) const;
 };
 
+// Variadic, member and aggregate calls require different ABI lowering.
+// Only accept ordinary scalar signatures at the native callback boundary.
+inline bool native_callback_type(const Type* f) {
+    if (f->kind != TypeKind::Func || f->variadic || f->noproto || f->mem_of) return false;
+    auto scalar = [](const Type* t) {
+        return (t->is_integer() && t->size <= 8) || t->kind == TypeKind::Float || t->kind == TypeKind::Double
+            || (t->kind == TypeKind::Ptr && !t->mem_of && t->base->kind != TypeKind::Func);
+    };
+    return (f->base->kind == TypeKind::Void || scalar(f->base))
+        && std::all_of(f->params.begin(), f->params.end(), scalar);
+}
+
 struct Field {
     u32 name = 0;
     u32 offset = 0;
@@ -690,6 +702,7 @@ struct Func {
     bool in_class = false;
     bool dispatcher = false;
     bool fp_thunk = false;
+    bool native_indirect = false;
     bool compiler_helper = false;
     bool vol_locals = false;
     bool uses_alloca = false;
@@ -747,6 +760,7 @@ struct Program {
     Vec<Var*> global_aliases;
     Vec<Pair<Func*, Var*>> weak_addrs;
     Vec<Pair<Func*, Var*>> native_workers;
+    Vec<Pair<Func*, Var*>> native_callbacks;
     Vec<Pair<Var*, u32>> section_vars;
     i64 fn_ids = 0;
     struct WeakInit {

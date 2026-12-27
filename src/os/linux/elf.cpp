@@ -427,12 +427,21 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
     u32 ro_sym = symbol("", 3, Rodata, 0);
     u32 data_sym = symbol("", 3, Data, 0);
     u32 bss_sym = symbol("", 3, Bss, 0);
+    // Local callback definitions need their own symbol for GOT addressing.
+    UnorderedMap<const IR::Function*, u32> callbacks;
+    for (const auto& [id, fn] : m.native_callbacks) {
+        if (fn->undefined || callbacks.contains(fn)
+            || any_of(m.host_exports, [&](const auto& e) { return e.first == fn; })) continue;
+        if (fn->text_pos < 0) fatal("missing local callback '{}'", fn->name);
+        callbacks.emplace(fn, symbol(fn->name, 2, Text, u64(fn->text_pos)));
+    }
     u32 first_global = u32(syms.size() / 24);
     UnorderedMap<String, u32> external;
     for (const auto& [fn, name] : m.host_exports) {
         if (fn->text_pos < 0 || external.contains(name))
             fatal("--native-object: missing or duplicate export '{}'", name);
         external.emplace(name, symbol(name, 0x12, Text, u64(fn->text_pos)));
+        if (!m.native_callbacks.empty()) callbacks.emplace(fn, external.at(name));
     }
     String data, data_rela;
     u64 ro_align = 1, data_align = 1, bss_align = 1, bss_size = 0;
@@ -447,6 +456,13 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
             ro += '\0';
             placed.emplace(index, a);
             return a;
+        }
+        if (auto it = m.native_callbacks.find(index); it != m.native_callbacks.end()) {
+            const auto* fn = it->second;
+            if (!fn->undefined) return {callbacks.at(fn), 0};
+            auto [pos, fresh] = external.try_emplace(fn->name, 0);
+            if (fresh) pos->second = symbol(fn->name, 0x12, 0, 0);
+            return {pos->second, 0};
         }
         const Global& g = m.globals.at(index);
         if (g.tls || g.lazy_guard) fatal("--native-object: unsupported global '{}'", g.name);
@@ -510,7 +526,7 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
         } else if (r.kind == RelocKind::Rel32) {
             Address a = place(r.is_string ? ~r.index : r.index);
             sym = a.symbol;
-            if (!r.is_string && m.globals.at(r.index).native_public) kind = GotPcRel;
+            if (!r.is_string && (m.globals.at(r.index).native_public || m.native_callbacks.contains(r.index))) kind = GotPcRel;
             else addend += a.offset;
         } else {
             fatal("--native-object: unsupported relocation kind {} at text offset {} (absolute address, TLS or indirect call)",

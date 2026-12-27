@@ -54,7 +54,7 @@ reject() {
 reject 'int f() { return 0; }' 'no C-linkage'
 reject 'extern "C" int f(int a, ...) { return a; }' 'unsupported C ABI'
 reject 'struct S { int x; }; extern "C" S f(S a) { return a; }' 'unsupported C ABI'
-reject 'extern "C" long f() { return (long)&f; }' 'function addresses'
+reject 'extern "C" int f(int (*op)(int, ...)) { return op(1, 2); }' 'unsupported callback'
 reject 'extern "C" void f(int *x) {
 #pragma omp parallel for
     for (int j = 0; j < 3; ++j) x[j]++;

@@ -4879,7 +4879,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     static inline const Vec<Function*> no_table_;
     bool tail_call(const Inst* c) const {
         if (!opt_ || c->op != Op::Call || !c->callee || has_stack_args(c)) return false;
-        if (c->callee->native_return_bytes) return false;
+        if (c->callee->native_return_bytes || c->callee->native_indirect) return false;
         const Vec<Inst*>& in = c->block->insts;
         usize n = in.size();
         const Inst* hi = n >= 3 && in[n - 2]->op == Op::CallHi && in[n - 2]->ops[0] == c ? in[n - 2] : nullptr;
@@ -6751,7 +6751,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     MemRef mr;
                     mr.sym = i32(i->imm);
                     with_mem(mr, [&](const Mem& m) {
-                        if (mod_.globals[i->imm].native_public) a_.mov_rm(d, m, true);
+                        if (mod_.globals[i->imm].native_public || mod_.native_callbacks.contains(i32(i->imm))) a_.mov_rm(d, m, true);
                         else a_.lea(d, m);
                     });
                     return finish(i, d);
@@ -7501,7 +7501,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 moves.reserve(i->ops.size());
                 Vec<Inst*> stack_args;
                 int gi = 0, fi = 0;
-                for (Inst* o : i->ops) {
+                // Keep the indirect target in a non-argument register. The
+                // parallel move also resolves cycles involving the target.
+                bool indirect = i->callee->native_indirect;
+                if (indirect) moves.push_back({RAX, i->ops[0]});
+                for (usize k = indirect ? 1 : 0; k < i->ops.size(); ++k) {
+                    Inst* o = i->ops[k];
                     if (Reg r = next_arg_reg(sse_arg(o->ty), gi, fi); r != NoReg) moves.push_back({r, o});
                     else stack_args.push_back(o);
                 }
@@ -7540,7 +7545,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     // SysV variadic calls pass the vector register count in AL.
                     if (native_object_ && i->callee->undefined && i->callee->name == "printf")
                         a_.mov_ri(RAX, fi, false);
-                    out_.calls.push_back({a_.call(), i->callee});
+                    if (indirect) a_.rr({0xFF}, 2, RAX, false);
+                    else out_.calls.push_back({a_.call(), i->callee});
                     // A SysV callee only defines the low byte(s). FTLC uses
                     // promoted integers internally, including in comparisons.
                     switch (i->callee->native_return_bytes) {

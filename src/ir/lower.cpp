@@ -427,6 +427,7 @@ class Lowerer {
             if (prog.main) l.func_of(prog.main);
             for (Func* r : prog.roots) l.func_of(r);
             for (auto [f, v] : prog.native_workers) mod.native_workers.emplace(v->id, l.func_of(f));
+            for (auto [f, v] : prog.native_callbacks) mod.native_callbacks.emplace(v->id, l.func_of(f));
         }
         for (usize done = 0; done < sh.created.size();) {
             Vec<Func*> wave(sh.created.begin() + done, sh.created.end());
@@ -721,6 +722,7 @@ class Lowerer {
         irf->keeps_exc_flag = !f->may_throw && (f->body || !f->exc_checks);
         if (f->dispatcher) irf->dispatch_arg = i8(f->fp_id);
         irf->fnptr_thunk = f->fp_thunk;
+        irf->native_indirect = f->native_indirect;
         if (f->dispatcher && f->body && !f->body->clist().empty() && f->body->clist()[0]->kind == StmtKind::Switch)
             irf->dispatch_targets =
                 u16(std::min<usize>(0xffff, f->body->clist()[0]->clist().size()));

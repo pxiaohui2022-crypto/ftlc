@@ -123,8 +123,18 @@ Expr* Parser::func_address(Func* f, SrcLoc loc) {
         prog_.native_workers.push_back({f, address});
         return cast(addr_of(var_ref(address, loc)), ptr(vt));
     }
-    if (lex_options.native_object && !in_runtime())
-        fatal(loc, "--native-object: function addresses use FTLC dispatch IDs, not host pointers");
+    if (lex_options.native_object && !in_runtime()) {
+        if (f->runtime || f->hidden || f->va || !native_callback_type(vt))
+            fatal(loc, "--native-object: unsupported callback signature");
+        // Preserve the symbolic address through constant initialization.
+        // Code references load a GOT slot, data references get R_X86_64_64.
+        use(f);
+        for (auto [target, slot] : prog_.native_callbacks)
+            if (target == f) return cast(addr_of(var_ref(slot, loc)), ptr(vt));
+        Var* slot = new_global("__ftl_callback." + std::to_string(global_serial_++), int_type);
+        prog_.native_callbacks.push_back({f, slot});
+        return cast(addr_of(var_ref(slot, loc)), ptr(vt));
+    }
     if (f->runtime && !in_runtime())
         if (StringView n = interner().name(f->name); n == "setjmp" || n == "sigsetjmp")
             fatal(loc, "taking the address of '{}' (to call it through a pointer) is not supported by FTLC yet: call "
@@ -1013,6 +1023,8 @@ Expr* Parser::call_dispatcher(Func* d, Expr* fp, Vec<Expr*> a, SrcLoc loc) {
 }
 
 Expr* Parser::call_through_pointer(Expr* fp, Type* fty, Vec<Expr*>& args, SrcLoc loc) {
+    if (lex_options.native_object && !in_runtime() && !native_callback_type(fty))
+        fatal(loc, "--native-object: unsupported callback signature");
     if (!cxx() && fty->params.empty() && !fty->variadic && !args.empty() && !fty->noproto && !in_runtime())
         fatal(loc, "too many arguments to function");
     if (!cxx() && fty->params.empty() && !fty->variadic && !args.empty() && !fty->base->is_aggregate()) {
@@ -1082,6 +1094,14 @@ Expr* Parser::call_through_pointer(Expr* fp, Type* fty, Vec<Expr*>& args, SrcLoc
     if (args.size() < fty->params.size() || (args.size() > fty->params.size() && !fty->variadic))
         fatal(loc, "too {} arguments to function of type '{}'", args.size() < fty->params.size() ? "few" : "many",
               Types::display(fty));
+    if (lex_options.native_object && !in_runtime()) {
+        Vec<Type*> ps = fty->params;
+        ps.insert(ps.begin(), long_type);
+        Func* d = internal_func(interner().intern("__ftl_native_indirect"), fty->base, ps);
+        d->extern_c = true;
+        d->native_indirect = true;
+        return call_dispatcher(d, fp, args, loc);
+    }
     Expr* r = call_dispatcher(dispatcher_for(fty, false), fp, args, loc);
     if (!cxx() && r->ty != fty->base && r->ty->is_ptr() && fty->base->is_ptr()) r->ty = fty->base;
     return r;

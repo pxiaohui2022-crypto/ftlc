@@ -81,8 +81,10 @@ The kernels can make direct calls to C functions in prebuilt libraries. Supply a
 Run `sh tests/native_object.sh ./build/stage1` for shared library and archive examples.
 
 The supported boundary is fixed-arity functions with integer, float, double and data pointer arguments,
-returning void, an integer up to 64 bits, a float, a double or a data pointer. Keep storage ownership,
-callbacks, exceptions, TLS and runtime initialization on the host. Do not pass C++ library objects
+returning void, an integer up to 64 bits, a float, a double or a data pointer.
+Function pointers with supported scalar signatures use native addresses, including
+in static callback tables. Run `sh tests/native_callback.sh ./build/stage1` for examples.
+Keep storage ownership, exceptions, TLS and runtime initialization on the host. Do not pass C++ library objects
 or FTLC function IDs across this interface. Ordinary static storage with constant initializers,
 zero-initialized arrays and data pointers is supported. Public data symbols use the GOT for
 inter-object reads and writes. Use matching layouts and declarations in all translation units.
@@ -115,7 +117,7 @@ sh tests/native_cxx.sh ./ftlc
 sh tests/native_members.sh ./ftlc
 ```
 
-Keep by-value class arguments and results, templates, function pointers, variadic functions,
+Keep by-value class arguments and results, templates, member pointers, variadic functions,
 global constructors, TLS and exceptions off this boundary. Do not let an
 exception unwind through a native frame. This subset does not offer a
 compatible C++ standard library or the full Itanium ABI.

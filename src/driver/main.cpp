@@ -3217,7 +3217,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         auto scalar = [](const Type* t) {
             return (t->is_integer() && (t->size == 4 || t->size == 8))
                 || t->kind == TypeKind::Float || t->kind == TypeKind::Double
-                || (t->kind == TypeKind::Ptr && t->base->kind != TypeKind::Func);
+                || (t->kind == TypeKind::Ptr && !t->mem_of
+                    && (t->base->kind != TypeKind::Func || native_callback_type(t->base)));
         };
         bool cpp = prog.native_cxx_names.contains(f);
         auto argument = [&](const Type* t) {
@@ -3236,7 +3237,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         for (Func* f : prog.funcs) {
             if (!f->runtime || !f->body || f->in_class || f->tmpl_inst) continue;
             StringView name = interner().name(f->name);
-            if (name == "memset" || name == "memcpy" || name == "memmove" || name == "memcmp") {
+            if (name == "memset" || name == "memcpy" || name == "memmove" || name == "memcmp" || name == "qsort" || name == "bsearch") {
                 f->body = nullptr;
                 f->extern_c = true;
             }

@@ -448,6 +448,7 @@ struct Function {
     bool is_runtime = false;
     bool c_runtime = false;
     bool fnptr_thunk = false;
+    bool native_indirect = false;
     bool fnptr_unchecked = false;
     bool undefined = false;
     i8 native_return_bytes = 0; // Signedness of the width selects sign/zero extension.
@@ -796,6 +797,7 @@ struct Module {
     UnorderedMap<const Function*, Pair<String, String>> host_imports;
     Vec<Pair<Function*, String>> host_exports;
     UnorderedMap<i32, Function*> native_workers;
+    UnorderedMap<i32, Function*> native_callbacks;
     i64 fn_ids = 0;
     Vec<i32> const_pool;
     UnorderedMap<u64, Vec<i32>> const_pool_index;

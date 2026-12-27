@@ -1281,7 +1281,8 @@ struct ConstEval {
         }
         if (e->ty->kind == TypeKind::Bool) return from->is_ptr() && weak_addr(v) ? weak_test() : v != 0;
         if (from->is_ptr() != e->ty->is_ptr()) [[unlikely]] {
-            if (from->is_ptr() && from->base->kind == TypeKind::Func) v = fn_block(v);
+            if (from->is_ptr() && from->base->kind == TypeKind::Func
+                && !(lex_options.native_object && blk_of(v) < mem.size())) v = fn_block(v);
             if (from->is_ptr() && blk_of(v) < mem.size() && mem[blk_of(v)].named && depth == 0) {
                 if (e->ty->size < target_ptr_size) return fail(), 0;
                 addr_ints = true;
@@ -2342,7 +2343,8 @@ bool Parser::pointer_offsets(Type* t, u32 base, Vec<u32>& out) {
             return true;
         case TypeKind::Ptr:
         case TypeKind::Ref:
-            if (t->base->kind != TypeKind::Func) out.push_back(base);
+            // Native callbacks carry symbolic addresses, not dispatch IDs.
+            if (t->base->kind != TypeKind::Func || lex_options.native_object) out.push_back(base);
             else if constexpr (target_ptr_size == 4) out.push_back(base | fn_offset);
             return true;
         case TypeKind::String:

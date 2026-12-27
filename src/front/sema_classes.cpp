@@ -8373,6 +8373,7 @@ String Parser::native_cxx_name(Func* f) {
     bool has_this = method && !f->is_static;
     if (f->hidden != (has_this ? 1 : 0) || f->va || f->ty->variadic || f->ty->kind != TypeKind::Func) return {};
     auto simple = [](Type* t) {
+        if (t->kind == TypeKind::Ptr && !t->mem_of && native_callback_type(t->base)) return true;
         if (t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref) {
             if (t->mem_of || t->copy_in || t->nullp) return false;
             t = t->base;
