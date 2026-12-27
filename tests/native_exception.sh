@@ -48,6 +48,33 @@ for opt in -O0 -O3; do
     "$host" -std=c++20 "$opt" main.cpp -L. -lthrow '-Wl,-rpath,$ORIGIN' -o run
     ./run
 done
+cat > cleanup.cpp <<'EOF'
+extern "C" void log_cleanup(int);
+struct A { int id; ~A(){log_cleanup(id);} };
+int run(int x){ A one{1}; if(x==1) throw 11; A two{2}; if(x==2) throw 22; return 33; }
+EOF
+cat > main.cpp <<'EOF'
+#include <exception>
+int run(int);
+int trace;
+extern "C" void log_cleanup(int x) { trace=trace*10+x+4*std::uncaught_exceptions(); }
+int main() {
+ trace=0;
+ if (run(3)!=33||trace!=21) return 1;
+ trace=0;
+ try {run(1);return 2;}catch(int x){if(x!=11||trace!=5)return 3;}
+ trace=0;
+ try {run(2);return 4;}catch(int x){if(x!=22||trace!=65)return 5;}
+}
+EOF
+
+for opt in -O0 -O3; do
+    "$c" --native-link -fnative-cxx "$opt" -c cleanup.cpp -o cleanup.o
+    nm -u cleanup.o | grep -q '_Unwind_Resume'
+    "$host" -shared -Wl,-z,text,--fatal-warnings cleanup.o -o libtrace.so
+    "$host" -std=c++20 main.cpp "$opt" -L. -ltrace '-Wl,-rpath,$ORIGIN' -o trace
+    ./trace
+done
 for body in 'throw;' 'struct S { int x; }; throw S{4};' 'try {throw 1;} catch(int) {}'; do
     echo "void bad() { $body }" >bad.cpp
     if "$c" --native-link -fnative-cxx -c bad.cpp -o bad.o 2>err; then exit 1; fi

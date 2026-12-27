@@ -407,7 +407,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
 // source-carrying -c format separate and reject code requiring a fixed address.
 void write_native_object(const char* path, LinkImage& img, const IR::Module& m) {
     enum : u16 { Text = 1, Rodata, Data, Bss, Tdata, Tbss, RelaText, RelaData, EhFrame, RelaEhFrame,
-                 Symtab, Strtab, Stack, Shstrtab, Count };
+                 ExceptTable, Symtab, Strtab, Stack, Shstrtab, Count };
     enum : u32 { Abs64 = 1, Pc32 = 2, Plt32 = 4, GotPcRel = 9, TlsGD = 19 };
     String text(reinterpret_cast<const char*>(img.code), img.code_size);
     String ro, rela, syms(24, '\0'), names(1, '\0'), sections(1, '\0');
@@ -425,6 +425,9 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
         return id;
     };
     u32 text_sym = symbol("", 3, Text, 0);
+    NativeEh eh;
+    String frame = native_eh_frame(img, eh), frame_rela;
+    u32 table_sym = eh.table.empty() ? 0 : symbol("", 3, ExceptTable, 0);
     u32 ro_sym = symbol("", 3, Rodata, 0);
     u32 data_sym = symbol("", 3, Data, 0);
     u32 bss_sym = symbol("", 3, Bss, 0);
@@ -594,6 +597,17 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
             put(data_rela, base + r.offset, (u64(a.symbol) << 32) | Abs64, add);
         }
     }
+    // Linkers consume .eh_frame relocations in section order.
+    if (eh.personality) {
+        u32 personality = symbol("__gxx_personality_v0", 0x12, 0, 0);
+        data_align = max<u64>(data_align, 8);
+        align(data, 8);
+        put(frame_rela, u64(eh.personality), (u64(data_sym) << 32) | Pc32, i64(data.size()));
+        put(data_rela, u64(data.size()), (u64(personality) << 32) | Abs64, i64{0});
+        put(data, u64{0});
+    }
+    for (auto [at, pos, table] : eh.refs)
+        put(frame_rela, u64(at), (u64(table ? table_sym : text_sym) << 32) | Pc32, i64(pos));
     String out("\x7f" "ELF\x02\x01\x01", 7);
     out.resize(16, '\0');
     put(out, u16{1}, u16{62}, u32{1}, u64{0}, u64{0}, u64{0}, u32{0},
@@ -616,12 +630,9 @@ void write_native_object(const char* path, LinkImage& img, const IR::Module& m) 
     section(".tbss", "", 8, 0x403, tbss_align, 0, 0, 0, tbss_size);
     section(".rela.text", rela, 4, 0x40, 8, Symtab, Text, 24);
     section(".rela.data", data_rela, 4, 0x40, 8, Symtab, Data, 24);
-    Vec<Pair<u32, u32>> frame_refs;
-    String frame = native_eh_frame(img, frame_refs), frame_rela;
-    for (auto [at, pos] : frame_refs)
-        put(frame_rela, u64(at), (u64(text_sym) << 32) | Pc32, i64(pos));
     section(".eh_frame", frame, 1, 2, 8);
     section(".rela.eh_frame", frame_rela, 4, 0x40, 8, Symtab, EhFrame, 24);
+    section(".gcc_except_table", eh.table, 1, 2, 1);
     section(".symtab", syms, 2, 0, 8, Strtab, first_global, 24);
     section(".strtab", names, 3, 0, 1);
     section(".note.GNU-stack", "", 1, 0, 1);

@@ -449,6 +449,7 @@ struct Function {
     bool c_runtime = false;
     bool fnptr_thunk = false;
     bool native_indirect = false;
+    bool native_cleanup = false;
     bool fnptr_unchecked = false;
     bool undefined = false;
     i8 native_return_bytes = 0; // Signedness of the width selects sign/zero extension.

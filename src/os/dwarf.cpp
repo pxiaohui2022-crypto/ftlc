@@ -83,18 +83,29 @@ String line_program(const LinkImage& img, u64 text, Files& files) {
     return out;
 }
 
-String frame_section(const LinkImage& img, u64 text, Vec<Pair<u32, u32>>* text_relocs = nullptr) {
+String frame_section(const LinkImage& img, u64 text, NativeEh* eh = nullptr) {
     String out;
+    Vec<u32> pads;
+    if (eh)
+        for (const Reloc& r : img.relocs)
+            if (r.kind == RelocKind::CallRel32 && r.func->native_cleanup) pads.push_back(r.at + 4);
+    std::sort(pads.begin(), pads.end());
+    usize next_pad = 0;
     constexpr u8 dw_rsp = 7, dw_ra = 16;
     put_le<u32>(out, 0);
-    put_le<u32>(out, text_relocs ? 0 : 0xffffffff);
+    put_le<u32>(out, eh ? 0 : 0xffffffff);
     out += '\x01';
-    if (text_relocs) out += "zR";
+    if (eh) out += pads.empty() ? "zR" : "zPLR";
     out += '\0';
     put_uleb(out, 1);
     put_sleb(out, -8);
     out += char(dw_ra);
-    if (text_relocs) out += "\x01\x1b"; // FDE address: DW_EH_PE_pcrel | DW_EH_PE_sdata4.
+    if (eh && !pads.empty()) {
+        out += "\x07\x9b"; // Indirect PC-relative personality pointer.
+        eh->personality = u32(out.size());
+        put_le<u32>(out, 0);
+        out += "\x1b\x1b"; // LSDA and FDE addresses are PC-relative signed words.
+    } else if (eh) out += "\x01\x1b";
     out += '\x0c', put_uleb(out, dw_rsp), put_uleb(out, 8);
     out += char(0x80 | dw_ra), put_uleb(out, 1);
     while (out.size() % 8) out += '\0';
@@ -103,12 +114,39 @@ String frame_section(const LinkImage& img, u64 text, Vec<Pair<u32, u32>>* text_r
         if (!d.has_cfi || d.end <= d.start) continue;
         usize start = out.size();
         put_le<u32>(out, 0);
-        if (text_relocs) {
+        if (eh) {
             put_le<u32>(out, u32(start + 4)); // Backward offset to the CIE.
-            text_relocs->push_back({u32(out.size()), d.start});
+            eh->refs.push_back({u32(out.size()), d.start, false});
             put_le<u32>(out, 0);
             put_le<u32>(out, d.end - d.start);
-            out += '\0';
+            if (pads.empty()) out += '\0';
+            else {
+                out += '\x04';
+                if (next_pad < pads.size() && pads[next_pad] < d.end) {
+                    eh->refs.push_back({u32(out.size()), u32(eh->table.size()), true});
+                    String sites;
+                    auto site = [&](u32 start_pc, u32 end_pc, u32 pad) {
+                        if (end_pc == start_pc) return;
+                        put_le<u32>(sites, start_pc - d.start);
+                        put_le<u32>(sites, end_pc - start_pc);
+                        put_le<u32>(sites, pad);
+                        sites += '\0'; // Cleanup only, no type filter.
+                    };
+                    u32 last = d.start;
+                    while (next_pad < pads.size() && pads[next_pad] < d.end) {
+                        u32 pad = pads[next_pad++];
+                        if (pad < last + 5 || img.code[pad - 5] != 0xe8) fatal("invalid native cleanup site");
+                        site(last, pad - 5, 0);
+                        site(pad - 5, pad, pad - d.start);
+                        last = pad;
+                    }
+                    site(last, d.end, 0);
+                    eh->table += "\xff\xff\x03"; // Omitted LPStart/type table, udata4 call sites.
+                    put_uleb(eh->table, sites.size());
+                    eh->table += sites;
+                }
+                put_le<u32>(out, 0);
+            }
         } else {
             put_le<u32>(out, 0);
             put_le<u64>(out, text + d.start);
@@ -348,8 +386,8 @@ String info_section(const LinkImage& img, u64 text, Files& files, const IR::Modu
 
 }
 
-String native_eh_frame(const LinkImage& img, Vec<Pair<u32, u32>>& text_relocs) {
-    return frame_section(img, 0, &text_relocs);
+String native_eh_frame(const LinkImage& img, NativeEh& eh) {
+    return frame_section(img, 0, &eh);
 }
 
 Vec<Pair<const char*, String>> dwarf_sections(

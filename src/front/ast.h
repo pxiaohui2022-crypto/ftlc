@@ -719,6 +719,7 @@ struct Func {
     bool dispatcher = false;
     bool fp_thunk = false;
     bool native_indirect = false;
+    bool native_cleanup = false;
     bool compiler_helper = false;
     bool vol_locals = false;
     bool uses_alloca = false;

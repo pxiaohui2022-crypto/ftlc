@@ -154,11 +154,12 @@ Expr* Parser::throw_expr(SrcLoc loc) {
             fatal(loc, "--native-object: unsupported exception type");
         if (fn_ && fn_->strict_noexcept)
             fatal(loc, "--native-object: throwing inside noexcept requires a termination handler");
-        if (live_.size() > exc_boundary_ || !temps_.empty())
-            fatal(loc, "--native-object: throw with pending cleanup requires a native landing pad");
+        if (!temps_.empty()) fatal(loc, "--native-object: unsupported exception temporary");
+        Expr* cleanup = live_.size() > exc_boundary_ ? exc_cleanup() : nullptr;
         Type* vp = ptr(void_type);
         Func* alloc = internal_func(interner().intern("__cxa_allocate_exception"), vp, {ulong_type});
-        Func* raise = internal_func(interner().intern("__cxa_throw"), void_type, {vp, vp, vp});
+        Func* raise = internal_func(interner().intern("__cxa_throw"), cleanup ? vp : void_type, {vp, vp, vp});
+        raise->native_cleanup = cleanup != nullptr;
         alloc->extern_c = raise->extern_c = true;
         String rtti = "_ZTI" + mangle_plain(t);
         Var*& info = native_rtti_[interner().intern(rtti)];
@@ -173,8 +174,17 @@ Expr* Parser::throw_expr(SrcLoc loc) {
         Expr* seq = assign(var_ref(value, loc), e);
         seq = comma(seq, assign(var_ref(p, loc), cast(call(alloc, {int_lit(t->size, ulong_type)}, loc), ptr(t))));
         seq = comma(seq, assign(un(ExprKind::Deref, t, var_ref(p, loc)), var_ref(value, loc)));
-        return comma(seq, call(raise, {cast(var_ref(p, loc), vp), cast(addr_of(var_ref(info, loc)), vp),
-                                       cast(int_lit(0, long_type), vp)}, loc));
+        Expr* transfer = call(raise, {cast(var_ref(p, loc), vp), cast(addr_of(var_ref(info, loc)), vp),
+                                      cast(int_lit(0, long_type), vp)}, loc);
+        if (!cleanup) return comma(seq, transfer);
+        // __cxa_throw never returns. Its continuation is the cleanup landing
+        // pad, entered with the unwinder's exception pointer in RAX.
+        Var* exception = new_temp(vp, loc);
+        Func* resume = internal_func(interner().intern("_Unwind_Resume"), void_type, {vp});
+        resume->extern_c = true;
+        resume->attrs |= FnAttr::NoReturn;
+        seq = comma(seq, assign(var_ref(exception, loc), transfer));
+        return comma(comma(seq, cleanup), call(resume, {var_ref(exception, loc)}, loc));
     }
     init_exceptions();
     Expr* seq = nullptr;
