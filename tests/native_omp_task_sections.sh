@@ -107,8 +107,34 @@ static int inputs(int ix) {
     }
     return a[0]!=8 || a[1]!=5 || a[2]!=4;
 }
+static int shifted(int low) {
+    int a[5]={1,2,3,4,5}, matrix[3][2]={{1,2},{3,4},{5,6}};
+    int *p=a+3, (*q)[2]=matrix+1;
+    #pragma omp parallel num_threads(3)
+    #pragma omp single
+    #pragma omp taskgroup task_reduction(+:p[-2:3],q[-1:2][:])
+    {
+        #pragma omp task in_reduction(+:p[low:3],q[-1:2][:])
+        { p[-2]+=7; p[-1]+=9; p[0]+=11; q[-1][0]+=12; q[0][1]+=14; }
+    }
+    return a[0]!=1 || a[1]!=9 || a[2]!=12 || a[3]!=15 || a[4]!=5
+        || matrix[0][0]!=13 || matrix[1][1]!=18 || matrix[2][0]!=5;
+}
+static int remainder(int n, int low) {
+    int a[n];
+    for (int i=0; i<n; ++i) a[i]=i;
+    #pragma omp parallel num_threads(3)
+    #pragma omp single
+    #pragma omp taskgroup task_reduction(+:a[low:])
+    {
+        #pragma omp task in_reduction(+:a[1:])
+        { a[1]+=2; a[4]+=5; }
+    }
+    return a[0]!=0 || a[1]!=3 || a[4]!=9;
+}
 int main(void){
-    return run(3) || rows() || ordered_work(0) || ordered_work(31) || variable(11) || inputs(1);
+    return run(3) || rows() || ordered_work(0) || ordered_work(31) || variable(11) || inputs(1)
+        || shifted(-2) || remainder(5,1);
 }
 C
 cat >classes.cpp <<'CPP'
@@ -164,4 +190,20 @@ for opt in -O0 -O3; do
     timeout 12 ./ref
     "$c" -fnative-cxx -std=c++23 -fopenmp "$opt" classes.cpp -o run
     timeout 12 ./run
+done
+for section in 'a[-1]' 'a[0:2][1:1]' 'a[1:1][3:3]' 'a[0:2][1:]'; do
+    cat >bad.c <<EOF
+void bad(void) {
+    int a[3][4]={0};
+    #pragma omp taskgroup task_reduction(+:$section)
+    {}
+}
+EOF
+    cp bad.c bad.cpp
+    if "$cc" -std=gnu17 -fopenmp -c bad.c -o bad.o 2>err; then exit 1; fi
+    if "$c" -std=gnu17 -fopenmp -c bad.c -o bad.o 2>err; then exit 1; fi
+    grep -q 'OpenMP reduction section' err
+    if "$host" -std=gnu++23 -fopenmp -c bad.cpp -o bad.o 2>err; then exit 1; fi
+    if "$c" -fnative-cxx -std=gnu++23 -fopenmp -c bad.cpp -o bad.o 2>err; then exit 1; fi
+    grep -q 'OpenMP reduction section' err
 done

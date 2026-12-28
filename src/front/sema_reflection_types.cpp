@@ -147,11 +147,11 @@ Expr* Parser::evaluate_reflection_type(StringView name, i64 arg, i64 aux, SrcLoc
         return true;
     };
     if (kind == K::Range || kind == K::TransformRange) {
-        if (aux && !add(arg)) return meta_failure(loc, "'{}' requires a reflection of a type", name);
+        if (aux && !add(arg)) return meta_failure(loc, "reflection does not represent a type");
         for (Expr* e : elements(aux ? aux : arg))
-            if (!add(e->ival)) return meta_failure(loc, "'{}' requires a reflection of a type", name);
+            if (!add(e->ival)) return meta_failure(loc, "reflection does not represent a type");
     } else if (!add(arg) || (kind == K::Binary && !add(aux)))
-        return meta_failure(loc, "'{}' requires a reflection of a type", name);
+        return meta_failure(loc, "reflection does not represent a type");
     if (ts.empty()) return meta_failure(loc, "'{}' requires at least one type", name);
     Type* t = ts[0];
     if (name == "type_order") return type_order(t, ts[1], loc);

@@ -636,14 +636,15 @@ String render_text(Diagnostic& g, SrcLoc head) {
     const char* file;
     u32 line;
     map_line(head.line, &file, &line);
-    const char* sev = is_error ? s.red : s.yellow;
+    bool note = g.severity == DiagSeverity::Note;
+    const char* sev = is_error ? s.red : note ? s.blue : s.yellow;
     out += s.bold;
     if (head.line) out += String(file) + ":" + std::to_string(line) + ":" + std::to_string(head.col) + ":";
     else out += "ftlc:";
     out += s.reset;
     out += ' ';
     out += sev;
-    out += is_error ? "error:" : "warning:";
+    out += is_error ? "error:" : note ? "note:" : "warning:";
     out += s.reset;
     out += ' ';
     out += s.bold;
@@ -777,7 +778,8 @@ String render_json(Diagnostic& g, SrcLoc head) {
     }
     String out = "{\"kind\":\"";
     out += diag_kind_name(g.kind);
-    out += g.severity == DiagSeverity::Error ? "\",\"severity\":\"error\"," : "\",\"severity\":\"warning\",";
+    out += g.severity == DiagSeverity::Error ? "\",\"severity\":\"error\"," :
+        g.severity == DiagSeverity::Note ? "\",\"severity\":\"note\"," : "\",\"severity\":\"warning\",";
     json_loc(out, head);
     out += ",\"message\":";
     json_str(out, g.message);

@@ -254,19 +254,23 @@ template<class Emit> struct OmpTargetPlan {
             addresses.push_back({var,pointer,std::move(m)});
         }
     }
-    bool clause(bool parallel, Vec<Token>& condition) {
+    bool clause(const OmpDirectiveNames& names) {
+        using DN=OmpDirectiveNames;
         if (teams && lo.empty() && accept("num_teams")) {
             take(Tok::LParen);
+            names.read(DN::Teams);
             lo = expression(Tok::RParen, Tok::Colon);
             if (at(i) == Tok::Colon) ++i, hi = expression(Tok::RParen);
             take(Tok::RParen);
         } else if ((teams || mode == Region) && limit.empty() && accept("thread_limit")) {
             take(Tok::LParen);
+            names.read(teams ? DN::Teams : DN::Target);
             limit = expression(Tok::RParen);
             take(Tok::RParen);
         } else if (distribute && !dist_schedule && accept("dist_schedule")) {
             dist_schedule = true;
             take(Tok::LParen);
+            names.read(DN::Distribute);
             if (!accept("static")) fatal(loc, "expected OpenMP dist_schedule(static)");
             if (at(i) == Tok::Comma) ++i, chunk = expression(Tok::RParen);
             take(Tok::RParen);
@@ -278,13 +282,14 @@ template<class Emit> struct OmpTargetPlan {
             device_items(word(i,"use_device_ptr"));
         else if (device.empty() && accept("device")) {
             take(Tok::LParen);
+            if (mode==Region) names.read(DN::Target);
             if (at(i+1) == Tok::Colon && (word(i,"device_num") || word(i,"ancestor"))) {
                 ancestor = word(i,"ancestor");
                 i += 2;
             }
             device = expression(Tok::RParen);
             take(Tok::RParen);
-        } else if (word(i,"if") && !word(i+2,"parallel") && !word(i+2,"simd")) {
+        } else if (mode!=Region && word(i,"if")) {
             if (!test.empty()) fatal(loc, "repeated OpenMP target condition");
             ++i;
             take(Tok::LParen);
@@ -300,7 +305,6 @@ template<class Emit> struct OmpTargetPlan {
                 take(Tok::Colon);
             }
             test = expression(Tok::RParen);
-            if (parallel && !specific) condition = test;
             take(Tok::RParen);
         } else if (mode == Data && !nogroup && accept("nogroup")) {
             nogroup = true;
@@ -308,6 +312,7 @@ template<class Emit> struct OmpTargetPlan {
             nowait = true;
             if (at(i)==Tok::LParen) {
                 ++i;
+                if (mode==Region) names.read(DN::Target);
                 defer=expression(Tok::RParen);
                 take(Tok::RParen);
             }
@@ -337,10 +342,12 @@ template<class Emit> struct OmpTargetPlan {
             String mapper;
             usize start = i;
             Vec<MapIterator> dimensions;
+            constexpr unsigned Named=128;
             while (word(i,"always") || word(i,"present") || word(i,"close") || word(i,"self")
+                   || ((names.present&DN::Target) && word(i,"target"))
                    || ((word(i,"mapper") || word(i,"iterator")) && at(i+1)==Tok::LParen)) {
                 unsigned bit = word(i,"always") ? 1 : word(i,"present") ? 2 : word(i,"mapper") ? 8
-                               : word(i,"iterator") ? 16 : word(i,"self") ? Self : 4;
+                               : word(i,"iterator") ? 16 : word(i,"self") ? Self : word(i,"target") ? Named : 4;
                 if (modifier & bit) fatal(loc, "repeated OpenMP map modifier");
                 modifier |= bit;
                 if (bit==8) mapper=mapper_name();
@@ -370,6 +377,7 @@ template<class Emit> struct OmpTargetPlan {
                 fatal(loc,"invalid OpenMP target map kind");
             // A present mapping without a forced transfer is FORCE_PRESENT.
             // ALWAYS_PRESENT_TO/FROM/TOFROM are separate libgomp kinds.
+            modifier &= ~Named;
             map_items(map_kind(t,modifier),std::move(dimensions),mapper,t,modifier);
         } else return false;
         return true;
@@ -389,7 +397,7 @@ template<class Emit> struct OmpTargetPlan {
         }
         emit(")");
     }
-    void mapping(const Mapping& m, String id, bool address_only = false) {
+    void mapping(const Mapping& m, String id, bool address_only = false, bool range_only = false) {
         const bool c = !lex_options.cxx;
         String off = "__ftl_lower" + id + "_", len = "__ftl_len" + id + "_";
         auto base = [&](usize d) {
@@ -526,6 +534,7 @@ template<class Emit> struct OmpTargetPlan {
         base(m.dims.size());
         emit(")");
         for (usize d = 0; d < m.dims.size(); ++d) emit(" * " + len + std::to_string(d));
+        if (range_only) { emit(";"); return; }
         emit("; { unsigned __ftl_log = 0; while ((1UL << __ftl_log) < __alignof__(");
         base(m.dims.size());
         emit(")) ++__ftl_log; __ftl_kinds[" + id + "] = (__ftl_log << 8) | (");

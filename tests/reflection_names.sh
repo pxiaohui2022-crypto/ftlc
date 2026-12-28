@@ -103,6 +103,61 @@ static_assert(line(^^feature::A::i)==101);
 int main(){return site.line()!=101;}
 EOF
 
+run <<'EOF'
+#include <meta>
+using namespace std::meta;
+namespace { namespace internal {} }
+void work(int, long index);
+struct Base {};
+struct Record : [[=2]] Base {};
+constexpr auto base = bases_of(^^Record, access_context::current())[0];
+static_assert(display_string_of(base) == "Record: Base");
+static_assert(display_string_of(^^internal) == "{anonymous}::internal");
+static_assert(display_string_of(parameters_of(^^work)[0]) == "<unnamed parameter 1 of void work(int, long int)>");
+static_assert(source_location_of(annotations_of(base)[0]).line() == source_location_of(^^Record).line());
+enum Status {good};
+static_assert(u8display_string_of(^^good) == u8"good");
+int table[2][3];
+static_assert(display_string_of(reflect_object(table[1][0])) == "table[1][0]");
+static_assert(display_string_of(data_member_spec(^^int, {.name="id", .alignment=32, .no_unique_address=true}))
+              == "(int, id, 32, , true, {})");
+#line 200 "source.hpp"
+[[=7]]
+[[=7]] int y;
+static_assert(source_location_of(annotations_of(^^y)[0]).line() == 200);
+static_assert(source_location_of(annotations_of(^^y)[1]).line() == 201);
+int main(){}
+EOF
+
+run <<'EOF'
+#include <meta>
+using namespace std::meta;
+namespace api { namespace lib = ::std; }
+namespace alias = api::lib;
+static_assert(^^alias != ^^std);
+static_assert(^^alias != ^^api::lib);
+static_assert(dealias(^^alias) == ^^std);
+static_assert(identifier_of(^^alias) == "alias");
+static_assert(parent_of(^^api::lib) == ^^api);
+static_assert(api::lib::meta::is_namespace_alias(^^api::lib));
+static_assert(members_of(^^api, access_context::current())[0] == ^^api::lib);
+void local() {
+    namespace scope = ::std;
+    constexpr auto first = ^^scope;
+    namespace scope = ::std;
+    static_assert(first == ^^scope);
+    static_assert(!has_linkage(first) && !is_namespace_member(first));
+    static_assert(parent_of(first) == ^^local);
+    {
+        namespace scope = api;
+        static_assert(^^scope != first);
+        static_assert(dealias(^^scope) == ^^api);
+    }
+    static_assert(^^scope == first);
+}
+int main() { local(); }
+EOF
+
 reject() {
     printf '%s\n' '#include <meta>' 'constexpr auto u = std::meta::access_context::unchecked();' "$1" >bad.cpp
     for compiler in "$c" ${REFLECTION_CXX:+"$REFLECTION_CXX"}; do
@@ -115,6 +170,8 @@ reject() {
 }
 
 reject 'constexpr auto x=std::meta::u8identifier_of(^^int);'
+reject 'namespace n{} namespace lib=std; namespace lib=n;'
+reject 'namespace a{} namespace b{} void f(){namespace same=a; namespace same=b;}'
 reject 'struct X{}; constexpr auto x=std::meta::identifier_of(^^const X);'
 reject 'namespace a{template<class T> concept C=true;} namespace b{} constexpr auto r=^^b::C;'
 echo 'reflection name tests passed'

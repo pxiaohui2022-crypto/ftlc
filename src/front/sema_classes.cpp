@@ -2754,6 +2754,16 @@ Type* Parser::class_body(Type* st, u32 name) {
             }
             tds.align = max(tds.align, typedef_align);
             Type* base = tds.ty;
+            if (lex_options.reflection && sd->user_class) {
+                Type* type = Types::unqual(base);
+                auto site = meta_type_sites_.find(type);
+                if (site != meta_type_sites_.end() && site->second.anonymous_at >= member_from
+                    && site->second.anonymous_at < pos_) {
+                    // The unnamed definition precedes its typedef declarators.
+                    if (type->is_struct()) type->sd->outer = st;
+                    meta_members_[sd].push_back({MetaKind::Type, type});
+                }
+            }
             enum_owner_ = nullptr;
             for (;;) {
                 u32 n;
@@ -2762,6 +2772,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                 if (cxx() && tds.align && tds.align != t->align && t->kind != TypeKind::Void && t->kind != TypeKind::Func)
                     t = aligned_type(t, tds.align);
                 t = typedef_type(t);
+                if (lex_options.reflection && sd->user_class) meta_typedef_name(t, n, member_from);
                 sd->add_nested(n, t);
                 if (lex_options.reflection && sd->user_class)
                     if (auto item = nested_entity(st, n, t); item.index) {
@@ -2806,11 +2817,14 @@ Type* Parser::class_body(Type* st, u32 name) {
             bool ne = last_noexcept_, strict = last_noexcept_strict_;
             if (is_dtor && !last_noexcept_spec_) ne = strict = implicit_nx_dtor = true;
             Func* f = make_method(st, is_dtor ? S_dtor : name, fty, params, false);
-            if (is_inline && native_class_modules_.contains(sd)) f->declared_inline = true;
+            if (is_inline && (native_class_modules_.contains(sd) || parse_setup.native_header_source
+                              || (parse_setup.native_header_at && !parse_setup.native_header_at(at).empty())))
+                f->declared_inline = true;
             declaration_attrs(f, member_from);
             f->is_noexcept = ne;
             f->strict_noexcept = strict;
             f->is_ctor = !is_dtor;
+            if (is_inline && sd->local_class) f->declared_inline = true;
             if (!is_dtor && is_consteval && !in_runtime()) f->constexpr_kind = 3;
             else if (!in_runtime()) f->constexpr_kind = is_constexpr ? 2 : is_dtor ? 0 : 1;
             f->is_explicit = is_explicit;
@@ -2923,6 +2937,7 @@ Type* Parser::class_body(Type* st, u32 name) {
             bool xobj = explicit_this_ && !params.empty() && params[0] == explicit_this_;
             explicit_this_ = nullptr;
             Func* f = make_method(st, n, fty, params, xobj);
+            if (is_inline) f->declared_inline = true;
             declaration_attrs(f, member_from);
             f->strict_noexcept = last_noexcept_strict_ && !in_runtime();
             if (!in_runtime()) f->constexpr_kind = is_consteval ? 3 : is_constexpr ? 2 : 1;
@@ -2938,7 +2953,7 @@ Type* Parser::class_body(Type* st, u32 name) {
             continue;
         }
         DeclSpec ds;
-        decl_types_lazy_ = (sd->tmpl || in_inst) && !in_runtime();
+        decl_types_lazy_ = (sd->tmpl || in_inst || (meta_info_ && is_static)) && !in_runtime();
         if (pre_ty) ds.ty = pre_ty, pre_ty = nullptr;
         else {
             if (Tok kw = cxx() && !is_friend && pos_ != member_from ? peek().kind : Tok::Eof;
@@ -3066,7 +3081,12 @@ Type* Parser::class_body(Type* st, u32 name) {
             if (is_friend) decl_ns_ = sv_decl_ns;
             bool xobj = explicit_this_ && !params.empty() && params[0] == explicit_this_;
             explicit_this_ = nullptr;
-            complete_lazy(ft);
+            // A non-inline static data member declaration need not instantiate
+            // a class template. Its out-of-class definition requires completion.
+            bool static_decl = meta_info_ && (is_static || ds.is_static) && ft->is_class()
+                && !is_constexpr && !ds.is_constexpr && !is_inline && !ds.is_inline
+                && !is(Tok::Assign) && !is(Tok::LBrace);
+            if (!static_decl) complete_lazy(ft);
             if (ft->kind == TypeKind::Func) {
                 if (is_friend && is(Tok::LBrace)) deduced_return(ds, ft);
                 usize deferred_rp = 0;
@@ -3156,10 +3176,13 @@ Type* Parser::class_body(Type* st, u32 name) {
                 bool alloc_op = alloc_ops_ && (interner().name(fname).starts_with("operator new")
                                                || interner().name(fname).starts_with("operator delete"));
                 Func* f = make_method(st, fname, ft, params, is_static || ds.is_static || xobj || alloc_op);
+                if (is_inline && sd->local_class) f->declared_inline = true;
                 f->strict_noexcept = last_noexcept_strict_ && !in_runtime();
                 if (nx_at) defer_nx(f, st, nx_at, params);
                 declaration_attrs(f, member_from);
-                if (ds.is_inline || (is_inline && native_class_modules_.contains(sd))) f->declared_inline = true;
+                if (ds.is_inline || (is_inline && (native_class_modules_.contains(sd) || parse_setup.native_header_source
+                    || (parse_setup.native_header_at && !parse_setup.native_header_at(dloc).empty()))))
+                    f->declared_inline = true;
                 if (!in_runtime())
                     f->constexpr_kind = max<u8>(
                         f->constexpr_kind, is_consteval || ds.is_consteval ? 3 : is_constexpr || ds.is_constexpr ? 2 : 1
@@ -3258,6 +3281,12 @@ Type* Parser::class_body(Type* st, u32 name) {
                     diag_kind(DiagKind::IncompleteType, {{DiagEntity::Type, ft}}),
                         fatal(dloc, "variable has incomplete type '{}'", Types::display(ft));
                 bool dyn = cxx() && !fn_ && !in_runtime() && (is(Tok::Assign) || is(Tok::LBrace));
+                if (cxx() && !in_runtime() && !sd->tmpl && (is_constexpr || ds.is_constexpr)
+                    && !is(Tok::Assign) && !is(Tok::LBrace))
+                    fatal(dloc, "a constexpr static data member requires an initializer");
+                if (dyn && !sd->tmpl && !is_constexpr && !ds.is_constexpr && !is_inline && !ds.is_inline
+                    && ft->is_class() && !ds.is_auto)
+                    fatal(dloc, "in-class initialization of a static class member requires 'inline' or 'constexpr'");
                 struct TempFlush {
                     Parser* p;
                     usize mark;
@@ -3360,6 +3389,8 @@ Type* Parser::class_body(Type* st, u32 name) {
                     declared_type(ds, ft, dcv, init, none, np, ds.auto_first, fname, dloc, init_last, init_parens);
                 }
                 ft = complete_array(ft, init);
+                if (meta_info_ && !in_runtime() && !is_constexpr && !ds.is_constexpr && consteval_only_type(ft))
+                    fatal(dloc, "static member of consteval-only type must be declared 'constexpr'");
                 g->ty = ft;
                 g->data.assign(ft->size, 0);
                 i64 dv;
@@ -3900,6 +3931,23 @@ Type* Parser::class_body(Type* st, u32 name) {
         if (defining_[i] == sd) defining_.resize(i);
     flush_lazy(sd);
     if (cxx()) finish_class(st);
+    // A default argument is a complete-class context even when the function
+    // is never called. Check non-dependent expressions here. Build them again
+    // at the call site so that temporaries and source locations belong to it.
+    if (cxx() && !in_runtime() && !in_pattern_ && !class_inst_depth_ && !in_template_code()
+        && !sd->tmpl && !sd->is_closure && sd->user_class) {
+        for (usize j = 0; j < sd->methods.size(); ++j) {
+            Func* f = sd->methods[j];
+            if (f->defaults.empty() || f->tmpl_inst || f->implicit || templated_member(f)) continue;
+            for (u32 d : f->defaults) if (d) {
+                Override context(body_class_, st);
+                Override on_demand(temp_fn_on_demand_, !fn_);
+                usize checkpoint = temps_.size();
+                default_arg(f, d, toks_[d].loc());
+                temps_.resize(checkpoint);
+            }
+        }
+    }
     flush_static_inits(sd);
     for (const SelfInit& si : self_inits) {
         SavedState s = save();
@@ -4362,6 +4410,11 @@ void Parser::member_tail(Func* f, Vec<Var*>& params, bool listed) {
     f->req_pos = u32(rp);
     member_tail_rest(f, params, listed);
     if (in_pattern_) return;
+    // Check the signature at its declaration, before fields declared later
+    // can change the type of the implicit object parameter.
+    if (meta_info_ && !in_runtime() && !f->defaulted && f->constexpr_kind != 3
+        && !templated_member(f) && consteval_only_type(f->ty))
+        fatal(f->loc, "member function with a consteval-only type must be declared 'consteval'");
     if (StructDef* sd = f->cls->sd; !rp && deleted_cm_.f != f)
         if (u8 bit = sm_bit(special_member_kind(sd, f))) {
             u8 clear = sd->sm.constraint & (bit == SmCopyCtor ? u8{SmCopyCtor | SmMoveCtor} : bit);
@@ -4568,9 +4621,9 @@ void Parser::member_tail_rest(Func* f, Vec<Var*>& params, bool listed) {
         // A method defined inside a named-module class is not implicitly inline.
         // Emit its body in the owner, keeping just its declaration in importers.
         bool external = module_member(f);
-        if (!external || !parse_setup.native_module_imported || !parse_setup.native_module_imported(f->loc)) {
+        if (!external || !parse_setup.native_module_imported || !parse_setup.native_module_imported(f->loc) || written_auto(f)) {
             f->lazy = f->req_pos ? arena().make<LazyBody>(pos_, params) : arena().make<LazyBody>(pos_, std::move(params));
-            if (external) use(f);
+            if (external || (written_auto(f) && module_local_member(f))) use(f);
         }
         skip_method_body();
         // Reflection in a non-template definition is checked even if no
@@ -4651,6 +4704,7 @@ Func* Parser::first_pure(Type* t) {
 
 void Parser::finish_class(Type* st) {
     StructDef* sd = st->sd;
+    sd->module_attached = native_class_modules_.contains(sd);
     if (sd->polymorphic) {
         for (const BaseSpec& b : sd->bases) sd->has_pure_virtual |= b.ty->sd->has_pure_virtual;
         pure_seen_ |= sd->has_pure_virtual && sd->user_class;
@@ -4723,6 +4777,9 @@ void Parser::finish_class(Type* st) {
         bool user = cxx() && !in_runtime() && !(sd->tmpl && sd->tmpl->runtime);
         auto check_override = [&](Func* m, Func* v) {
             check_return(m, v);
+            if (user && (m->constexpr_kind==3) != (v->constexpr_kind==3)
+                && !(m->constexpr_kind==3 && consteval_only_type(st)))
+                fatal(m->loc,"incompatible immediate specifier on overriding virtual function '{}'", signature(m));
             if (v->strict_noexcept && !m->is_noexcept && !m->nx_defer && user)
                 fatal(m->loc, "looser exception specification on overriding virtual function '{}'", signature(m));
             if (v->is_final && !in_runtime())
@@ -4795,7 +4852,9 @@ void Parser::finish_class(Type* st) {
         poly_classes_.push_back(st);
         sd->class_id = i32(poly_classes_.size());
         assign_sub_ids(st);
-        if (parse_setup.native_cxx && !in_runtime()) native_vtable(st);
+        // The evaluator needs final overriders, but a consteval-only class
+        // can have no runtime objects and needs no external vtable.
+        if (parse_setup.native_cxx && !in_runtime() && !consteval_only_type(st)) native_vtable(st);
     }
     for (Func* m : sd->methods) {
         if (!m->is_override) continue;
@@ -8132,6 +8191,9 @@ void Parser::out_of_class_body(Type* cls, u32 name, Type* fty, Vec<Var*>& params
     target->pack_syms = packs_of(fty);
     if (is_inline && !target->declared_inline)
         target->declared_inline = target->inline_out_of_class = true;
+    if (header_definition(peek().loc(), cls->sd->ns) && !cls->sd->tmpl && !target->inst_of
+        && !target->declared_inline && target->constexpr_kind < 2)
+        fatal(peek().loc(), "external definition of '{}' in a header unit must be inline", interner().name(name));
     add_hidden_params(params, target->cls && !target->is_static ? cls : nullptr, target->ty->base);
     if (!lx_.annotation_tokens.empty() && !in_runtime()) meta_parameter_annotations(target, params);
     for (usize i = 0; i < params.size(); ++i)
@@ -9066,7 +9128,7 @@ String Parser::native_template_symbol(StringView raw, SrcLoc loc, StringView typ
 
 String Parser::native_template_id(TemplateDef* td, const Vec<TArg>& args, SrcLoc loc) {
     StringView module = native_template_module(td);
-    if (module.empty() || td->runtime || (td->is_static && !td->owner)) return {};
+    if ((module.empty() && !native_free_template(td)) || td->runtime || (td->is_static && !td->owner)) return {};
     String scope;
     if (td->owner) {
         scope = mangle_plain(td->owner);
@@ -9083,6 +9145,17 @@ String Parser::native_template_id(TemplateDef* td, const Vec<TArg>& args, SrcLoc
     if (!td->owner) raw += itanium_module(module);
     raw += std::to_string(name.size()) + String(name) + "I";
     for (const TArg& a : args) {
+        if (module.empty() && a.ty) {
+            Type* t = a.ty;
+            while (t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref || t->kind == TypeKind::Array)
+                t = t->base;
+            if (t->is_struct() && (!t->sd || t->sd->local_class || t->sd->is_closure
+                || internal_namespace(t->sd->ns))) return {};
+            if (t->is_enum) {
+                const EnumDef* d = enum_def(Types::unqual(t));
+                if (!d || d->anon || d->local || internal_namespace(d->ns)) return {};
+            }
+        }
         if (a.obj || a.fn || a.tt || (a.vty && !a.vty->is_integer()))
             fatal(loc, "--native-object: unsupported module template argument");
         raw += mangle_template_arg(a);
@@ -9136,6 +9209,22 @@ String Parser::native_template_scope(Func* f, SrcLoc loc, bool base) {
     return native_template_symbol(name, loc, types, quals);
 }
 
+// Only use an instantiated class at the native boundary when its complete
+// template-id can be encoded without guessing a dependent or local name.
+static bool native_template_record(const StructDef& sd) {
+    if (!sd.tmpl || sd.tmpl->runtime || sd.outer || !sd.user_class) return false;
+    const auto& args = sd.primary_args.empty() ? sd.bindings : sd.primary_args;
+    for (const auto& [id, arg] : args) {
+        if (arg.obj || arg.fn || arg.tt || arg.ref || arg.vph) return false;
+        if (Type* t = arg.ty) {
+            if (t->is_arith() && !t->is_enum && !t->atomic && !t->bitw && t->size <= 8) continue;
+            if (!t->is_struct() || !t->sd || t->sd->local_class || t->sd->is_closure || t->sd->outer) return false;
+            if (t->sd->tmpl ? !native_template_record(*t->sd) : !t->sd->module_attached) return false;
+        } else if (arg.vty && (!arg.vty->is_integer() || arg.vty->is_enum || arg.vty->size > 8)) return false;
+    }
+    return true;
+}
+
 String Parser::native_cxx_name(Func* f, bool local_scope) {
     // The result address precedes this in the internal signature. Neither
     // pointer contributes to the encoded parameter list.
@@ -9183,7 +9272,7 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
         if (!t || !t->is_struct() || !t->sd) return false;
         const StructDef* sd = t->sd;
         if (!sd->complete || !sd->user_class || sd->is_union || (sd->polymorphic && !native_vtables_.contains(sd)) || sd->lib_base
-            || (sd->tmpl && !native_vtables_.contains(sd)) || sd->packed_layout || sd->pragma_pack
+            || (sd->tmpl && !native_vtables_.contains(sd) && !native_template_record(*sd)) || sd->packed_layout || sd->pragma_pack
             || !sd->unnamed_bits.empty() || sd->local_class || sd->is_closure
             || !ident(interner().name(sd->tmpl ? sd->tmpl->name : sd->name))) return false;
         for (Type* owner = sd->outer; owner; owner = owner->sd->outer)
@@ -9208,7 +9297,8 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
         for (const Field& field : sd->fields) {
             Type* elem = field.ty;
             while (elem->kind == TypeKind::Array && elem->count > 0) elem = elem->base;
-            if ((!scalar(elem) && !native_aggregate_type(elem) && !native_owned_type(elem))
+            bool self_ptr = elem->is_ptr() && !elem->mem_of && elem->base->is_struct() && elem->base->sd == sd;
+            if ((!self_ptr && !scalar(elem) && !native_aggregate_type(elem) && !native_owned_type(elem))
                 || elem->kind == TypeKind::Ref || field.bit_width || field.no_unique
                 || field.in_union || field.anon_of || field.align || field.packed_align) return false;
             align = max(align, field.ty->align);
@@ -9248,11 +9338,48 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
     bool special = f->is_ctor || f->method == S_dtor;
     bool op = method && name.starts_with("operator") && name.size() > 8 && !std::isalnum(u8(name[8])) && name[8] != '_';
     if (special ? !has_this || f->ty->base->kind != TypeKind::Void : !op && !ident(name)) return {};
-    auto by_value = [](Type* p) {
-        return native_aggregate_type(p) || native_owned_type(p);
+    auto by_value = [](Type* p, bool result = false) {
+        return native_aggregate_type(p, result) || native_owned_type(p);
     };
     // A non-template function's return type is not part of a local name.
-    if (!local_scope && (sret ? !by_value(f->ty->base) : !simple(f->ty->base))) return {};
+    if (!local_scope && (sret ? !by_value(f->ty->base, true) : !simple(f->ty->base))) return {};
+    if (method && module_local_member(f)) {
+        const StructDef* sd = f->cls->sd;
+        StringView cls = interner().name(sd->name);
+        if (!ident(cls) || f->method == S_dtor || f->is_virtual || f->xobj || !native_aggregate_type(f->cls, true)) return {};
+        String enclosing = native_cxx_name(sd->local_fn, true);
+        if (enclosing.empty()) return {};
+        String result = "_ZZ" + enclosing.substr(2) + "EN";
+        if (f->vol_method) result += 'V';
+        if (f->const_method) result += 'K';
+        if (f->ref_qual) result += f->ref_qual == 2 ? 'O' : 'R';
+        result += std::to_string(cls.size()) + String(cls);
+        usize variant = result.size() + 1;
+        if (f->is_ctor) result += "C1";
+        else if (conversion_fn(f)) {
+            if (!f->ty->base->is_arith() || f->ty->base->is_enum) return {};
+            result += "cv" + mangle_plain(f->ty->base);
+        } else if (op) {
+            StringView token = native_member_operator(name.substr(8), f->ty->params.size() == f->hidden);
+            if (token.empty()) return {};
+            result += token;
+        } else result += std::to_string(name.size()) + String(name);
+        result += 'E';
+        if (auto it = local_disc_.find(sd); it != local_disc_.end())
+            result += it->second <= 10 ? "_" + std::to_string(it->second - 1) : "__" + std::to_string(it->second - 1) + "_";
+        if (f->ty->params.size() == f->hidden) result += 'v';
+        for (usize i = f->hidden; i < f->ty->params.size(); ++i) {
+            Type* p = f->ty->params[i];
+            if (!p->is_arith() || p->is_enum || p->bitw || p->size > 8) return {};
+            result += mangle_plain(Types::unqual(p));
+        }
+        if (f->is_ctor && f->body && !local_scope) {
+            String base = result;
+            base[variant] = '2';
+            prog_.native_cxx_base_names.emplace(f, std::move(base));
+        }
+        return result;
+    }
     String result = "_Z";
     Vec<StringView> scopes;
     if (method) {
@@ -9306,7 +9433,7 @@ String Parser::native_cxx_name(Func* f, bool local_scope) {
             if (!by_value(p->base) && !(local_scope && plain_class(p->base))) return {};
             p = p->base;
             if (!p->native_pmf() && !p->sd->std_array && !p->sd->std_span && !native_vector_element(p)
-                && !ident(interner().name(p->sd->name))) return {};
+                && !ident(interner().name(p->sd->tmpl ? p->sd->tmpl->name : p->sd->name))) return {};
         } else if (!simple(p)) return {};
         plain += mangle_plain(p->cv ? p->unq : p);
     }
@@ -9649,7 +9776,17 @@ Expr* Parser::static_ref_init(Var* g, Expr* init, SrcLoc loc) {
         c = register_static_dtor(t, c, loc);
         p = comma(c, tt == bt ? addr_of(var_ref(t, loc)) : upcast(addr_of(var_ref(t, loc)), bt, true));
     }
-    if (ConstVal c = has_effects(p) ? ConstVal{} : const_value(p); c.kind == ConstVal::Sym && c.var && !c.var->tls) {
+    ConstVal c = has_effects(p) ? ConstVal{} : const_value(p);
+    // A reference to a function is constant-initialized whether the target
+    // is a native relocation or an internal function dispatch ID.
+    if (bt->kind == TypeKind::Func && c.kind == ConstVal::Int && c.i >= first_func_id && func_of_id(c.i)) {
+        g->data.resize(g->ty->size);
+        if (write_scalar(g, g->ty, int_lit(c.i, p->ty, loc), 0)) {
+            g->has_init = true;
+            return nullptr;
+        }
+    }
+    if (c.kind == ConstVal::Sym && c.var && !c.var->tls) {
         Var::Reloc r{0, -1};
         r.target = c.var;
         r.addend = c.i;
@@ -9692,8 +9829,11 @@ void Parser::native_inline_local(Var* g, u32 name, SrcLoc loc) {
     Func* owner = static_local_scope();
     if (!lex_options.native_object || in_runtime() || !owner || (owner->attrs & FnAttr::Internal)) return;
     if (!owner->declared_inline && owner->constexpr_kind < 2 && native_explicit_funcs_.contains(owner)) return;
+    // An extern template's discarded body cannot own a static or guard.
+    if (auto it = native_instance_funcs_.find(owner); it != native_instance_funcs_.end()
+        && !it->second && owner->constexpr_kind < 2) return;
     bool module_template = owner->inst_of
-        ? !native_template_module(owner->inst_of).empty()
+        ? !native_template_module(owner->inst_of).empty() || native_instance_funcs_.contains(owner)
         : owner->cls && owner->cls->sd && owner->cls->sd->tmpl && native_class_modules_.contains(owner->cls->sd);
     if (!(owner->declared_inline || owner->in_class || owner->tmpl_inst || owner->constexpr_kind >= 2 || module_template)) return;
     if (owner->ns && ns_prefix(owner->ns).find("(anonymous") != String::npos) return;
@@ -10507,46 +10647,72 @@ bool trivially_copyable(Type* t) { return trivial_copy(t); }
 // non-trivial value. Do not flatten it as an ordinary SysV stack object.
 bool native_owned_type(Type* t) {
     if (native_vector_element(t) || (t->is_struct() && t->sd && t->sd->gnu_string)) return true;
-    if (!t->is_struct() || !t->sd || t->align != 8) return false;
+    if (!t->is_struct() || !t->sd || !t->size || t->align > 8) return false;
     const StructDef& sd = *t->sd;
-    if (!sd.complete || !sd.user_class || sd.tmpl || sd.outer || sd.local_class || sd.is_union
+    if (!sd.complete || !sd.user_class || sd.outer || sd.local_class || sd.is_union
         || sd.is_closure || sd.polymorphic || !sd.bases.empty() || sd.lib_base || sd.packed_layout
-        || sd.pragma_pack || !sd.unnamed_bits.empty() || sd.deleted_members || sd.dtor_hidden
-        || (sd.dtor && !sd.dtor->implicit)) return false;
-    // Ordinary constructors do not affect the invisible-reference ABI.
-    // A user-provided copy or move still needs its own verified semantics.
-    for (Func* m : sd.methods)
-        if (m->is_ctor && !m->implicit && m->ty->params.size() > m->hidden) {
-            Type* p = m->ty->params[m->hidden];
-            if (p->kind == TypeKind::Ref && p->base->is_struct() && p->base->sd == t->sd) return false;
+        || sd.pragma_pack || !sd.unnamed_bits.empty() || sd.deleted_members || sd.dtor_hidden) return false;
+    // Natural scalar wrappers with both user-provided copy construction
+    // and destruction use the invisible reference even for a single word.
+    // Their enclosing records can inherit these operations memberwise.
+    if (sd.tmpl && !native_template_record(sd)) return false;
+    bool dtor = sd.dtor && !sd.dtor->implicit;
+    bool copy = false;
+    for (Func* m : sd.methods) {
+        if (!m->is_ctor || m->implicit || m->ineligible) continue;
+        auto kind = special_member_kind(&sd, m);
+        if (kind == SpecialMember::MoveCtor) return false;
+        if (kind == SpecialMember::CopyCtor) {
+            if (m->defaulted) return false;
+            copy = true;
         }
+    }
+    if (dtor != copy || (copy && (sd.dtor->defaulted || trivially_copyable(t)))) return false;
     bool owns = false;
-    u64 off = 0;
+    u64 off = 0, align = 1;
     for (const Field& field : sd.fields) {
         Type* p = field.ty;
         if (field.align || field.packed_align || field.bit_width || field.no_unique || field.in_union
             || field.anon_of || field.is_volatile || !p || !p->size || p->align > 8) return false;
-        if (native_vector_element(p) || (p->is_struct() && p->sd && p->sd->gnu_string)) owns = true;
-        else if (!p->is_arith() || p->atomic || p->is_enum || p->bitw || p->size > 8) return false;
+        if (p->is_struct() && native_owned_type(p)) {
+            if (copy) return false;
+            owns = true;
+        } else if ((!p->is_arith() && !(copy && p->is_ptr() && !p->mem_of && !p->nullp && p->base->kind != TypeKind::Func))
+                   || p->atomic || p->is_enum || p->bitw || p->size > 8) return false;
+        align = max<u64>(align, p->align);
         off = (off + p->align - 1) & -u64(p->align);
         if (field.offset != off) return false;
         off += p->size;
     }
-    return owns && ((off + 7) & ~u64(7)) == t->size;
+    return (owns || copy) && align == t->align && ((off + align - 1) & -align) == t->size;
 }
 
 // Only admit layouts whose complete object representation is shared with
 // the host. In particular, a non-trivial C++ copy or destructor would need
 // an invisible reference, not the ordinary SysV aggregate classification.
-bool native_aggregate_type(Type* t) {
+bool native_aggregate_type(Type* t, bool result) {
     if (t->native_pmf()) return native_callback_type(t->base);
-    if (!t->is_struct() || !t->sd || !t->size || t->align > 8) return false;
+    if (!t->is_struct() || !t->sd || t->align > 8) return false;
     const StructDef& sd = *t->sd;
-    if (!sd.complete || sd.is_union || sd.fields.empty() || !sd.bases.empty() || sd.polymorphic
+    // A closure has no name in an ordinary function's return signature.
+    // Do not depend on a compiler-specific ordering among captures.
+    if (sd.is_closure) {
+        if (!result || !sd.complete || sd.coro_closure || sd.dtor || !trivially_copyable(t)) return false;
+        if (sd.fields.empty()) return t->size <= 1 && t->align == 1;
+        if (sd.fields.size() != 1) return false;
+        const Field& field = sd.fields[0];
+        Type* p = field.ty;
+        return !field.offset && !field.is_volatile && p->is_arith() && !p->is_enum && !p->atomic
+            && !p->bitw && p->size <= 8 && p->size == t->size && p->align == t->align;
+    }
+    if (!t->size) return false;
+    if (!sd.complete || sd.is_union || !sd.bases.empty() || sd.polymorphic
         || sd.dtor || sd.dtor_hidden || sd.sm.del(SmCopyCtor | SmMoveCtor) || sd.deleted_members
-        || sd.lib_base || sd.outer || sd.local_class || sd.is_closure
-        || (sd.tmpl && !sd.std_array && !sd.std_span) || sd.packed_layout || sd.pragma_pack || !sd.unnamed_bits.empty()
+        || sd.lib_base || sd.outer || (sd.local_class && !result)
+        || (sd.tmpl && !sd.std_array && !sd.std_span && !native_template_record(sd))
+        || sd.packed_layout || sd.pragma_pack || !sd.unnamed_bits.empty()
         || interner().name(sd.name).starts_with("__ftl_") || !trivially_copyable(t)) return false;
+    if (sd.fields.empty()) return sd.user_class && t->size == 1 && t->align == 1;
     if (sd.std_span) {
         // Linux x86-64 libstdc++ dynamic spans contain a pointer followed
         // by a whole size word. The no_unique_address extent is not empty.
@@ -10580,9 +10746,10 @@ bool native_aggregate_type(Type* t) {
         align = max(align, p->align);
         while (p->kind == TypeKind::Array && p->count > 0) p = p->base;
         if (p->bitw || p->atomic || p->is_enum || p->mem_of || p->nullp) return false;
-        if (p->is_struct() ? !native_aggregate_type(p)
-                           : !p->is_scalar() || p->size > 8 || (p->is_ptr() && p->base->kind == TypeKind::Func))
-            return false;
+        if (p->is_struct()) {
+            if (!native_aggregate_type(p, result && p->sd && p->sd->local_class)) return false;
+            if (p->sd->fields.empty() && !(result && t->size == 1 && field.ty == p)) return false;
+        } else if (!p->is_scalar() || p->size > 8 || (p->is_ptr() && p->base->kind == TypeKind::Func)) return false;
     }
     return t->align == align;
 }

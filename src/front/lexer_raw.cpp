@@ -4,6 +4,7 @@
 #pragma once
 #include "front/predef.cpp"
 #include "front/ident_ranges.h"
+#include "front/unicode_names.h"
 #include "support/scan.h"
 
 namespace Ftl {
@@ -403,6 +404,7 @@ struct RawLexer {
     bool lazy_bodies = false, in_directive = false, saw_assign = false;
     bool wide_escape = false;
     bool uneval_escape = false;
+    Vec<u32> numeric_escapes;
     bool in_define = false;
     bool in_if = false;
     bool at_line_start = true;
@@ -654,7 +656,39 @@ struct RawLexer {
         return true;
     }
 
+    [[gnu::noinline]] bool named_ucn(u32& v) {
+        SrcLoc loc = here();
+        const char* start = p++;
+        const char* begin = line_begin;
+        u32 source_line = line;
+        if (!spliced() || *p != '{') {
+            p = start;
+            line_begin = begin;
+            line = source_line;
+            return false;
+        }
+        ++p;
+        char name[UnicodeNames::max_name];
+        usize n = 0;
+        while (spliced() && *p != '}' && *p != '\n' && *p != '\r') {
+            if (n < sizeof name) name[n] = *p;
+            ++n;
+            ++p;
+        }
+        bool closed = p < end && *p == '}';
+        if (closed) ++p;
+        v = n <= sizeof name ? UnicodeNames::lookup(StringView(name, n)) : UnicodeNames::missing;
+        if (!closed || v == UnicodeNames::missing) {
+            if (chunk) { fail_chunk(); v = 0; return true; }
+            if (!closed) fatal(loc, "unterminated named universal character escape");
+            if (n > sizeof name) fatal(loc, "Unicode character name too long");
+            fatal(loc, "unknown Unicode character name '{}'", StringView(name, n));
+        }
+        return true;
+    }
     bool ucn(u32& v) {
+        if (p >= end) return false;
+        if (*p == 'N') return named_ucn(v);
         int n = *p == 'u' ? 4 : *p == 'U' ? 8 : 0;
         v = 0;
         if (n == 4 && p + 1 < end && p[1] == '{') {
@@ -693,7 +727,9 @@ struct RawLexer {
     [[gnu::noinline]] bool decode_quoted(char quote, bool wide, String& s) {
         wide_escape = false;
         uneval_escape = false;
-        if (quote == '"' && !wide)
+        numeric_escapes.clear();
+        bool transcode = !wide && lex_options.execution != ExecutionCharset::Utf8;
+        if (quote == '"' && !wide && !transcode)
             if (const char* close = literal_end(p)) quick_literal(close, s);
         while (p < end && *p != quote) {
             const char* run = p;
@@ -705,6 +741,8 @@ struct RawLexer {
             if (*p == '\n') return false;
             if (splice_line()) continue;
             bool is_ucn = false;
+            if (transcode && p + 1 < end && (p[1] == 'x' || p[1] == 'o' || (p[1] >= '0' && p[1] <= '7')))
+                numeric_escapes.push_back(u32(s.size()));
             u32 v = quoted_element(false, is_ucn);
             if (wide || is_ucn) put_utf8(s, v);
             else s += char(v), wide_escape |= v > 0xff;
@@ -745,7 +783,7 @@ struct RawLexer {
                 *w++ = char(v);
                 continue;
             }
-            if (e == 'u' || e == 'U' || e == '\r') {
+            if (e == 'u' || e == 'U' || e == 'N' || e == '\r') {
                 s.clear();
                 return;
             }
@@ -799,15 +837,6 @@ struct RawLexer {
                 if (braced && p < end && *p == '}') ++p;
                 return int(v);
             }
-            case 'N':
-                if (p < end && *p == '{') {
-                    if (chunk) {
-                        fail_chunk();
-                        return c;
-                    }
-                    fatal_unsupported({line, u32(p - line_begin - 1)}, Unsupported::named_escapes);
-                }
-                return c;
             case 'a': return 7;
             case 'b': return 8;
             case 'f': return 12;
@@ -1195,10 +1224,14 @@ struct RawLexer {
         u32 v = 0;
         if (*p == '\\') {
             const char* at = p++;
+            u32 saved_line = line;
+            const char* saved_begin = line_begin;
             bool ok = ucn(v);
             len = usize(p - at);
             String sp(at, p);
             p = at;
+            line = saved_line;
+            line_begin = saved_begin;
             if (!ok) return len = 0, String("");
             if (v < 0x80 || ident_char_class(v) < (start ? 2u : 1u))
                 return "universal character " + sp + " is not valid " + (start && v >= 0x80 && ident_char_class(v) ? "at the start of" : "in") + " an identifier";
@@ -1730,6 +1763,7 @@ struct RawLexer {
                     } else if (d == c && fast.twice[c] != Tok::Eof) {
                         t = fast.twice[c], n = 2;
                         if (c == ':') {
+                            if (lex_options.reflection && q > lb && q[-1] == '[' && q[2] == ':') break;
                             const char* z = q + 2;
                             while (*z == ' ' || *z == '\t') ++z;
                             if (*z == 's') break;
@@ -1935,6 +1969,12 @@ struct RawLexer {
                 ++p;
                 String u;
                 bool closed = decode_quoted('\'', false, u);
+                if (closed && !prefix && lex_options.execution != ExecutionCharset::Utf8) {
+                    String encoded;
+                    if (!encode_execution(u, encoded, &numeric_escapes))
+                        fatal(loc, "character is not representable in the execution character set");
+                    u = std::move(encoded);
+                }
                 if (closed && u.size() > 1 && !prefix) {
                     u32 m = 0;
                     for (char b : u) m = m << 8 | u8(b);
@@ -1980,6 +2020,7 @@ struct RawLexer {
                 else if (prefix == '8') t.suffix = SufStr8;
                 else if (uneval_escape && lex_options.cxx26) t.suffix = SufUnevalEscape;
                 t.str = u32(out.strings.size());
+                if (!prefix && !numeric_escapes.empty()) out.numeric_escapes[t.str] = numeric_escapes;
                 out.strings.push_back(std::move(s));
             } else if (lazy_bodies && c == '{' && depth == 0 && !in_directive && !saw_assign && !toks.empty()
                        && toks.back().kind == Tok::RParen) {
@@ -2007,7 +2048,7 @@ struct RawLexer {
                 if (chunk) return fail_chunk();
                 backtick(t);
                 continue;
-            } else if ((u8(c) >= 0x80 || (c == '\\' && p + 1 < end && (p[1] == 'u' || p[1] == 'U')))
+            } else if ((u8(c) >= 0x80 || (c == '\\' && p + 1 < end && (p[1] == 'u' || p[1] == 'U' || p[1] == 'N')))
                        && (k = ext_start(t)) != ExtStart::BackslashNoUcn) {
                 if (k == ExtStart::Ident) ident(t, 0);
                 else if (k == ExtStart::NotIdentInChunk) return fail_chunk();
@@ -2104,7 +2145,12 @@ struct RawLexer {
             case '{': return Tok::LBrace;
             case '#': return Tok::Hash;
             case '.': return n == '.' && n2 == '.' ? take(2, Tok::Ellipsis) : Tok::Dot;
-            case ':': return n == ':' ? take(1, Tok::ColonColon) : n == '>' ? take(1, Tok::RBrack) : Tok::Colon;
+            case ':':
+                // [lex.pptoken] arr[::index] starts a subscript, whereas
+                // [:::scope::reflection:] starts a splice of a qualified name.
+                if (n == ':' && n2 == ':' && lex_options.reflection && cxx_here()
+                    && p - line_begin >= 2 && p[-2] == '[') return Tok::Colon;
+                return n == ':' ? take(1, Tok::ColonColon) : n == '>' ? take(1, Tok::RBrack) : Tok::Colon;
             case '+': return n == '+' ? take(1, Tok::PlusPlus) : n == '=' ? take(1, Tok::PlusEq) : Tok::Plus;
             case '-':
                 return n == '-' ? take(1, Tok::MinusMinus)

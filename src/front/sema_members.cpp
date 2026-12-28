@@ -6,11 +6,50 @@ namespace Ftl {
 namespace {
 
 Parser::MetaEntity Parser::namespace_alias(u32 sym, u32 ns, usize target) {
+    if (meta_std_scope_ && target == meta_std_scope_) target = usize(qual_std);
     usize i = 0;
     for (; i < meta_namespace_aliases_.size(); ++i)
         if (meta_namespace_aliases_[i].first == sym && meta_namespace_aliases_[i].second == ns) break;
     if (i == meta_namespace_aliases_.size()) meta_namespace_aliases_.push_back({sym, ns});
     return {MetaKind::Namespace, void_type, target, nullptr, i64(i + 1)};
+}
+
+void Parser::declare_namespace_alias(u32 sym, int target, SrcLoc loc, bool block) {
+    void* declaration = nullptr;
+    if (lex_options.reflection && !in_runtime()) {
+        // The standard namespace uses a negative qualifier. Give its aliases
+        // a valid lookup slot while retaining the canonical reflection ID.
+        if (target == qual_std) {
+            if (!meta_std_scope_) {
+                meta_std_scope_ = u32(nss_.size());
+                nss_.push_back({S_std, 0, false, true, {}});
+            }
+            target = int(meta_std_scope_);
+        }
+        const Entry* old = block ? lookup(sym) : lookup_in(cur_ns_, sym, false);
+        if (old && !old->rt && old->depth == depth() && old->ns == cur_ns_) {
+            if (old->kind != EntryKind::Namespace || old->value != target)
+                fatal(loc, "namespace alias '{}' conflicts with a previous declaration", interner().name(sym));
+            return;
+        }
+        if (block) {
+            // Reusing an alias name in a different block declares a new
+            // entity, even if both aliases denote the same namespace.
+            meta_namespace_aliases_.push_back({sym, u32(qual_none)});
+            usize id = meta_namespace_aliases_.size();
+            usize ns = meta_std_scope_ && u32(target) == meta_std_scope_ ? usize(qual_std) : usize(target);
+            MetaEntity m{MetaKind::Namespace, void_type, ns, nullptr, i64(id)};
+            m.function = fn_;
+            meta_ns_alias_sites_[id] = loc;
+            declaration = arena().make<u8>();
+            meta_local_namespaces_.emplace(declaration, m);
+        } else {
+            auto m = namespace_alias(sym, cur_ns_, usize(target));
+            meta_ns_alias_sites_[usize(m.value)] = loc;
+        }
+    }
+    if (!block) declaration = arena().make<u8>();
+    declare(sym, EntryKind::Namespace, declaration, target, loc);
 }
 
 void Parser::note_reflected_declaration(u32 sym, EntryKind kind, void* p, i64 value, SrcLoc loc) {
@@ -210,6 +249,38 @@ u8 Parser::entity_access(MetaEntity m, i64 context, bool* accessible) {
     return access;
 }
 
+// A closure's call operator is an eligible member. Captures and compiler
+// generated conversion helpers are implementation details of the closure.
+TemplateDef* Parser::reflect_closure(Type* cls, SrcLoc loc) {
+    StructDef* sd = cls->sd;
+    if (auto it = meta_members_.find(sd); it != meta_members_.end()) {
+        for (const auto& m : it->second) if (m.kind == MetaKind::Template) return m.tmpl;
+        return nullptr;
+    }
+    if (auto it = generic_lambdas_.find(sd); it != generic_lambdas_.end()) {
+        GenericLambda* g = it->second;
+        TemplateDef* sig = g->tmpl ? g->tmpl : lambda_sig_of(g);
+        if (!sig) fatal(loc, "the generic lambda's call signature is unavailable");
+        // A deduction signature can be shared with lambda instantiation.
+        // Do not overwrite its internal name or its constructor marker.
+        auto* td = arena().make<TemplateDef>();
+        td->params = sig->params;
+        td->pattern = sig->pattern;
+        td->lambda_sig = true;
+        td->ns = g->ns;
+        td->name = S_operator_call;
+        td->is_static = g->is_static;
+        td->pos = g->param_pos;
+        td->body_pos = g->body_pos;
+        td->owner = cls;
+        meta_members_[sd].push_back({MetaKind::Template, void_type, 0, td});
+        return td;
+    }
+    for (Func* f : methods_named(sd, S_operator_call))
+        meta_members_[sd].push_back(reflected_function(f));
+    return nullptr;
+}
+
 // FTLC normally emits only special members that are odr-used. Reflection
 // needs their declarations even before any use, without attaching bodies or
 // inserting the declarations into overload resolution or the code generator.
@@ -358,6 +429,8 @@ Expr* Parser::member_query(StringView name, MetaEntity m, i64 access, SrcLoc loc
     if (m.kind == MetaKind::Namespace && m.value) {
         auto [sym, ns] = meta_namespace_aliases_[usize(m.value - 1)];
         if (name == "identifier_of") return str_literal(String(interner().name(sym)), loc);
+        if (name == "has_identifier") return pred(true);
+        if (m.function && name == "parent_of") return reflect_entity(reflected_function(m.function), loc);
         if (name == "parent_of") return reflect_entity({MetaKind::Namespace, void_type, ns}, loc);
         if (name == "dealias") return reflect_entity({MetaKind::Namespace, void_type, m.index}, loc);
     }
@@ -389,10 +462,18 @@ Expr* Parser::member_query(StringView name, MetaEntity m, i64 access, SrcLoc loc
             c = m.function->extern_c;
         } else if (m.kind == MetaKind::Type && !m.index) {
             if (m.owner->is_struct() && m.owner->sd) cls = Types::unqual(m.owner);
-            else if (const auto* d = enum_def(Types::unqual(m.owner)))
-                linked = Types::unqual(m.owner) != meta_info_ && !d->anon && !d->local, ns = d->ns;
+            else if (const auto* d = enum_def(Types::unqual(m.owner))) {
+                Type* t = Types::unqual(m.owner);
+                auto site = meta_type_sites_.find(t);
+                linked = t != meta_info_ && !d->local && (!d->anon || !d->scope.empty()
+                    || (site != meta_type_sites_.end() && site->second.linkage_name));
+                ns = d->ns;
+            }
         } else if (m.kind == MetaKind::Template) linked = !m.tmpl->is_alias, ns = m.tmpl->ns;
-        else if (m.kind == MetaKind::Namespace) linked = true, ns = m.index;
+        else if (m.kind == MetaKind::Namespace) {
+            linked = !m.function;
+            ns = m.value ? meta_namespace_aliases_[usize(m.value - 1)].second : m.index;
+        }
         if (cls && m.kind != MetaKind::Member && m.kind != MetaKind::Base && m.kind != MetaKind::UnnamedBitField
             && !(m.kind == MetaKind::Type && m.index)) {
             linked = !cls->sd->local_class && !cls->sd->is_closure;
@@ -427,10 +508,10 @@ Expr* Parser::member_query(StringView name, MetaEntity m, i64 access, SrcLoc loc
             && m.owner->sd->local_class) return pred(false);
         return pred(m.kind == MetaKind::Type || m.kind == MetaKind::Function
                     || (m.kind == MetaKind::Variable && !m.function)
-                    || (m.kind == MetaKind::Namespace && m.index) || m.kind == MetaKind::Template);
+                    || (m.kind == MetaKind::Namespace && m.index && !m.function) || m.kind == MetaKind::Template);
     }
     if (name == "is_static_member") return pred(entity_class(m) && (m.kind == MetaKind::Variable
-        || (m.kind == MetaKind::Function && m.function->is_static && !m.function->xobj)
+        || (m.kind == MetaKind::Function && (m.function->is_static || m.function->static_lambda) && !m.function->xobj)
         || (m.kind == MetaKind::Template && (m.tmpl->is_var || (m.tmpl->is_static && !m.tmpl->xobj)))));
     if (name == "is_public" || name == "is_protected" || name == "is_private")
         return pred(entity_access(m, 0) == (name == "is_public" ? 0 : name == "is_protected" ? 1 : 2));
@@ -479,6 +560,7 @@ Expr* Parser::member_query(StringView name, MetaEntity m, i64 access, SrcLoc loc
     }
     if (has_parts || has_fields || has_bases) return pred(false);
     if (all) {
+        if (sd->is_closure) reflect_closure(cls, loc);
         if (!meta_members_.contains(sd)) {
             // Synthesized aggregates have fields but no parsed class body.
             if (!sd->methods.empty() || !sd->nested.empty() || !sd->statics.empty())

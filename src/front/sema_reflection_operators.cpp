@@ -63,11 +63,18 @@ Expr* Parser::meta_operator_symbol(i64 value, bool utf8, SrcLoc loc) {
     return text;
 }
 
+StringView Parser::meta_function_name(u32 sym) const {
+    StringView id = last_name(interner().name(sym));
+    // Coroutine parsing interns this two-token operator under an internal
+    // name. Restore its source spelling for all public reflection queries.
+    return id == "__ftl_op_co_await" ? StringView("operator co_await") : id;
+}
+
 Expr* Parser::meta_operator_of(MetaEntity m, SrcLoc loc) {
     u32 sym = 0;
     if (m.kind == MetaKind::Function) sym = m.function->cls ? m.function->method : m.function->name;
     if (m.kind == MetaKind::Template && !m.tmpl->is_class && !m.tmpl->is_var) sym = m.tmpl->name;
-    StringView name = sym ? last_name(interner().name(sym)) : StringView();
+    StringView name = sym ? meta_function_name(sym) : StringView();
     if (name.starts_with("operator")) {
         name.remove_prefix(8);
         if (name.starts_with(" ")) name.remove_prefix(1);

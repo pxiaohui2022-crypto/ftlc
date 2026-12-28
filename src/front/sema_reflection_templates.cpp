@@ -18,9 +18,8 @@ Expr* Parser::defer_reflection(StringView op, Expr* arg, SrcLoc loc) {
     Expr* expr = mk(ExprKind::Reflection, meta_info_, loc);
     expr->ival = interner().intern(op);
     expr->a = arg;
-    if (exc_active_ && !no_exc_check_ && live_.size() > exc_boundary_
-        && (op == "#object" || op == "#pointer" || op == "#aggregate" || op == "#checked_copy"))
-        meta_unwind_[expr] = exc_cleanup();
+    if (op == "#object" || op == "#function" || op == "#pointer" || op == "#aggregate" || op == "#checked_copy")
+        reflection_cleanup(expr);
     return expr;
 }
 
@@ -139,6 +138,10 @@ Expr* Parser::splice_template(TemplateDef* td, Expr* object, SrcLoc loc) {
         return entity_splice(m, object, loc);
     }
     if (object) object = splice_object(object, td->owner, loc);
+    if (td->lambda_sig && td->owner && td->owner->sd->is_closure) {
+        if (!object || !is(Tok::LParen)) fatal(loc, "a generic lambda template splice requires an object and a call");
+        return finish_lambda_template_call(object, given, parse_args(), loc);
+    }
     if (td->owner && !td->is_static && !td->xobj && !object)
         fatal(loc, "member template splice requires an object");
     if (is(Tok::LParen)) {
@@ -177,12 +180,18 @@ Expr* Parser::reflection_template_call(StringView name, SrcLoc loc) {
         expect(Tok::RParen);
         if (name == "reflect_object") return reflect_object_expr(e, loc);
         if (name == "reflect_function") {
-            Func* f = e->kind == ExprKind::FuncRef ? e->fn : e->kind == ExprKind::Deref
-                && e->ty->kind == TypeKind::Func ? nttp_default_func(e->a) : nullptr;
-            if (!f && e->kind == ExprKind::Deref && e->ty->kind == TypeKind::Func && fn_ && fn_->constexpr_kind == 3)
-                return defer_reflection("#function", e->a, loc);
+            bool indirect = e->kind == ExprKind::Deref && e->ty->kind == TypeKind::Func;
+            Func* f = e->kind == ExprKind::FuncRef ? e->fn : nullptr;
+            if (indirect) {
+                if (fn_ && fn_->constexpr_kind == 3) return defer_reflection("#function", e->a, loc);
+                ConstVal c = const_value(e->a);
+                if (c.kind == ConstVal::Int && c.i >= first_func_id) f = func_of_id(c.i);
+                if (c.kind == ConstVal::Sym && c.var && !c.i)
+                    for (auto [target, slot] : prog_.native_callbacks)
+                        if (slot == c.var) { f = target; break; }
+            }
             if (!f || f->is_ctor || f->method == S_dtor || entity_deleted(f)
-                || f->next_overload || template_refs_.contains(f) || overload_refs_.contains(e)
+                || (!indirect && (f->next_overload || template_refs_.contains(f))) || overload_refs_.contains(e)
                 || mixed_refs_.contains(e) || (f->cls && !f->is_static && !f->xobj))
                 fatal(loc, "'reflect_function' requires an unambiguous function");
             return reflect_entity(reflected_function(f), loc);
@@ -354,15 +363,20 @@ bool Parser::reflection_template_arg(TemplateDef* td, Vec<TArg>& args, MetaEntit
                 ? nttp_global(ref(m.owner), m.variable, m.value, m.index) : m.variable;
             a.ref = a.obj->ty->kind != TypeKind::Ref;
             a.ref_param = Types::obj_cv(dest) & Type::cv_const ? ref_nttp_const : ref_nttp_mark;
+        } else if (dest->is_class() || is_ctad_placeholder(dest)) {
+            // As for an ordinary NTTP, the argument initializes the parameter
+            // by copy-initialization. Its type need not equal the destination.
+            if (m.kind == MetaKind::Object && !m.variable->const_agg && !m.variable->is_const) return false;
+            Override lazy(decl_types_lazy_, false);
+            complete_grown(dest);
+            Expr* arg = m.kind == MetaKind::Enumerator
+                ? int_lit((*enum_scope(m.owner))[m.index].second, m.owner, loc)
+                : reflection_value(m, loc);
+            a.obj = nttp_object(dest, arg, loc);
         } else if (m.kind == MetaKind::Object) {
-            if (dest->is_class() && same_type(dest, m.owner)) {
-                if (!m.variable->const_agg && !m.variable->is_const) return false;
-                a.obj = nttp_object(dest, reflection_value(m, loc), loc);
-            } else {
-                if (m.owner->is_class() || (!m.variable->is_const && !m.variable->const_init)) return false;
-                Expr* c = reflect_constant_expr(reflection_value(m, loc), loc);
-                return reflection_template_arg(td, args, reflected(c), loc);
-            }
+            if (m.owner->is_class() || (!m.variable->is_const && !m.variable->const_init)) return false;
+            Expr* c = reflect_constant_expr(reflection_value(m, loc), loc);
+            return reflection_template_arg(td, args, reflected(c), loc);
         } else if (m.variable) {
             if (!dest->is_ptr() || !qual_converts(m.owner, dest)) return false;
             a.obj = nttp_global(dest, m.variable, m.value, m.index);
@@ -388,6 +402,15 @@ bool Parser::reflection_template_arg(TemplateDef* td, Vec<TArg>& args, MetaEntit
     return true;
 }
 
+bool Parser::valid_reflected_specialization(Func* f) {
+    if (!f || any_of(f->ty->params, [](Type* p) { return p->kind == TypeKind::Void; })) return false;
+    // A function declaration with a placeholder return type is insufficient
+    // until deduction from a reachable definition succeeds.
+    deduce_ret_now(f);
+    Type* r = f->ty->base;
+    return r != auto_ret_ && r != auto_ref_ret_ && r != decltype_auto_ret_;
+}
+
 Expr* Parser::evaluate_reflection_template(StringView name, i64 arg, i64 aux, SrcLoc loc) {
     if (name == "#constant") {
         Type* t = meta_entities_.at(usize(aux - 1)).owner;
@@ -410,16 +433,19 @@ Expr* Parser::evaluate_reflection_template(StringView name, i64 arg, i64 aux, Sr
     Vec<MetaEntity> supplied;
     for (Expr* e : meta_ranges_[aux - 1]) {
         if (e->kind == ExprKind::Int && !e->ival)
-            return meta_failure(loc, "invalid reflection argument to '{}'", name);
+            return meta_failure(loc, "invalid argument to {}", name);
         MetaEntity m = reflected(e);
         if (m.kind != MetaKind::Type && m.kind != MetaKind::Value && m.kind != MetaKind::Enumerator
             && m.kind != MetaKind::Template && m.kind != MetaKind::Object && m.kind != MetaKind::Variable
             && m.kind != MetaKind::Function)
-            return meta_failure(loc, "invalid reflection argument to '{}'", name);
+            return meta_failure(loc, "invalid argument to {}", name);
+        if (m.kind == MetaKind::Function && (m.function->is_ctor || m.function->method == S_dtor))
+            return meta_failure(loc, "a constructor or destructor cannot be a template argument to '{}'", name);
         supplied.push_back(m);
     }
     Vec<TArg> args;
     Type* type = nullptr;
+    Func* function = nullptr;
     auto substitute = [&]() {
         for (auto m : supplied) if (!reflection_template_arg(td, args, m, loc)) return false;
         args = template_args(td, std::move(args));
@@ -432,8 +458,8 @@ Expr* Parser::evaluate_reflection_template(StringView name, i64 arg, i64 aux, Sr
             return var_template_ref(td, loc, &given, true) != nullptr;
         }
         if (!td->is_class) {
-            Func* f = instantiate_func(td, args);
-            return f && none_of(f->ty->params, [](Type* p) { return p->kind == TypeKind::Void; });
+            function = reflect_function_instance(td, args, loc);
+            return function != nullptr;
         }
         if (name == "can_substitute" && !td->is_alias) return true;
         Override lazy(decl_types_lazy_, true);
@@ -441,12 +467,23 @@ Expr* Parser::evaluate_reflection_template(StringView name, i64 arg, i64 aux, Sr
         return type && !is_dependent(type);
     };
     bool valid = softly(substitute);
+    // Instantiating the body for return deduction is outside the immediate
+    // context. A failed assertion in that body is a hard error.
+    if (valid && function) valid = valid_reflected_specialization(function);
     if (name == "can_substitute") return int_lit(valid, bool_type, loc);
     if (!valid) return meta_failure(loc, "invalid substitution into '{}'", interner().name(td->name));
     if (concept_def)
         return reflect_entity({MetaKind::Value, bool_type, 0, nullptr, eval_concept(concept_def, std::move(args))}, loc);
     if (!td->is_class) return reflect_nonclass_specialization(td, std::move(args), loc);
     return reflect_specialization(td, args, type, loc);
+}
+
+Func* Parser::reflect_function_instance(TemplateDef* td, Vec<TArg>& args, SrcLoc loc) {
+    if (td->lambda_sig && td->owner && td->owner->sd->is_closure) {
+        Vec<Expr*> none;
+        return instantiate_generic_lambda(td->owner, none, loc, &args);
+    }
+    return instantiate_func(td, args);
 }
 
 Expr* Parser::reflect_nonclass_specialization(TemplateDef* td, Vec<TArg> args, SrcLoc loc) {
@@ -492,8 +529,8 @@ Expr* Parser::reflect_nonclass_specialization(TemplateDef* td, Vec<TArg> args, S
         }
         return reflect_entity(m, loc);
     }
-    Func* f = instantiate_func(td, args);
-    if (!f || any_of(f->ty->params, [](Type* p) { return p->kind == TypeKind::Void; }))
+    Func* f = reflect_function_instance(td, args, loc);
+    if (!valid_reflected_specialization(f))
         fatal(loc, "invalid function template specialization");
     meta_specialization_args_[f] = {td, std::move(args)};
     return reflect_entity(reflected_function(f), loc);
@@ -508,7 +545,7 @@ Expr* Parser::reflection_specialization_query(StringView name, MetaEntity m, Src
         if (!td || td->is_class || td->is_var) return pred(false);
         if (name == "is_function_template") return pred(true);
         if (name == "is_constructor_template") return pred(td->is_ctor);
-        StringView n = last_name(interner().name(td->name));
+        StringView n = meta_function_name(td->name);
         bool op = n.starts_with("operator") && n.size() > 8 && !std::isalnum(u8(n[8])) && n[8] != '_';
         bool literal = op && (n.starts_with("operator \"") || n.starts_with("operator\""));
         bool conv = op && n[8] == ' ' && !literal && !n.starts_with("operator new")
@@ -543,6 +580,7 @@ Expr* Parser::reflection_specialization_query(StringView name, MetaEntity m, Src
 
 Expr* Parser::reflect_member_template(Type* t, u32 name, usize k, SrcLoc loc) {
     TemplateDef* td = nullptr;
+    if (t->sd->is_closure && name == S_operator_call) td = reflect_closure(t, loc);
     for (auto* mt : t->sd->member_templates) {
         if (mt->name != name || mt->is_ctor || friend_tmpls_.contains(mt)) continue;
         if (td && td != mt) fatal(loc, "cannot reflect an unresolved overload set");

@@ -90,4 +90,44 @@ int main(){
 }
 EOF
 
+run <<'EOF'
+#include <meta>
+using namespace std::meta;
+struct Root { struct Inner { int n; }; using Self = Root; int value; };
+struct Left : Root {};
+struct Right : Root {};
+struct Both : Left, Right {};
+struct Protected : protected Root {};
+struct Leaf : Protected {
+ static_assert(^^Protected::Root::value == ^^::Root::value);
+};
+struct Hidden : Root { struct Root { int value; }; };
+template<class T> struct Base { T data; };
+struct Concrete : Base<long> {};
+static_assert(^^Both::Root::value == ^^Root::value);
+static_assert(^^Left::Self::value == ^^Root::value);
+static_assert(^^Left::Inner::n == ^^Root::Inner::n);
+static_assert(parent_of(^^Concrete::Base::data) == ^^Base<long>);
+static_assert(^^Hidden::Root::value != ^^Root::value);
+int main() {}
+EOF
+
+for bases in 'private Base' 'First, Second'; do
+    cat >bad.cpp <<EOF
+#include <meta>
+struct Base { int x; };
+struct First { struct Base { int x; }; };
+struct Second { struct Base { int x; }; };
+struct Derived : $bases {};
+constexpr auto member = ^^Derived::Base::x;
+EOF
+    for compiler in "$c" ${REFLECTION_CXX:+"$REFLECTION_CXX"}; do
+        if "$compiler" -std=c++26 -freflection -c bad.cpp >reject.log 2>&1; then
+            echo "accepted inaccessible or ambiguous nested-name-specifier" >&2
+            exit 1
+        fi
+        grep -q 'error:' reject.log || { cat reject.log; exit 1; }
+    done
+done
+
 echo 'reflection member access tests passed'

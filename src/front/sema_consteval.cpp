@@ -849,6 +849,54 @@ struct ConstEval {
         return a != v ? a : nullptr;
     }
     Func* cur_fn = nullptr;
+    Expr* active_call = nullptr;
+    Vec<Diagnostic> messages;
+
+    i64 constexpr_message(Expr* e) {
+        auto& args = e->args();
+        i64 level = eval(args[0]);
+        auto read = [&](usize i) {
+            String text;
+            i64 ptr = eval(args[i]);
+            i64 size = eval(args[i + 1]);
+            bool cstr = args[i + 1]->kind == ExprKind::Int && args[i + 1]->ival == -1;
+            if (!cstr && u64(size) > eval_max_block_bytes) hard_fail();
+            for (i64 k = 0; ok && (cstr || k < size); ++k) {
+                char ch = char(load(ptr + k, Types::char_type));
+                if (!ch && cstr) break;
+                text.push_back(ch);
+            }
+            if (lex_options.execution != ExecutionCharset::Utf8 &&
+                Types::unqual(args[i]->ty->base) == Types::char_type) return execution_to_utf8(text);
+            return text;
+        };
+        String tag = read(1);
+        String text = read(3);
+        if (args.size() == 6 && ok) eval(args[5]);
+        if (!ok || trace) return 0;
+        Diagnostic& d = messages.emplace_back();
+        d.loc = e->loc;
+        if ((level & ~i64(16)) < 0 || (level & ~i64(16)) > 2) {
+            d.message = "first __builtin_constexpr_diag argument should be 0, 1, 2, 16, 17 or 18";
+            return 0;
+        }
+        if ((level & 16) && active_call) d.loc = active_call->loc;
+        d.severity = (level & 3) == 0 ? DiagSeverity::Note :
+            (level & 3) == 1 ? DiagSeverity::Warning : DiagSeverity::Error;
+        d.message = "constexpr message: " + text;
+        if (!tag.empty()) d.message += " [" + tag + "]";
+        return 0;
+    }
+
+    // Probes and the diagnostic replay must not leak messages into a
+    // compilation. A static_assert temporarily suppresses diagnostics.
+    void emit_messages() {
+        if (!ok || trace || messages.empty()) return;
+        for (auto& message : messages) {
+            if (p->ce_messages_) p->ce_messages_->push_back(std::move(message));
+            else diag_report(std::move(message));
+        }
+    }
     i64 ret_slot() {
         if (!cur_fn || cur_fn->params.empty()) return fail(), 0;
         return load(var_addr(cur_fn->params[0]), cur_fn->params[0]->ty);
@@ -971,7 +1019,12 @@ struct ConstEval {
     i64 reflect_aggregate(Expr* e, i64 value) {
         Type* t = Types::unqual(e->a->ty);
         u64 b = blk_of(value);
-        if (b >= mem.size() || value != ptr_of(u32(b)) || mem[b].size != t->size || !at(value, t->size, false))
+        // A captureless closure may have no data bytes in FTLC's layout.
+        // new_block still reserves one byte to preserve object identity.
+        if (b >= mem.size() || value != ptr_of(u32(b)) || mem[b].dead || mem[b].opaque)
+            return hard_fail(), 0;
+        if (t->size ? mem[b].size != t->size || !at(value, t->size, false)
+                    : mem[b].size != 1 || !p->is_captureless(t))
             return hard_fail(), 0;
         // A reflection outlives this interpreter frame. Decode all pointers before
         // interning the same object image used for template arguments.
@@ -1246,6 +1299,9 @@ struct ConstEval {
                 if (interner().name(u32(e->ival)) == "#exception") return make_exception(e);
                 if (interner().name(u32(e->ival)) == "#member_options")
                     return meta_options(e->a, e->b ? eval(e->b) : 0);
+                if (interner().name(u32(e->ival)) == "#function" && e->a->kind == ExprKind::Var &&
+                    e->a->var->ty->kind == TypeKind::Ref && e->a->var->undefined && !e->a->var->has_init)
+                    return throw_meta_exception(e, "reflect_function", "function reference has no known target");
                 i64 id = eval(e->a);
                 if (interner().name(u32(e->ival)) == "define_aggregate") {
                     if (!allow_injection) {
@@ -1352,6 +1408,7 @@ struct ConstEval {
             case ExprKind::Syscall:
                 if (asm_kind(e) == AsmOp::X87 && e->args().size() == 4) return x87(e);
                 if (asm_imm_kind(e->ival) == AsmOp::ConstantP) return 0;
+                if (asm_imm_kind(e->ival) == AsmOp::ConstexprDiag) return constexpr_message(e);
                 if (asm_imm_kind(e->ival) == AsmOp::AsmStmt) {
                     if (trace) stop(e->loc, "inline assembly is not a constant expression");
                     return hard_fail(), 0;
@@ -2263,6 +2320,7 @@ struct ConstEval {
                 bind_union_alias(f->params[i], e->cargs()[i], argstack[base + i], saved_base, frame);
         ++depth;
         Func* saved_fn = cur_fn;
+        Override call_site(active_call, e);
         cur_fn = f;
         if (trace) frames.push_back({f, e, Vec<i64>(argstack.begin() + base, argstack.end())});
         Flow fl = Next;
@@ -2327,6 +2385,8 @@ struct ConstEval {
         if (++steps > max_steps) return step_limit(), Next;
         switch (s->kind) {
             case StmtKind::Empty:
+                if (s->ce_static_barrier) fail();
+                return Next;
             case StmtKind::Case:
             case StmtKind::Label: return Next;
             case StmtKind::Block:
@@ -2472,6 +2532,7 @@ bool Parser::const_eval(Expr* e, i64* out, bool fp, bool allow_injection) {
     ev.allow_injection = allow_injection;
     i64 v = ev.eval(e);
     ev.no_leak(e->loc);
+    ev.emit_messages();
     // Lazy declaration of the exception class can itself run constant
     // evaluation. Diagnose the outer call that actually went uncaught.
     if (ev.pending_exception.type) ce_last_ = {0, e, nullptr, nullptr};
@@ -2534,6 +2595,7 @@ bool Parser::const_eval_data(Expr* e, Type* t, Vec<u8>& out, Vec<Var::Reloc>* re
     ConstEval ev{this};
     u32 b = ev.start(1, e, t, nullptr);
     ev.no_leak(e->loc);
+    ev.emit_messages();
     ce_hard_ = ev.hard, ce_off_end_ = ev.off_end;
     if (!ev.ok || !ev.mem[b].written) return false;
     if (active)
@@ -2562,6 +2624,7 @@ bool Parser::const_eval_into(Var* v, Expr* init, Vec<u8>& out, Vec<Var::Reloc>* 
     ConstEval ev{this};
     u32 b = ev.start(2, init, nullptr, v);
     ev.no_leak(init->loc);
+    if (required) ev.emit_messages();
     ce_hard_ = ev.hard, ce_off_end_ = ev.off_end;
     ce_identity_ = ev.identity || ev.addr_ints;
     if (!ev.ok) return false;

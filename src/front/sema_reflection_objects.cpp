@@ -189,8 +189,7 @@ Expr* Parser::reflection_extract(MetaEntity m, Type* result, SrcLoc loc) {
             && source->base->kind == TypeKind::Func && same_or_drops_nx(source, target))
             return int_lit(e->ival, target, loc);
         if (source->mem_of && target->mem_of && same_type(source->mem_of, target->mem_of)
-            && same_type(source->base, target->base)
-            && !(source->base->cv & ~target->base->cv) && source->base->kind != TypeKind::Func)
+            && source->base->kind != TypeKind::Func && qual_converts(source, target))
             return int_lit(e->ival, target, loc);
         if (source->is_ptr() && target->is_ptr() && !source->mem_of && !target->mem_of
             && (similar_ptr(source, target) || (source->base->kind == TypeKind::Func && target->base->kind == TypeKind::Func))

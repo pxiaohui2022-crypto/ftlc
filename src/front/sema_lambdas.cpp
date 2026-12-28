@@ -296,7 +296,16 @@ Expr* Parser::captured_ref(Var* v, usize level, SrcLoc loc, bool frozen_bound) {
         bool slot = false;
         if (L->omp != Omp::None && !by_ref && !is_this) {
             slot = !trivially_copyable(vt) || full_dtor(vt->elem());
-            if (vt->vla || vla_types_.contains(v) || (slot && (!vt->elem()->is_struct() || vol)))
+            if (vla_types_.contains(v)) {
+                Type* leaf = vla_types_[v]->elem();
+                bool task = L->omp != Omp::Parallel && L->omp != Omp::ParallelPrivate && L->omp != Omp::Target;
+                auto storage = omp_storage_.find(v);
+                if (!task || !vt->is_ptr() || !leaf->is_scalar() || leaf->atomic || leaf->vol
+                    || (leaf->cv & Type::cv_volatile) || vol
+                    || (storage != omp_storage_.end() && storage->second.vla_volatile))
+                    fatal(loc, "unsupported OpenMP firstprivate type for '{}'", interner().name(v->name));
+            }
+            if (vt->vla || (slot && (!vt->elem()->is_struct() || vol)))
                 fatal(loc, "unsupported OpenMP firstprivate type for '{}'", interner().name(v->name));
             if (slot) {
                 const Entry* spec = lookup(interner().intern("__ftl_omp_first"));
@@ -769,6 +778,15 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
     usize end = pos_;
     restore(s);
     pos_ = end;
+    // A variable-length array is represented by a pointer and frozen
+    // dimensions. Record its slot and byte size in the source packet so
+    // libgomp's copy callback can rebase it in each task's own storage.
+    Vec<const LambdaCtx::Cap*> vlas;
+    if (L->omp != LambdaCtx::Omp::None && !vla_types_.empty())
+        for (auto& c : L->caps)
+            if (!c.by_ref && vla_types_.contains(c.var)) vlas.push_back(&c);
+    if (!vlas.empty())
+        closure_field(L, interner().intern("__ftl_omp_vlas"), Types::array(ulong_type, 1 + 3*vlas.size()), false, false);
     close_closure(L);
     Var* tmp = prvalue_temp(st, loc);
     Expr* init = nullptr;
@@ -789,6 +807,25 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
             init = comma(init, assign(alias, c.omp_alias));
         }
         prev = c.by_ref ? nullptr : m;
+    }
+    if (!vlas.empty()) {
+        usize j = 0;
+        auto put = [&](Expr* value) {
+            Expr* info = member(var_ref(tmp, loc), st->sd->fields.back());
+            Expr* dst = index(decay(info), int_lit(j++, ulong_type, loc), loc);
+            init = comma(init, assign(dst, value));
+        };
+        put(int_lit(vlas.size(), ulong_type, loc));
+        for (auto* c : vlas) {
+            Type* array = vla_type_of(c->init);
+            if (!array) fatal(loc, "missing OpenMP firstprivate array bounds");
+            put(int_lit(st->sd->fields[c->field].offset, ulong_type, loc));
+            put(size_expr(array));
+            u32 align = max<u32>(16, array->elem()->align);
+            if (auto it = omp_storage_.find(c->var); it != omp_storage_.end())
+                align = max(align, it->second.align);
+            put(int_lit(align, ulong_type, loc));
+        }
     }
     live_.resize(cap_mark);
     if (!init) init = int_lit(0, int_type, loc);
@@ -1515,6 +1552,7 @@ Func* Parser::instantiate_generic_lambda(Type* cls, Vec<Expr*>& args, SrcLoc loc
     if (by_type || self_from)
         f->name = interner().intern(String(interner().name(f->name)) + "<" + key + ">");
     f->mutable_lambda = lam_mutable || self_mut;
+    f->static_lambda = g->is_static;
     if (lam_noexcept) f->is_noexcept = true;
     f->strict_noexcept = f->is_noexcept && lam_strict && !in_runtime();
     f->in_class = true;

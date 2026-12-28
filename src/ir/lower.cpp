@@ -256,27 +256,60 @@ bool sysv_ret_pieces(Type* t, SmallVec<Function::RetPiece, 2>& out) {
 // remaining register. A memory result consumes the first integer register.
 void native_aggregate_abi(const Func* src, Function& f) {
     Type* result = src->ty->base;
+    auto empty = [&](Type* t) {
+        if (!t->is_struct() || !t->sd || t->size > 1 || !native_aggregate_type(t, t == result)) return false;
+        // A one-byte wrapper around a single empty class also has no
+        // argument words. In particular it consumes no hidden result slot.
+        while (t->size == 1 && t->sd->fields.size() == 1 && t->sd->fields.front().ty->is_struct())
+            t = t->sd->fields.front().ty;
+        return t->sd->fields.empty();
+    };
     if (!result->is_aggregate() && !any_of(src->ty->params, [](const Type* p) { return p->copy_in; })) return;
     f.native_aggregate = true;
     f.arg_pieces.clear();
     f.ret_pieces.clear();
     if (result->is_aggregate()) {
-        f.reg_ret = sysv_ret_pieces(result, f.ret_pieces);
+        f.reg_ret = empty(result) || sysv_ret_pieces(result, f.ret_pieces);
         if (!f.reg_ret) f.ret_pieces.clear();
         f.sret_size = result->size;
         f.ret_align = u8(result->align);
     }
     unsigned gi = 0, xi = 0;
     usize param = 0;
+    bool module_empty = false;
+    auto stack_arg = [&] {
+        if (module_empty)
+            fatal(src->loc, "--native-object: ambiguous stack layout after a module-attached empty class parameter");
+    };
     u64 stack_bound = 8 * f.params.size();
     for (usize k = f.reg_ret ? 1 : 0; k < f.params.size(); ++k) {
         Type* p = src->ty->params[k];
         if (!p->copy_in || native_owned_type(p->base)) {
-            ++(p->is_float() ? xi : gi);
+            if (p->is_float() ? ++xi > target_fp_arg_regs : ++gi > target_int_arg_regs) stack_arg();
             ++param;
             continue;
         }
         p = p->base;
+        // Empty C++ objects have identity, but no SysV argument words.
+        // Preserve evaluation of the expression, and materialize a private
+        // object in the callee if its address is used.
+        if (empty(p)) {
+            if (p->sd->module_attached) {
+                // GCC 16 passes an imported empty class in memory but
+                // omits it in the TU defining the class. An external call
+                // must leave writable space for either implementation.
+                // Later stack arguments cannot be placed unambiguously.
+                module_empty = true;
+                if (f.undefined) {
+                    f.native_byval.resize(param + 1, 0);
+                    f.native_byval[param++] = 1;
+                    continue;
+                }
+            }
+            if (k > 255) fatal("--native-object: aggregate parameter index too large");
+            f.arg_pieces.push_back({u8(k), 1, {0, Ty::None, false}});
+            continue;
+        }
         SmallVec<Function::RetPiece, 2> pieces;
         if (sysv_ret_pieces(p, pieces)) {
             unsigned words = (p->size + 7) / 8, fp = 0;
@@ -291,6 +324,7 @@ void native_aggregate_abi(const Func* src, Function& f) {
             }
         }
         // Frame-relative offsets and call-site adjustments use disp32.
+        stack_arg();
         stack_bound += (u64(p->size) + 7) & ~7ULL;
         if (stack_bound > INT32_MAX - 16) fatal("--native-object: stack argument area too large");
         f.native_byval.resize(param + 1, 0);
@@ -3456,6 +3490,7 @@ class Lowerer {
                     // A second result carries the exception pointer on an
                     // exceptional edge and zero on the normal return edge.
                     Inst* pending = emit(Op::CallHi, Ty::I64, {c});
+                    c->paired_result = true;
                     pending->imm = 1 + (native_try_ ? native_try_->clist()[0]->expr->ival : 0);
                     f_->has_call_hi = true;
                     Block* cleanup = new_block();
@@ -3496,7 +3531,8 @@ class Lowerer {
                 return c;
             }
             case ExprKind::Syscall: {
-                if (asm_imm_kind(e->ival) == AsmOp::AsmStmt) return iconst(0, Ty::I64);
+                if (asm_imm_kind(e->ival) == AsmOp::AsmStmt || asm_imm_kind(e->ival) == AsmOp::ConstexprDiag)
+                    return iconst(0, Ty::I64);
                 if constexpr (!target_is_x64)
                     if (asm_op_is_x86_only(asm_imm_kind(e->ival)))
                         fatal(e->loc, "this x86 instruction (cpuid, rdtsc, xgetbv, lfence, sfence, x87) "

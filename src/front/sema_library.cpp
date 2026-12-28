@@ -2559,6 +2559,14 @@ Expr* Parser::str_literal(const String& s, SrcLoc loc) {
     return e;
 }
 
+Expr* Parser::execution_literal(const String& s, SrcLoc loc, const Vec<u32>* numeric) {
+    if (lex_options.execution == ExecutionCharset::Utf8) return str_literal(s, loc);
+    String encoded;
+    if (!encode_execution(s, encoded, numeric))
+        fatal(loc, "character is not representable in the execution character set");
+    return str_literal(encoded, loc);
+}
+
 Expr* Parser::put_text(const String& s, SrcLoc loc) {
     if (s.size() == 1) return rt_call(HookId::rt_put_char, {int_lit(s[0], int_type)}, loc);
     return rt_call(
@@ -4253,6 +4261,8 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         expect(Tok::Comma);
         Expr* x = assignment();
         expect(Tok::RParen);
+        if (meta_info_ && (consteval_only_type(t) || consteval_only_type(x->ty)))
+            fatal(loc, "__builtin_bit_cast cannot be used with consteval-only types");
         if (!is_dependent(t) && !is_dependent(x->ty) && t->size != x->ty->size)
             fatal(loc, "__builtin_bit_cast: source type '%s' (%u bytes) and destination type '%s' (%u bytes) differ "
                        "in size",
@@ -4325,11 +4335,11 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
             site_used_ = true;
             SrcLoc at = use_site(loc);
             if (which == 1) return int_lit(at.col, int_type, loc);
-            if (which == 3) return str_literal(func_name(), loc);
-            if (which == 4) return str_literal(pretty_name(fn_), loc);
+            if (which == 3) return execution_literal(func_name(), loc);
+            if (which == 4) return execution_literal(pretty_name(fn_), loc);
             String shown;
             u32 line = presumed_line_file(at, &shown);
-            return which == 0 ? int_lit(line, int_type, loc) : str_literal(shown, loc);
+            return which == 0 ? int_lit(line, int_type, loc) : execution_literal(shown, loc);
         }
     }
     if (cxx() && name == "__builtin_source_location" && peek(1).kind == Tok::LParen && peek(2).kind == Tok::RParen)
@@ -4528,6 +4538,41 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         Type* b = type_name();
         expect(Tok::RParen);
         return int_lit(c_types_compatible(a, b), int_type, loc);
+    }
+    if (cxx() && name == "__builtin_constexpr_diag") {
+        usize mark = temps_.size();
+        auto a = call_args();
+        if (a.size() != 3 || !a[0]->ty->is_integer() || a[0]->ty->is_ptr())
+            fatal(loc, "__builtin_constexpr_diag expects an integer level, a tag and a message");
+        Expr* result = mk(ExprKind::Syscall, void_type, loc);
+        result->ival = asm_imm(AsmOp::ConstexprDiag);
+        result->args().push_back(a[0]);
+        // Bind each class argument once. The data and length, including
+        // temporary destruction, must only be evaluated at compile time.
+        for (usize i = 1; i <= 2; ++i) {
+            Expr* x = a[i];
+            Expr* data = nullptr;
+            Expr* length = nullptr;
+            if (x->ty->is_string() || x->ty->is_class()) {
+                Expr* pre = nullptr;
+                Expr* obj = str_bind(materialize(x), &pre);
+                Vec<Expr*> none;
+                bool str = obj->ty->is_string();
+                data = comma(pre, str ? str_data(obj) : method_call(obj, interner().intern("data"), none, loc));
+                length = str ? str_size(obj) : method_call(obj, interner().intern("size"), none, loc);
+                if (!length->ty->is_integer() || length->ty->is_ptr()) fatal(loc, "expected an integer string length");
+            } else {
+                data = decay(x);
+                length = int_lit(-1, long_type, loc);
+            }
+            Type* ch = data->ty->is_ptr() ? Types::unqual(data->ty->base) : nullptr;
+            if (ch != char_type && !(i == 2 && ch == char8_type))
+                fatal(x->loc, "invalid string argument to __builtin_constexpr_diag");
+            result->args().push_back(data);
+            result->args().push_back(length);
+        }
+        if (Expr* end = flush_temps(mark)) result->args().push_back(end);
+        return result;
     }
     if (name == "__builtin_constant_p") {
         bcp_fn_ = fn_;

@@ -1,6 +1,63 @@
 // MIT License, see LICENSE
 #include "front/native_omp_depend.h"
 #include "front/native_omp_transparent.h"
+// Each firstprivate VLA lives in the variable-sized tail of a libgomp
+// task packet. This gives undeferred tasks, deferred tasks, cancelled
+// tasks and taskloop chunks the same lifetime without extra allocations.
+static constexpr StringView omp_task_vla_runtime = R"(
+static inline long __ftl_omp_task_bytes(unsigned long n, const unsigned long* info) {
+    unsigned long limit=~0UL>>1;
+    for (unsigned long i=0; i<info[0]; ++i) {
+        unsigned long bytes=info[3*i+2], mask=info[3*i+3]-1;
+        if (!bytes || mask>limit-n || bytes>limit-n-mask) __builtin_trap();
+        n+=mask+bytes;
+    }
+    return (long)n;
+}
+static inline void __ftl_omp_task_arrays(void* fields, void* tail, const unsigned long* info) {
+    unsigned long pos=(unsigned long)tail;
+    for (unsigned long i=0; i<info[0]; ++i) {
+        unsigned long bytes=info[3*i+2], mask=info[3*i+3]-1;
+        void* slot=(char*)fields+info[3*i+1];
+        void* src;
+        __builtin_memcpy(&src,slot,sizeof(src));
+        pos=(pos+mask)&~mask;
+        __builtin_memcpy((void*)pos,src,bytes);
+        __builtin_memcpy(slot,&pos,sizeof(pos));
+        pos+=bytes;
+    }
+}
+)";
+static constexpr StringView omp_c_task_vla_runtime = R"(
+extern void GOMP_task(void*,void*,void*,long,long,_Bool,unsigned,void**,int,void*) __attribute__((__nothrow__));
+extern void GOMP_taskloop_ull(void*,void*,void*,long,long,unsigned,unsigned long,int,
+                             __ftl_omp_u64,__ftl_omp_u64,__ftl_omp_u64) __attribute__((__nothrow__));
+struct __ftl_omp_packet {
+    void* event;
+    void* src;
+    unsigned long size;
+    const unsigned long* info;
+};
+static void __ftl_omp_copy_task(void* dst, void* data) {
+    struct __ftl_omp_packet* p=(struct __ftl_omp_packet*)data;
+    __builtin_memcpy(dst,p->src,p->size);
+    if (p->event) __builtin_memcpy(dst,&p->event,sizeof(p->event));
+    __ftl_omp_task_arrays(dst,(char*)dst+p->size,p->info);
+}
+static inline void __ftl_omp_run_task(void* fn,void* src,const unsigned long* info,long size,long align,
+                                     _Bool deferred,unsigned flags,void** deps,int priority,void* event) {
+    struct __ftl_omp_packet data={0,src,size,info};
+    GOMP_task(fn,&data,(void*)&__ftl_omp_copy_task,__ftl_omp_task_bytes(size,info),align,
+              deferred,flags,deps,priority,event);
+}
+static inline void __ftl_omp_run_taskloop(void* fn,void* src,const unsigned long* info,long size,long align,
+                                         unsigned flags,unsigned long chunk,int priority,
+                                         __ftl_omp_u64 b,__ftl_omp_u64 e,__ftl_omp_u64 step) {
+    struct __ftl_omp_packet data={0,src,size,info};
+    GOMP_taskloop_ull(fn,&data,(void*)&__ftl_omp_copy_task,__ftl_omp_task_bytes(size,info),align,
+                      flags,chunk,priority,b,e,step);
+}
+)";
 // The task packet is a closure whose values are snapshotted on encounter.
 // Only trivially copyable fields enter the null-copy-function libgomp ABI.
 static constexpr StringView omp_task_prelude = R"(
@@ -38,6 +95,8 @@ template<class T, class E> struct __ftl_omp_first {
 };
 template<class F> static void __ftl_omp_worker_construct(void* dst, void* src) {
     new(dst) F(*static_cast<F*>(src));
+    if constexpr (requires(F& f) { f.__ftl_omp_vlas; })
+        __ftl_omp_task_arrays(dst,(char*)dst+sizeof(F),static_cast<F*>(src)->__ftl_omp_vlas);
 }
 template<class F> static void __ftl_omp_worker_owned(void* p) {
     F* f = static_cast<F*>(p);
@@ -45,7 +104,10 @@ template<class F> static void __ftl_omp_worker_owned(void* p) {
     f->~F();
 }
 template<class F> static void __ftl_omp_run_task(bool deferred, unsigned flags, void** deps, int priority, void* event, const F& f) {
-    if constexpr (std::is_trivially_copyable_v<F>)
+    if constexpr (requires { f.__ftl_omp_vlas; })
+        GOMP_task((void*)&__ftl_omp_worker_owned<F>, (void*)&f, (void*)&__ftl_omp_worker_construct<F>,
+                  __ftl_omp_task_bytes(sizeof(F),f.__ftl_omp_vlas), alignof(F), deferred, flags, deps, priority, event);
+    else if constexpr (std::is_trivially_copyable_v<F>)
         GOMP_task((void*)&__ftl_omp_worker<F>, (void*)&f, nullptr, sizeof(F), alignof(F),
                   deferred, flags, deps, priority, event);
     else
@@ -69,11 +131,16 @@ template<class F> static void __ftl_omp_worker_taskloop(void* p) {
 template<class F> static void __ftl_omp_worker_construct_loop(void* dst, void* src) {
     using D = __ftl_omp_taskloop_data<F>;
     new(dst) D{0, 0, *static_cast<F*>(src)};
+    if constexpr (requires(F& f) { f.__ftl_omp_vlas; })
+        __ftl_omp_task_arrays(&static_cast<D*>(dst)->body,(char*)dst+sizeof(D),static_cast<F*>(src)->__ftl_omp_vlas);
 }
 template<class F> static void __ftl_omp_run_taskloop(unsigned flags, unsigned long chunk, int priority,
                                                     unsigned long long n, const F& f) {
     using D = __ftl_omp_taskloop_data<F>;
-    if constexpr (std::is_trivially_copyable_v<F>) {
+    if constexpr (requires { f.__ftl_omp_vlas; })
+        GOMP_taskloop_ull((void*)&__ftl_omp_worker_taskloop<F>, (void*)&f, (void*)&__ftl_omp_worker_construct_loop<F>,
+                          __ftl_omp_task_bytes(sizeof(D),f.__ftl_omp_vlas), alignof(D), flags, chunk, priority, 0, n, 1);
+    else if constexpr (std::is_trivially_copyable_v<F>) {
         D data{0, 0, f};
         GOMP_taskloop_ull((void*)&__ftl_omp_worker_taskloop<F>, &data, nullptr, sizeof(D), alignof(D),
                           flags, chunk, priority, 0, n, 1);
@@ -142,8 +209,16 @@ static void omp_task_split(Vec<Token>& tokens, usize first, u32 begin, u32 end) 
                 route(task);
                 if (c == "collapse") collapse = a;
                 if (c == "default") route(team);
-                if (c == "shared" || c == "firstprivate" || c == "lastprivate" || c == "reduction" || c == "linear") {
+                if (c == "shared" || c == "firstprivate" || c == "lastprivate" || c == "reduction"
+                    || c == "linear" || c == "induction") {
                     usize v = a + (c == "reduction" ? 4 : 2);
+                    if (c == "induction") {
+                        int depth = 0;
+                        for (; v < k; ++v) {
+                            if (!depth && at(v) == Tok::Colon) { ++v; break; }
+                            depth += nesting(at(v));
+                        }
+                    }
                     for (; v + 1 < k; v += 2) {
                         if (at(v) == Tok::Ident) share(tokens[v]);
                         if (at(v + 1) != Tok::Comma) break;
@@ -212,7 +287,7 @@ static void omp_task_check(const Emit& emit, const Item& v) {
 template<class Emit, class Body, class Skip>
 static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 end, SrcLoc loc,
                                Vec<Token>& out, const Emit& emit, const Body& body, const String& leave, const Skip& skip,
-                               OmpTaskReduction<Emit>& ops) {
+                               OmpTaskReduction<Emit>& ops, const Vec<OmpInductionDecl>& induction_decls) {
     auto kind = [&]() { return i < in.size() ? in[i].kind : Tok::Eof; };
     auto name = [&]() -> StringView {
         if (kind() == Tok::Ident) return interner().name(in[i].sym);
@@ -249,6 +324,7 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
     if (simd) ++i;
     OmpLoopPlan<const Emit> plan{in, out, i, loc, begin, end, emit};
     OmpSimdClauses<const Emit> lanes{plan};
+    OmpInductions<const Emit> induction{plan,&induction_decls};
     OmpAllocatePlan<const Emit> allocation{in,out,i,loc,end,emit};
 
     // GOMP_TASK_FLAG_* from GCC's gomp-constants.h. The taskloop uses a
@@ -272,6 +348,7 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
         String step;
         OmpRedItem red;
         bool registers() const { return clause == "task_reduction" || clause == "reduction"; }
+        bool per_point() const { return !step.empty() || clause == "induction"; }
     };
     usize registrations = 0, reductions = 0;
     Vec<Item> items;
@@ -429,6 +506,13 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
             lanes.hint(c == "aligned");
         } else if (simd && c == "order") {
             lanes.order();
+        } else if (loop && c == "induction") {
+            for (Token var : induction.clause()) {
+                if (any_of(items,[&](const Item& x) { return x.var.sym == var.sym; }))
+                    fatal(var.loc(), "conflicting OpenMP taskloop induction clauses");
+                add_item(var,c,"",true);
+            }
+            plan.lastprivate = true;
         } else if (simd && c == "linear") {
             take(Tok::LParen);
             Tokens vars;
@@ -487,6 +571,9 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
         return true;
     }
     if (loop) plan.declare();
+    if (plan.prefix && !chunk.empty())
+        fatal(loc,"OpenMP grainsize and num_tasks require rectangular taskloop bounds");
+    induction.declare_steps(false);
     if (simd) {
         auto find_item = [&](u32 sym) -> Item* {
             for (auto& v : items) if (v.var.sym == sym) return &v;
@@ -555,7 +642,8 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
             out.push_back(v.var);
             emit(c_lang ? ";" : ");");
         }
-        if (!v.step.empty()) lanes.snapshot(v.type, v.outside);
+        if (v.clause == "induction") induction.snapshot(v);
+        else if (!v.step.empty()) lanes.snapshot(v.type, v.outside);
     }
     // libgomp stores one aligned chunk per thread. Its descriptor has a
     // seven-word header followed by sorted address / offset / owner triples.
@@ -634,6 +722,7 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
     if (proxy && impex<0) emit(", __ftl_impex");
     allocation.capture();
     if (loop) plan.capture();
+    induction.capture();
     for (const auto& v : items) {
         if (!c_lang && v.clause=="firstprivate" && allocation.find(v.var.sym))
             emit(", "+v.type+"_alloc");
@@ -644,7 +733,7 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
         if (v.last || !v.op.empty()) emit(", " + v.outside);
         if (!v.op.empty()) emit(","+v.red.count());
         if (v.red.section) emit(","+v.red.lo());
-        if (!v.step.empty()) emit(", " + v.outside + "_base");
+        if (v.per_point()) emit(", " + v.outside + "_base");
     }
     emit(c_lang ? "] {" : loop ? "](__ftl_omp_u64 __ftl_b, __ftl_omp_u64 __ftl_e) mutable {" : "]() mutable {");
     if (flags & Detach) {
@@ -688,10 +777,13 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
     }
     usize before = out.size();
     if (loop) plan.open_range(true);
-    bool copy_linear = false;
-    for (const auto& v : items) if (!v.step.empty()) {
-        lanes.initialize(v.var, v.type, v.outside, v.step);
-        copy_linear |= v.last;
+    // A dependent dimension's bounds live inside its current outer row.
+    // Publish its exit value there, even if the body ends with continue.
+    bool copy_point = plan.prefix && plan.lastprivate;
+    for (const auto& v : items) if (v.per_point()) {
+        if (v.clause == "induction") induction.initialize(v);
+        else lanes.initialize(v.var, v.type, v.outside, v.step);
+        copy_point |= v.last;
     }
     if (loop) plan.open_points();
     if (simd && lanes.enabled()) {
@@ -700,7 +792,7 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
         for (const auto& v : items) if (ops.local(v,simd)) lanes.mark(marks, v.var);
         lanes.attach(before, marks);
     }
-    if (copy_linear) emit("do {");
+    if (copy_point) emit("do {");
     body(i, loop, lanes.concurrent);
     if (proxy && (impex&2)) {
         // Publish completion to successors only after the exporting
@@ -708,11 +800,14 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
         if (impex<0) emit("if (__ftl_impex&2)");
         emit("GOMP_taskwait();");
     }
-    if (copy_linear) {
+    if (copy_point) {
         emit("} while (0); if (__ftl_i == __ftl_n-1");
         plan.transform_last();
         emit(") {");
-        for (const auto& v : items) if (v.last && !v.step.empty()) {
+        if (plan.prefix) for (const auto& v : items) if (v.last && plan.index(v.var.sym))
+            emit("*" + v.outside + " = " + plan.after_index(v.var.sym) + ";");
+        for (const auto& v : items) if (v.last && v.per_point()) {
+            if (v.clause == "induction") { induction.publish(v); continue; }
             emit("*" + v.outside + " = ");
             out.push_back(v.var);
             emit(";");
@@ -734,9 +829,9 @@ static bool omp_task_directive(const Vec<Token>& in, usize& i, u32 begin, u32 en
     }
     if (plan.lastprivate) {
         emit("if (__ftl_e == __ftl_n) {");
-        for (const auto& v : items) if (v.last && v.step.empty()) {
+        for (const auto& v : items) if (v.last && !v.per_point()) {
             if (plan.index(v.var.sym)) {
-                if (plan.prefix) fatal(loc, "unsupported nonrectangular OpenMP taskloop lastprivate index");
+                if (plan.prefix) continue;
                 emit("*" + v.outside + " = " + plan.after_index(v.var.sym) + ";");
             } else {
                 if (c_lang) omp_c_marker(out, loc, "__ftl.omp.c.copy");

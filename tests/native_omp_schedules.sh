@@ -37,10 +37,13 @@ int check(int n, int team, int chunk, bool fixed_runtime) {
         for (int i=0; i<n; ++i) __atomic_fetch_add(&count[i],2,0);
         #pragma omp for schedule(nonmonotonic:guided)
         for (int i=0; i<n; ++i) __atomic_fetch_add(&count[i],4,0);
+        #pragma omp for schedule(nonmonotonic:static,3)
+        for (int i=0; i<n; ++i)
+            if (omp_get_thread_num() == i/3%team) __atomic_fetch_add(&count[i],8,0);
     }
     for (int i=0; i<n; i++) {
         if (fixed[i]!=1+i/(chunk+1)%team) return 2;
-        if (count[i]!=7 || automatic[i]!=team || guided[i]!=(i%3?team:0)) return 3;
+        if (count[i]!=15 || automatic[i]!=team || guided[i]!=(i%3?team:0)) return 3;
         if (dynamic[i]<1 || dynamic[i]>team || dynamic[i]!=dynamic[(i/chunk)*chunk]) return 4;
         if (runtime[i]<1 || runtime[i]>team || (fixed_runtime && runtime[i]!=1+i/3%team)) return 5;
     }
@@ -88,7 +91,7 @@ EOF
 ./wide
 for clause in 'schedule(auto,1)' 'schedule(runtime,3)' 'schedule(unknown)' \
     'schedule(static,2) schedule(dynamic)' 'schedule(dynamic,0)' 'schedule(guided,-1)' \
-    'schedule(monotonic,nonmonotonic:guided)' 'schedule(nonmonotonic:static)' \
+    'schedule(monotonic,nonmonotonic:guided)' 'ordered schedule(nonmonotonic:static)' \
     'ordered schedule(nonmonotonic:dynamic)' 'schedule(static,1.5)'; do
     printf 'int main(){\n#pragma omp parallel for %s\nfor(int i=0;i<4;i++){}\n}\n' "$clause" >bad.cpp
     if "$c" --native-link -std=c++23 -fopenmp -c bad.cpp -o bad.o 2>err; then

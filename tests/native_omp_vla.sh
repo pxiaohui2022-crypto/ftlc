@@ -120,7 +120,7 @@ for o in -O0 -O3; do
 done
 cat >bad.c <<'EOF'
 void bad(int n,int *p) {
-    int a[n];
+    volatile int a[n];
     #pragma omp task firstprivate(a)
     { p[0]=a[0]; }
 }

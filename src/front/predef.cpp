@@ -150,6 +150,8 @@ u32 decode_utf8(const char*& p, const char* end) {
     return v;
 }
 
+#include "front/execution_encoding.cpp"
+
 namespace {
 
 static const char gnu_type_macros[] = R"(__CHAR16_TYPE__ short unsigned int

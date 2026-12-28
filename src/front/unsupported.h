@@ -25,7 +25,6 @@ inline constexpr UnsupportedFeature decimal{"C23 decimal floating point (_Decima
     sha512{"SHA512, SM3 and SM4 intrinsics", true}, cmpccxadd{"CMPCCXADD intrinsics", true},
     usermsr{"the user-MSR intrinsics (_urdmsr/_uwrmsr)", true}, hreset{"the HRESET intrinsic", false},
     modules{"C++ modules other than `import std;`", true},
-    named_escapes{"named universal character escapes (\\N{...})", true},
     intel_syntax{"`.intel_syntax` in inline assembly", false},
     named_locales{"named locales", true},
     builtin_setjmp{"GCC's internal nonlocal-goto builtins `__builtin_setjmp`/`__builtin_longjmp`", true,

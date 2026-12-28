@@ -626,7 +626,7 @@ template <class _Fp, class _Vp, class... _Vs> decltype(auto) __ftl_visitn(_Fp&& 
     }, static_cast<_Vs&&>(vs)...);
   }, static_cast<_Vp&&>(v));
 }
-//@section typeinfo typeindex any functional cxxabi.h
+//@section typeinfo typeindex any functional cxxabi.h meta
 class type_info {
  public:
   const char* __n;
@@ -639,6 +639,7 @@ class type_info {
   }
   unsigned long hash_code() const { return (unsigned long)(void*)this; }
 };
+//@section typeinfo typeindex any functional cxxabi.h
 class type_index {
  public:
   const type_info* __t;

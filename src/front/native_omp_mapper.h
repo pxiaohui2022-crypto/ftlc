@@ -28,9 +28,9 @@
         type.pop_back();
         ++i;
         mode=Region;
-        Vec<Token> unused;
+        OmpDirectiveNames names{in,i,0};
         while (at(i)!=Tok::Ident || in[i].sym!=end) {
-            if (!word(i,"map") || !clause(false,unused)) fatal(loc,"expected OpenMP mapper map clause");
+            if (!word(i,"map") || !clause(names)) fatal(loc,"expected OpenMP mapper map clause");
             if (at(i)==Tok::Comma) {
                 ++i;
                 if (!word(i,"map")) fatal(loc,"expected OpenMP mapper map clause");

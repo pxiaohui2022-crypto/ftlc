@@ -45,24 +45,28 @@ template<class Emit> struct OmpInteropPlan {
         if (!t.mask) fatal(loc,"OpenMP interop init requires target or targetsync");
         return t;
     }
+    // Shared by interop init and declare variant append_args.
+    unsigned runtime_id(const Vec<Token>& id) const {
+        String runtime;
+        for (const auto& tok : id) {
+            if (tok.kind!=Tok::StrLit) fatal(loc,"expected OpenMP interop runtime string");
+            runtime+=lx.strings[tok.str];
+        }
+        unsigned next=1;
+        for (StringView key:{"cuda","cuda_driver","opencl","sycl","hip","level_zero","hsa"}) {
+            if (runtime==key) return next;
+            ++next;
+        }
+        warning(Warn::Cpp,loc,"unknown OpenMP foreign runtime '{}'",runtime);
+        return 129;
+    }
     // GOMP_5.1.3 encodes each runtime as 0x80, ID, 0x80, attributes,
     // NUL. End the list with another NUL. Unknown runtimes use ID 0x81.
     void preference(const OmpInteropType& t, String name) {
         Vec<String> ids;
         for (auto& id : t.preferences) {
             if (id[0].kind==Tok::StrLit) {
-                String runtime;
-                for (const auto& tok : id) {
-                    if (tok.kind!=Tok::StrLit) fatal(loc,"expected OpenMP interop runtime string");
-                    runtime+=lx.strings[tok.str];
-                }
-                unsigned code=129, next=1;
-                for (StringView key:{"cuda","cuda_driver","opencl","sycl","hip","level_zero","hsa"}) {
-                    if (runtime==key) { code=next; break; }
-                    ++next;
-                }
-                if (code==129) warning(Warn::Cpp,loc,"unknown OpenMP foreign runtime '{}'",runtime);
-                ids.push_back(std::to_string(code));
+                ids.push_back(std::to_string(runtime_id(id)));
             } else {
                 String key=name+"_"+std::to_string(ids.size());
                 emit("enum {"+key+"=(");

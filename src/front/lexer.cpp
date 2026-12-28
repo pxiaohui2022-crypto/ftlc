@@ -184,10 +184,25 @@ static void finish_tokens(Vec<Token>& toks, LexResult& out, usize base, bool che
                     String merged;
                     merged.reserve(n);
                     merged += out.strings[l->str];
+                    if (!out.numeric_escapes.empty()) {
+                        auto it = out.numeric_escapes.find(l->str);
+                        if (it != out.numeric_escapes.end()) {
+                            auto positions = it->second;
+                            out.numeric_escapes[u32(out.strings.size())] = std::move(positions);
+                        }
+                    }
                     l->str = merged_str = u32(out.strings.size());
                     out.strings.push_back(std::move(merged));
                 }
                 bool wide = l->suffix & SufWide, wide_x = x.suffix & SufWide;
+                if (!out.numeric_escapes.empty() && !wide && !wide_x) {
+                    auto it = out.numeric_escapes.find(x.str);
+                    if (it != out.numeric_escapes.end()) {
+                        auto positions = it->second;
+                        auto& offsets = out.numeric_escapes[merged_str];
+                        for (u32 k : positions) offsets.push_back(k + u32(out.strings[merged_str].size()));
+                    }
+                }
                 if (wide_x && !wide) out.strings[merged_str] = widen_narrow_literal(out.strings[merged_str]);
                 if (wide && !wide_x && x.spelling) {
                     String sp = String(l->suffix & SufChar16 ? "u" : l->suffix & SufChar32 ? "U" : "L")
@@ -475,6 +490,8 @@ static bool lex_chunked(
         used.push_back(u32(i));
         *needs |= c.needs;
         c.tok_at = ntok, c.str_at = nstr, c.line_base = line;
+        for (auto& [id, offsets] : c.lr.numeric_escapes)
+            out.numeric_escapes[u32(nstr) + id] = std::move(offsets);
         ntok += c.toks.size();
         nstr += c.lr.strings.size();
         take_names(c);
@@ -559,6 +576,8 @@ static bool lex_chunked(
             *needs |= c.needs;
             take_names(c);
             u32 ds = u32(out.strings.size());
+            for (auto& [id, offsets] : c.lr.numeric_escapes)
+                out.numeric_escapes[ds + id] = std::move(offsets);
             for (const Token& t : c.toks) raw.push_back(placed(c, t, line - 1, ds));
             for (String& x : c.lr.strings) out.strings.push_back(std::move(x));
             if (c.cx.stopped == ~usize{0}) return true;

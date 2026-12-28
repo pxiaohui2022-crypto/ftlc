@@ -43,7 +43,29 @@ if ((word("declare") && marker(i+1, variant_id)) ||
                 out.insert(out.end(),in.begin()+span.first,in.begin()+span.second);
                 emit(")");
             }
-        } else if (!region && (word("adjust_args") || word("append_args"))) {
+        } else if (!region && word("append_args")) {
+            out.push_back(in[i++]);
+            take(Tok::LParen);
+            emit("(");
+            OmpInteropPlan<decltype(emit)> plan{lx,in,out,i,loc,end,emit};
+            for (;;) {
+                if (!accept("interop")) fatal(loc,"expected an OpenMP append_args interop operation");
+                take(Tok::LParen);
+                auto t=plan.modifiers();
+                take(Tok::RParen);
+                emit("("+std::to_string(t.mask));
+                for (const auto& id:t.preferences) {
+                    emit(",");
+                    if (id[0].kind==Tok::StrLit) emit(std::to_string(plan.runtime_id(id)));
+                    else copy(id);
+                }
+                emit(")");
+                if (kind()!=Tok::Comma) break;
+                ++i;
+            }
+            take(Tok::RParen);
+            emit(")");
+        } else if (!region && word("adjust_args")) {
             out.push_back(in[i++]);
             keep_args();
         } else fatal(loc,"invalid OpenMP declare variant clause");
@@ -55,8 +77,9 @@ if ((word("declare") && marker(i+1, variant_id)) ||
     return;
 }
 if (accept("dispatch")) {
-    Vec<Token> device, novariants, nocontext, ptrs;
+    Vec<Token> device, novariants, nocontext, ptrs, addresses, interop;
     OmpDependPlan<decltype(emit)> deps{in,out,i,loc,end,emit};
+    OmpTargetPlan<decltype(emit)> ranges{in,out,i,loc,end,emit};
     bool no_wait = false;
     while (!marker(i,end)) {
         if (novariants.empty() && accept("novariants")) novariants = expression();
@@ -64,13 +87,32 @@ if (accept("dispatch")) {
         else if (device.empty() && accept("device")) device = expression();
         else if (!no_wait && accept("nowait")) no_wait = true;
         else if (accept("depend")) deps.parse(true);
-        else if (accept("is_device_ptr")) {
+        else if (accept("has_device_addr")) {
+            take(Tok::LParen);
+            usize first=ranges.maps.size();
+            ranges.items(0,ranges.maps);
+            for (usize j=first;j<ranges.maps.size();++j) {
+                auto& m=ranges.maps[j];
+                if (m.dims.empty() && m.object.size()==1 && m.object[0].kind==Tok::Ident) {
+                    Token id=m.object[0];
+                    auto same=[&](const auto& t) { return t.sym==id.sym; };
+                    if (any_of(ptrs,same) || any_of(addresses,same))
+                        fatal(id.loc(),"duplicate OpenMP dispatch device item");
+                    addresses.push_back(id);
+                }
+            }
+        } else if (word("is_device_ptr") || word("interop")) {
+            bool handle=word("interop");
+            auto& list=handle ? interop : ptrs;
+            ++i;
+            if (handle && !list.empty()) fatal(loc,"duplicate OpenMP dispatch interop clause");
             take(Tok::LParen);
             for (;;) {
                 Token id = take(Tok::Ident);
-                if (any_of(ptrs,[&](const auto& t) { return t.sym == id.sym; }))
-                    fatal(id.loc(), "duplicate OpenMP dispatch device pointer");
-                ptrs.push_back(id);
+                auto same=[&](const auto& t) { return t.sym==id.sym; };
+                if (!handle && (any_of(ptrs,same) || any_of(addresses,same)))
+                    fatal(id.loc(), "duplicate OpenMP dispatch device item");
+                list.push_back(id);
                 if (kind() != Tok::Comma) break;
                 ++i;
             }
@@ -84,23 +126,50 @@ if (accept("dispatch")) {
         || word("if") || word("while") || word("for"))
         fatal(loc,"expected a call or assignment of a call in OpenMP dispatch");
     emit("{");
-    // A depend property still present at dispatch has taskwait semantics.
-    // nowait alone has no effect (OpenMP 5.2, section 7.6).
+    // Freeze address and extent once in the encountering context. This
+    // also covers members and elements of a larger listed array.
+    if (!ranges.maps.empty()) {
+        String n=std::to_string(ranges.maps.size());
+        emit("void* __ftl_map["+n+"]; unsigned long __ftl_sizes["+n+"];");
+        for (usize j=0;j<ranges.maps.size();++j)
+            ranges.mapping(ranges.maps[j],std::to_string(j),false,true);
+    }
+    // Follow GNU's initial-device lowering. A remaining dependency is
+    // a taskwait, optionally deferred. Interop arguments are initialized
+    // before the call and destroyed when it returns.
     if (!deps.empty()) {
         deps.prepare();
-        emit("GOMP_taskwait_depend(__ftl_deps);");
+        emit(no_wait ? "GOMP_taskwait_depend_nowait(__ftl_deps);" : "GOMP_taskwait_depend(__ftl_deps);");
         deps.finish();
     }
-    if (!device.empty()) {
-        emit(c ? "int __ftl_old_device=omp_get_default_device(); omp_set_default_device(("
-               : "__ftl_omp_dispatch_device __ftl_dispatch_guard((");
-        copy(device);
-        emit("));");
+    bool set_device=!device.empty() || !interop.empty();
+    if (set_device) {
+        emit("int __ftl_dispatch_num=");
+        if (device.empty()) {
+            if (interop.size()!=1) fatal(loc,"multiple OpenMP dispatch interop handles require a device clause");
+            emit("(int)omp_get_interop_int(");
+            out.push_back(interop.front());
+            emit(",omp_ipr_device_num,0);");
+        } else {
+            emit("(");
+            copy(device);
+            emit(");");
+        }
+        emit(c ? "int __ftl_old_device=omp_get_default_device(); omp_set_default_device(__ftl_dispatch_num);"
+               : "__ftl_omp_dispatch_device __ftl_dispatch_guard(__ftl_dispatch_num);");
     }
     auto dispatch = [&](StringView mode) {
         annotation(mode);
         emit("(");
         copy(ptrs);
+        emit(")(");
+        copy(addresses);
+        emit(")(");
+        if (!ranges.maps.empty()) emit("__ftl_map __ftl_sizes");
+        emit(")(");
+        copy(interop);
+        emit(")(");
+        if (set_device) emit("__ftl_dispatch_num");
         emit(")");
         out.insert(out.end(), in.begin()+i, in.begin()+after);
     };
@@ -116,7 +185,7 @@ if (accept("dispatch")) {
     emit("{");
     dispatch("__ftl.omp.dispatch.select");
     emit("}");
-    if (c && !device.empty()) emit("omp_set_default_device(__ftl_old_device);");
+    if (c && set_device) emit("omp_set_default_device(__ftl_old_device);");
     emit("}");
     i = after;
     return;

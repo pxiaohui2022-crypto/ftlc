@@ -16,12 +16,13 @@ template<class T> static auto __ftl_omp_end(T& r) {
     else if constexpr (requires { r.begin(); r.end(); }) return r.end();
     else return end(r);
 }
-template<class T, class U>
-static __ftl_omp_u64 __ftl_omp_distance(const T& low, const U& high) {
+template<bool local_pointer = false, class T, class U>
+static __ftl_omp_u64 __ftl_omp_distance(const T& low, const U& high, __ftl_omp_u64 elements = 0) {
     if constexpr (std::is_integral_v<T> && std::is_integral_v<U>) {
         using C = decltype(low + high);
         return (__ftl_omp_u64)(C)high - (__ftl_omp_u64)(C)low;
-    } else return (__ftl_omp_u64)(high - low);
+    } else if constexpr (local_pointer && std::is_pointer_v<T>) return elements;
+    else return (__ftl_omp_u64)(high - low);
 }
 )");
     for (String prefix : {String("GOMP_loop_ull_"), String("GOMP_loop_ull_ordered_")}) {
@@ -53,7 +54,7 @@ template<class Emit> struct OmpLoopPlan {
         Token var;
         String type, lo, hi, step, count;
         Vec<Token> decl, lower, upper, stride, range;
-        bool down = false, closed = false, unequal = false, subtract = false;
+        bool down = false, closed = false, unequal = false, subtract = false, empty_only = false;
         u32 parent = 0;
         i64 low_slope = 0, high_slope = 0;
     };
@@ -120,23 +121,26 @@ template<class Emit> struct OmpLoopPlan {
         }
         if (first == var && last == var+1) { slope = 1; return true; }
         int depth = 0;
-        usize sum = last, product = last;
+        usize sum = last, end_of_term = last, product = last;
         for (usize k = first; k < last; ++k) {
             Tok t = expr[k].kind;
             depth += nesting(t);
             if (depth) continue;
             if (t == Tok::Plus || t == Tok::Minus) {
-                if (k == first || expr[k-1].kind == Tok::Star) continue;
-                sum = k;
+                if (k == first || expr[k-1].kind == Tok::Star || expr[k-1].kind == Tok::Plus
+                    || expr[k-1].kind == Tok::Minus) continue;
+                if (k < var) sum = k;
+                else if (end_of_term == last) end_of_term = k;
             } else if (t == Tok::Star) product = k;
             else if (t == Tok::Slash || t == Tok::Percent || t == Tok::Amp || t == Tok::Pipe
                      || t == Tok::Caret || t == Tok::Shl || t == Tok::Shr || t == Tok::Question) return false;
         }
-        if (sum != last) {
+        if (sum != last || end_of_term != last) {
             if (!offset) return false;
-            if (var < sum) return affine(expr, first, sum, var, slope, false);
-            if (!affine(expr, sum+1, last, var, slope, false)) return false;
-            if (expr[sum].kind == Tok::Minus && slope != INT64_MIN) slope = -slope;
+            // Additional invariant terms before or after the index do not
+            // alter its coefficient. Keep the expression itself in source order.
+            if (!affine(expr, sum == last ? first : sum+1, end_of_term, var, slope, false)) return false;
+            if (sum != last && expr[sum].kind == Tok::Minus && slope != INT64_MIN) slope = -slope;
             return true;
         }
         if (product != last) {
@@ -175,7 +179,21 @@ template<class Emit> struct OmpLoopPlan {
         if (tokens.empty()) fatal(loc, "expected an OpenMP loop expression");
         int depth = 0;
         bool cast = false, dependent = false;
+        // A direct construction of the declared iterator type can contain
+        // template delimiters. They are not chained relational operators.
+        usize constructor = 0;
+        if (condition && lex_options.cxx && dim && !dim->decl.empty() && dim->decl.size() < tokens.size()
+            && tokens[dim->decl.size()].kind == Tok::LParen) {
+            constructor = dim->decl.size();
+            for (usize j = 0; j < constructor; ++j) {
+                const Token& a = dim->decl[j];
+                const Token& b = tokens[j];
+                if (a.kind != b.kind || (a.kind == Tok::Ident && a.sym != b.sym)
+                    || (a.kind == Tok::IntLit && a.ival != b.ival)) constructor = 0;
+            }
+        }
         for (usize k = 0; k < tokens.size(); ++k) {
+            if (k < constructor) continue;
             const Token& t = tokens[k];
             Tok op = t.kind;
             if (is_assign_or_incdec(op) || op == Tok::KwReturn || op == Tok::KwGoto
@@ -197,7 +215,7 @@ template<class Emit> struct OmpLoopPlan {
                     && tokens[k-1].sym == S_static_cast) cast = true;
                 else if (op == Tok::Gt && cast) cast = false;
                 else if (op == Tok::AmpAmp || op == Tok::PipePipe || op == Tok::EqEq || op == Tok::Ne
-                         || op == Tok::Question || op == Tok::Amp || op == Tok::Pipe || op == Tok::Caret
+                         || op == Tok::Question || (op == Tok::Amp && k != 0) || op == Tok::Pipe || op == Tok::Caret
                          || op == Tok::Le || op == Tok::Ge || op == Tok::Lt || op == Tok::Gt)
                     fatal(loc, "expected canonical OpenMP loop condition");
             }
@@ -205,13 +223,15 @@ template<class Emit> struct OmpLoopPlan {
         }
         if (cast || depth) fatal(loc, "unbalanced OpenMP loop expression");
     }
-    bool clause() {
+    bool clause(const OmpDirectiveNames* names=nullptr) {
+        using DN=OmpDirectiveNames;
         if (word("ordered")) {
             if (ordered) fatal(loc, "repeated OpenMP ordered clause");
             ordered = true;
             ++i;
             if (kind() == Tok::LParen) {
                 ++i;
+                if (names) names->read(DN::For);
                 ordered_arg = read(Tok::RParen);
                 unwrap(ordered_arg);
                 if (ordered_arg.empty()) fatal(loc, "missing OpenMP ordered depth");
@@ -222,6 +242,7 @@ template<class Emit> struct OmpLoopPlan {
             if (collapse) fatal(loc, "repeated OpenMP collapse clause");
             ++i;
             take(Tok::LParen);
+            if (names) names->read(DN::Distribute|DN::For|DN::Loop|DN::Simd);
             auto n = read(Tok::RParen);
             collapse = literal_count(n);
             return true;
@@ -231,6 +252,9 @@ template<class Emit> struct OmpLoopPlan {
         scheduled = true;
         ++i;
         take(Tok::LParen);
+        // simd is also a pre-existing schedule modifier, even without an
+        // explicit simd constituent on the combined directive.
+        if (names && !word("simd")) names->read(DN::For);
         bool simd = false, monotonic = false;
         while (word("monotonic") || word("nonmonotonic") || word("simd")) {
             if (word("simd") && !simd) simd = true;
@@ -346,8 +370,11 @@ template<class Emit> struct OmpLoopPlan {
         if (d.stride.empty() || (d.stride.size() == (negative ? 2u : 1u) && d.stride.back().kind == Tok::IntLit)) {
             i64 magnitude = d.stride.empty() ? 1 : d.stride.back().ival;
             if (d.unequal) d.down = d.subtract != negative;
-            if (!magnitude || (d.unequal && magnitude != 1) || (d.subtract != negative) != d.down)
+            if (!magnitude || (d.unequal && magnitude != 1))
                 fatal(loc, "expected a positive OpenMP step in the direction of the condition");
+            // A statically empty dimension has no increment to execute.
+            // Require the original comparison to prove that case below.
+            d.empty_only = (d.subtract != negative) != d.down;
             if (d.unequal) d.stride.clear();
         }
         check_affine_step(d);
@@ -355,6 +382,19 @@ template<class Emit> struct OmpLoopPlan {
         dims.push_back(std::move(d));
     }
 
+    static String distance(const String& low, const String& high) {
+        // Subtract pointers in their enclosing scope, before losing the
+        // runtime element size of a pointer to a variably sized array.
+        String ptr = "(__ftl_omp_u64)(" + high + " - " + low + ")";
+        if (lex_options.cxx)
+            return "__ftl_omp_distance<true>(" + low + "," + high + ",std::is_pointer_v<decltype("
+                + low + ")> ? " + ptr + " : 0)";
+        // For integers, convert both bounds to the comparison type before
+        // unsigned subtraction so that a signed difference cannot overflow.
+        String convert = "(__ftl_omp_u64)(__typeof__(1 ? " + low + " : " + high + "))";
+        return "__builtin_choose_expr(__builtin_classify_type(" + low + ")==5," + ptr
+            + ", (" + convert + high + " - " + convert + low + "))";
+    }
     void emit_dimension(const Dimension& d) {
         if (!d.range.empty()) return emit_range(d);
         bool deduce = any_of(d.decl, [](const Token& t) { return t.kind == Tok::KwAuto; });
@@ -383,7 +423,7 @@ template<class Emit> struct OmpLoopPlan {
         emit(");");
         if (deduce) emit("using " + d.type + " = std::remove_cv_t<decltype(" + d.lo + ")>;");
         if (c) {
-            emit(omp_c_integral(d.lo, !d.parent));
+            emit(omp_c_integral(d.lo, true));
             emit("_Static_assert(!__builtin_types_compatible_p(" + d.type + ", _Bool), \"invalid OpenMP loop index\");");
         }
         else emit("static_assert((std::is_integral_v<" + d.type + "> && sizeof(" + d.type
@@ -393,7 +433,7 @@ template<class Emit> struct OmpLoopPlan {
         copy(d.upper);
         emit(");");
         if (c) {
-            emit(omp_c_integral(d.hi, !d.parent));
+            emit(omp_c_integral(d.hi, true));
             emit("_Static_assert(__builtin_classify_type(" + d.lo + ") == __builtin_classify_type(" + d.hi
                  + "), \"inconsistent OpenMP loop bound\");");
         }
@@ -401,44 +441,50 @@ template<class Emit> struct OmpLoopPlan {
              + ")> || std::is_enum_v<decltype(" + d.hi + ")>, \"expected integral OpenMP loop bound\");");
         if (d.parent) {
             for (const auto& parent : dims) if (parent.var.sym == d.parent) {
-                if (c) emit("_Static_assert(__builtin_classify_type(" + parent.lo + ") == 1 && sizeof(" + d.type
-                    + ") == sizeof(" + parent.type + ") && ((" + d.type + ")-1 < 0) == ((" + parent.type
-                    + ")-1 < 0), \"incompatible OpenMP non-rectangular loop indices\");");
-                else emit("static_assert(std::is_integral_v<" + d.type + "> && sizeof(" + d.type + ") == sizeof("
+                // Pointer differences use the element unit of the parent.
+                // Keep the integral width and sign checks distinct from that case.
+                if (c) emit("_Static_assert(__builtin_types_compatible_p(" + d.type + "," + parent.type
+                    + ") || (__builtin_classify_type(" + parent.lo + ") == 1 && __builtin_classify_type(" + d.lo
+                    + ") == 1 && sizeof(" + d.type + ") == sizeof(" + parent.type + ") && ((" + d.type
+                    + ")-1 < (" + d.type + ")0) == ((" + parent.type + ")-1 < (" + parent.type
+                    + ")0)), \"incompatible OpenMP non-rectangular loop indices\");");
+                else emit("static_assert((std::is_pointer_v<" + d.type + "> && std::is_same_v<" + d.type
+                     + "," + parent.type + ">) || (std::is_integral_v<" + d.type + "> && std::is_integral_v<"
+                     + parent.type + "> && sizeof(" + d.type + ") == sizeof("
                      + parent.type + ") && std::is_signed_v<" + d.type + "> == std::is_signed_v<" + parent.type
-                     + ">, \"incompatible OpenMP non-rectangular loop indices\");");
+                     + ">), \"incompatible OpenMP non-rectangular loop indices\");");
             }
+        }
+        if (d.empty_only) {
+            emit(c ? "_Static_assert(!(" : "static_assert(!(");
+            emit("(" + d.type + ")(");
+            copy(d.lower);
+            emit(d.down ? (d.closed ? ") >= (" : ") > (") : (d.closed ? ") <= (" : ") < ("));
+            copy(d.upper);
+            emit(")), \"expected a positive OpenMP step in the direction of the condition\");");
         }
         if (!d.stride.empty()) {
             String raw = d.step + "_raw";
-            emit((c ? "__auto_type " : "const auto ") + raw + " = (");
+            emit((c ? (d.unequal ? "enum { " : "__auto_type ") : (d.unequal ? "constexpr auto " : "const auto ")) + raw + " = (");
             copy(d.stride);
-            emit(");");
+            emit(c && d.unequal ? ") };" : ");");
             if (c) emit(omp_c_integral(raw));
             else emit("static_assert((std::is_integral_v<decltype(" + raw + ")> || std::is_enum_v<decltype(" + raw
                  + ")>) && sizeof(" + raw + ") <= 8, \"expected integral OpenMP step\");");
             if (d.unequal) {
-                if (c) fatal(loc, "C OpenMP != condition requires a literal unit increment");
-                emit("static_assert(" + raw + " == 1 || (" + raw + " < 0 && " + raw
+                emit((c ? "_Static_assert(" : "static_assert(") + raw + " == 1 || (" + raw + " < 0 && " + raw
                      + " == -1), \"OpenMP != condition requires a constant unit increment\");");
-                emit("const bool " + d.step + " = " + raw + (d.subtract ? " > 0;" : " < 0;"));
-                emit("const __ftl_omp_u64 " + d.count + " = " + d.step + " ? __ftl_omp_distance("
-                     + d.hi + "," + d.lo + ") : __ftl_omp_distance(" + d.lo + "," + d.hi + ");");
+                emit((c ? "const _Bool " : "const bool ") + d.step + " = " + raw + (d.subtract ? " > 0;" : " < 0;"));
+                emit("const __ftl_omp_u64 " + d.count + " = " + d.step + " ? " + distance(d.hi,d.lo)
+                     + " : " + distance(d.lo,d.hi) + ";");
                 return;
             }
             bool negative = d.down != d.subtract;
-            emit("if (" + raw + (negative ? " >= 0" : " <= 0") + ") __builtin_trap();");
+            if (!d.empty_only) emit("if (" + raw + (negative ? " >= 0" : " <= 0") + ") __builtin_trap();");
             emit("const __ftl_omp_u64 " + d.step + " = " + (negative ? "0ULL - " : "") + "(__ftl_omp_u64)" + raw + ";");
         }
         String low = d.down ? d.hi : d.lo, high = d.down ? d.lo : d.hi;
-        String diff = "__ftl_omp_distance(" + low + ", " + high + ")";
-        if (c) {
-            // Subtract pointers in elements. For integers, convert both
-            // bounds to the comparison type before unsigned subtraction.
-            String convert = "(__ftl_omp_u64)(__typeof__(1 ? " + low + " : " + high + "))";
-            diff = "__builtin_choose_expr(__builtin_classify_type(" + low + ")==5, (__ftl_omp_u64)("
-                + high + " - " + low + "), (" + convert + high + " - " + convert + low + "))";
-        }
+        String diff = distance(low,high);
         String valid = low + (d.closed ? " <= " : " < ") + high;
         emit("const __ftl_omp_u64 " + d.count + " = " + valid + " ? ");
         if (d.stride.empty()) emit(diff);
@@ -485,7 +531,7 @@ __ftl_omp_u64 __ftl_pos = __ftl_i - __ftl_origin;
 )");
     }
     void read_dimensions() {
-        if (nonmonotonic && (ordered || schedule == "static"))
+        if (nonmonotonic && ordered)
             fatal(loc, "incompatible nonmonotonic OpenMP schedule");
         usize n = doacross ? doacross : collapsed();
         for (usize k = 0; k < n; ++k) {

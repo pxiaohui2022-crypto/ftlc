@@ -227,7 +227,14 @@ usize Parser::materialize_lazy(usize at) {
 bool Parser::std_alias(u32 alias, bool block) {
     usize k = peek().kind == Tok::ColonColon ? 1 : 0;
     if (peek(k).kind != Tok::Ident || peek(k).sym != S_std || peek(k + 1).kind != Tok::Semi) return false;
+    if (lex_options.reflection && !in_runtime())
+        declare_namespace_alias(alias, qual_std, toks_[pos_ - 2].loc(), block);
     pos_ += k + 2;
+    bind_std_alias(alias, block);
+    return true;
+}
+
+void Parser::bind_std_alias(u32 alias, bool block) {
     if (!in_runtime()) std_prefix_state_ = 1;
     int d = 0;
     bool scoped = block || cur_ns_ != 0;
@@ -259,7 +266,6 @@ bool Parser::std_alias(u32 alias, bool block) {
         }
         t.sym = S_std;
     }
-    return true;
 }
 
 bool Parser::ranges_alias(u32 alias) {
@@ -575,7 +581,7 @@ int Parser::qual_chain_slow(usize k, usize* end, int ns) const {
         if (std_child_ns(u32(e->value)) && (is_ident(S_ranges, k) || is_ident(S_views, k))
             && peek(k + 2).kind == Tok::Ident && !lookup_in(u32(e->value), peek(k + 2).sym))
             break;
-        ns = int(e->value);
+        ns = meta_std_scope_ && e->value == meta_std_scope_ ? qual_std : int(e->value);
         k += 2;
     }
     *end = k;

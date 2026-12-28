@@ -79,6 +79,24 @@ static_assert(std::meta::operator_of(ms[2])==std::meta::op_plus);
 int main(){}
 EOF
 
+run <<'EOF'
+#include <meta>
+using namespace std::meta;
+struct Plain { int operator co_await(); };
+struct Generic { template<class T> int operator co_await(); };
+struct Value {};
+int operator co_await(Value);
+static_assert(operator_of(^^Plain::operator co_await) == op_co_await);
+static_assert(operator_of(^^Generic::operator co_await) == op_co_await);
+static_assert(operator_of(^^operator co_await) == op_co_await);
+static_assert(is_operator_function(^^Plain::operator co_await));
+static_assert(is_operator_function_template(^^Generic::operator co_await));
+static_assert(!has_identifier(^^Plain::operator co_await));
+static_assert(!has_identifier(^^Generic::operator co_await));
+static_assert(display_string_of(^^Plain::operator co_await) == "int Plain::operator co_await()");
+int main(){}
+EOF
+
 reject() {
     printf '%s\n' '#include <meta>' 'constexpr auto u = std::meta::access_context::unchecked();' "$1" >bad.cpp
     for compiler in "$c" ${REFLECTION_CXX:+"$REFLECTION_CXX"}; do

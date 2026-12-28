@@ -128,6 +128,17 @@ Program Parser::run() {
             && !(init->ty->is_float() ? const_eval_float(init, &fv) : const_eval(init, &v)))
             constexpr_failed(name, loc);
     define_decl_only_instances();
+    // An ordinary declaration can be instantiated by another object,
+    // including when a module re-exports it from the global fragment.
+    // Keep its original template arguments through late definition lookup.
+    if (parse_setup.native_cxx && cxx())
+        for (auto [f, source] : decl_only_insts_) {
+            if (f->body || f->lazy || f->link || !f->inst_of || !native_free_template(f->inst_of)
+                || prog_.native_cxx_names.contains(f)) continue;
+            Override declaration(f->lazy, source);
+            if (String symbol = native_template_scope(f, f->loc); !symbol.empty())
+                prog_.native_cxx_names.emplace(f, std::move(symbol));
+        }
     if (!contracts_.empty()) check_undefined_contracts();
     if (!res_classes_.empty()) report_resource_classes();
     if (auto s = runtime_.find("sinf"), c = runtime_.find("cosf");
@@ -370,6 +381,36 @@ Program Parser::run() {
     if constexpr (target_has_host_names)
         if (!prog_.main && global_init_ && !global_init_->body->list().empty()) prog_.roots.push_back(global_init_);
     std::erase(prog_.globals, nullptr);
+    if (parse_setup.native_module_dependency) {
+        // A hidden global-module fragment and a textual header can name
+        // the same inline object. Keep separate lookup entries, but use
+        // one lowered storage ID for addresses and initializer relocations.
+        auto hidden = [](Var* v) {
+            return parse_setup.native_module_imported(v->loc) && parse_setup.native_module_at(v->loc).empty();
+        };
+        auto shared = [&](Var* v) {
+            return v->native_inline_local && !v->tls && prog_.native_data.contains(v) && !prog_.native_data.at(v).empty();
+        };
+        UnorderedMap<StringView, Var*> storage;
+        for (Var* v : prog_.globals)
+            if (shared(v) && !hidden(v))
+                storage.try_emplace(prog_.native_data.at(v), v);
+        erase_if(prog_.globals, [&](Var* v) {
+            if (!shared(v) || !hidden(v)) return false;
+            const auto& name = prog_.native_data.at(v);
+            auto [it, first] = storage.try_emplace(name, v);
+            if (first) return false;
+            Var* owner = it->second;
+            if (!same_type(owner->ty, v->ty) || owner->is_const != v->is_const
+                || (owner->has_init && v->has_init && owner->relocs.empty() && v->relocs.empty()
+                    && owner->data != v->data))
+                fatal(v->loc, "conflicting global module definitions of '{}'", name);
+            v->alias = owner;
+            prog_.global_aliases.push_back(v);
+            prog_.native_data.erase(v);
+            return true;
+        });
+    }
     prog_.vec_layout = hook(HookId::vec_layout);
     prog_.str_layout = hook(HookId::str_layout);
     prog_.vec_grow[0] = hook(HookId::rt_vec_reserve);
@@ -400,12 +441,22 @@ Program Parser::run() {
                 || f->dispatcher || f->dispatch_of || f->declared_inline || f->constexpr_kind >= 2
                 || (f->is_static && !f->method) || (f->attrs & FnAttr::Internal))
                 continue;
-            // Local classes and closure call operators have no external ABI
-            // even when the enclosing free function is externally visible.
-            if (f->cls && f->cls->sd && (f->cls->sd->is_closure || f->cls->sd->local_class)) continue;
+            // Keep implementation-only classes local when a non-inline
+            // factory ultimately deduces a scalar result.
+            if (f->cls && f->cls->sd) {
+                if (f->cls->sd->is_closure) continue;
+                if (f->cls->sd->local_class) {
+                    if (!module_member(f)) continue;
+                    Func* owner = f->cls->sd->local_fn;
+                    if (!owner->declared_inline && owner->ty->base->is_arith()) continue;
+                }
+            }
             if (f->ns && ns_prefix(f->ns).find("(anonymous") != String::npos) continue;
             if (f->in_class) {
                 if (!module_member(f)) continue;
+                // Imported auto members still need their definitions for
+                // deduction, then become references to the owning object.
+                if (parse_setup.native_module_imported && parse_setup.native_module_imported(f->loc)) f->body = nullptr;
                 if (f->body) f->lazy = nullptr;
             }
             String n = native_cxx_name(f);
@@ -769,6 +820,11 @@ static void drop_foreign_attributes(Vec<Token>& t, usize from, usize to, bool cx
 
 static void strip_attributes(LexResult& lx, usize from, bool cxx) {
     Vec<Token>& t = lx.tokens;
+    // In a[[:index:]] the second '[' starts a splice, not an attribute.
+    auto attr_brackets = [&](usize i) {
+        return t[i].kind == Tok::LBrack && i + 1 < t.size() && t[i+1].kind == Tok::LBrack
+            && !(cxx && lex_options.reflection && i + 2 < t.size() && t[i+2].kind == Tok::Colon);
+    };
     strip_recs = &lx.attrs;
     u32 sym_ai = interner().intern("always_inline"), sym_ai2 = interner().intern("__always_inline__");
     u32 sym_nua = interner().intern("no_unique_address"), sym_nua_mark = interner().intern("__ftl_no_unique_address");
@@ -802,7 +858,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
         auto closes = [&](usize i) { return t[i].kind == Tok::RParen || t[i].kind == Tok::RBrack; };
         for (int d = 0; k > from && (d += closes(k) - opens(k)) != 0;) --k;
         auto attr_at = [&](usize i) { return t[i].kind == Tok::Ident && (t[i].sym == sym_attr || t[i].sym == sym_attr2); };
-        if ((t[k].kind == Tok::LBrack && t[k + 1].kind == Tok::LBrack) || attr_at(k - 1))
+        if (attr_brackets(k) || (k > from && attr_at(k - 1)))
             error(t[n - 1].loc(), "expected a declaration after the attribute, but found the end of the file");
         else if (k > from + 1 && t[k - 1].kind == Tok::LParen && attr_at(k - 2))
             error(t[n - 1].loc(), "expected ')' to close the attribute, but found the end of the file");
@@ -1060,8 +1116,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             usize s = i;
             for (; i < stop; ++i) {
                 Tok k = t[i].kind;
-                if (k == Tok::Ident ? t[i].sym < ns && sp[t[i].sym]
-                                    : k == Tok::LBrack && i + 1 < n && t[i + 1].kind == Tok::LBrack)
+                if (k == Tok::Ident ? t[i].sym < ns && sp[t[i].sym] : attr_brackets(i))
                     break;
             }
             if (w != s) std::memmove(&t[w], &t[s], (i - s) * sizeof(Token));
@@ -1375,7 +1430,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             ++i;
             continue;
         }
-        if (t[i].kind == Tok::LBrack && i + 1 < t.size() && t[i + 1].kind == Tok::LBrack) {
+        if (attr_brackets(i)) {
             usize j = i + 2;
             int d = 0;
             while (j + 1 < t.size() && !(d == 0 && t[j].kind == Tok::RBrack && t[j + 1].kind == Tok::RBrack)) {

@@ -44,6 +44,29 @@ extern "C" double reverse_sum(const double* a,int n) {
     for (int i=n-1;i>=0;--i) s+=a[i];
     return s;
 }
+extern "C" double descending(const double* a,const double* b,int n) {
+    double s=3;
+    #pragma omp simd reduction(+:s)
+    for (int i=n;i>0;--i) s+=a[i-1]*b[i-1];
+    return s;
+}
+extern "C" float descendingf(const float* a,int n) {
+    float s=1;
+    #pragma omp simd reduction(+:s)
+    for (int i=n;i>0;--i) s+=a[i-1];
+    return s;
+}
+extern "C" double opposed(const double* a,const double* b,int n) {
+    double s=0;
+    #pragma omp simd reduction(+:s)
+    for (int i=n;i>0;--i) s+=a[i-1]*b[n-i];
+    return s;
+}
+extern "C" double ordered_sum(const double* a,int n) {
+    double s=0;
+    for (int i=n;i>0;--i) s+=a[i-1];
+    return s;
+}
 extern "C" double walk(const double* a,int n) {
     double s=0;
     #pragma omp simd reduction(+:s)
@@ -80,6 +103,10 @@ double back(const double*,int);
 float backf(const float*,int);
 double pair_dot(const double*,const double*,int);
 double reverse_sum(const double*,int);
+double descending(const double*,const double*,int);
+float descendingf(const float*,int);
+double opposed(const double*,const double*,int);
+double ordered_sum(const double*,int);
 double walk(const double*,int);
 double scaled(const double*,int);
 double different(const double*,const double*,int);
@@ -113,16 +140,26 @@ int main() {
         if (even(a,n)!=e || odd(a,n)!=o || team(a,n)!=e) return 3;
         if (back(a,n)!=(n%2?e:o) || backf(x,n)!=(n%2?e:o)) return 4;
         if (reverse_sum(a,n)!=all || walk(a,n)!=all) return 5;
+        double prod=3, cross=0;
+        for (int i=0;i<n;++i) {
+            prod+=a[i]*b[i];
+            cross+=a[i]*b[n-1-i];
+        }
+        if (descending(a,b,n)!=prod || descendingf(x,n)!=all+1 || opposed(a,b,n)!=cross) return 8;
         if (scaled(a,(n+1)/2)!=e || pair_dot(a,b,n)!=dot || different(a,b,(n+1)/2)!=mix) return 6;
         for (int i=1;i<n;i+=2) a[i]=NAN;
         if (even(a,n)!=e || pair_dot(a,b,n)!=dot) return 7;
+        for (int i=0;i<n;++i) a[i]=i%3==0 ? 1.0 : i%3==1 ? 1E30 : -1E30;
+        double strict=0;
+        for (int i=n;i>0;--i) strict+=a[i-1];
+        if (ordered_sum(a,n)!=strict) return 9;
     }
     return munmap(pages,5*page)!=0;
 }
 EOF
 for mode in -fopenmp -fopenmp-simd; do
     "$c" --native-link "$mode" -std=c++23 -march=x86-64-v3 -ffp-contract=off -O3 -c stride.cpp -o stride.o
-    for name in even odd back backf pair_dot reverse_sum walk scaled; do
+    for name in even odd back backf pair_dot reverse_sum descending descendingf walk scaled; do
         objdump -d --disassemble="$name" stride.o >asm
         grep -Eq 'vaddp[sd].*%ymm' asm || { echo "scalar reduction in $name"; exit 1; }
     done

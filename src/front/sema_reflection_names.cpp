@@ -8,7 +8,8 @@ Expr* Parser::reflect_concept_name(int ns, usize last, SrcLoc loc) {
     if (!cd || !cd->td) return nullptr;
     // concept_named also supports speculative constraint lookup. Do not
     // reflect a declaration from an unrelated namespace on a failed lookup.
-    if (ns >= 0 && ns_effective(cd->ns) != ns_effective(u32(ns))) return nullptr;
+    if (ns >= 0 && ns_effective(cd->ns) != ns_effective(u32(ns))
+        && ns_effective(cd->td->ns) != ns_effective(u32(ns))) return nullptr;
     if (ns == qual_none && ns_rank(cd->ns) < 0) return nullptr;
     if (ns == qual_std && !cd->td->runtime) return nullptr;
     meta_concepts_.insert(cd->td);
@@ -83,6 +84,7 @@ SrcLoc Parser::meta_entity_site(MetaEntity m) {
             return m.index < list.size() ? list[m.index] : SrcLoc{};
         }
         case MetaKind::UnnamedBitField: return meta_unnamed_[m.index].loc;
+        case MetaKind::Annotation: return meta_annotation_locations_[m.index - 1];
         case MetaKind::Namespace:
             if (m.value) return meta_ns_alias_sites_[usize(m.value)];
             return m.index && m.index < nss_.size() ? nss_[m.index].loc : SrcLoc{};
@@ -119,8 +121,8 @@ Expr* Parser::meta_location(i64 id, Type* result, SrcLoc loc) {
         if (fn_ && fn_ != global_init_) function = pretty_name(fn_);
     }
     Expr* init = mk(ExprKind::InitList, result, loc);
-    init->args().push_back(str_literal(file, loc));
-    init->args().push_back(str_literal(function, loc));
+    init->args().push_back(execution_literal(file, loc));
+    init->args().push_back(execution_literal(function, loc));
     init->args().push_back(int_lit(line, uint_type, loc));
     init->args().push_back(int_lit(at.col, uint_type, loc));
     return init;
@@ -135,6 +137,15 @@ String Parser::meta_display_function(Func* f) {
             String name(interner().name(f->name));
             usize k = signature.find(name + "(");
             if (k != String::npos && !name.starts_with(prefix)) signature.insert(k, prefix);
+        }
+        if (has_op_co_await_ && !signature.empty()) {
+            u32 sym = f->cls ? f->method : f->name;
+            StringView internal = last_name(interner().name(sym));
+            StringView spelling = meta_function_name(sym);
+            if (spelling != internal) {
+                usize at = signature.find(internal);
+                if (at != String::npos) signature.replace(at, internal.size(), spelling);
+            }
         }
         if (!signature.empty()) return signature;
     }
@@ -170,7 +181,7 @@ String Parser::meta_display_template(TemplateDef* td) {
     else if (td->is_alias) s += "using ";
     else if (td->is_class) s += "struct ";
     s += td->owner ? Types::gxx_display(td->owner) + "::" : td->runtime ? "std::" : ns_prefix(td->ns);
-    s += last_name(interner().name(td->name));
+    s += meta_function_name(td->name);
     return s;
 }
 
@@ -201,7 +212,15 @@ String Parser::meta_display(i64 id, SrcLoc loc) {
     Override canonical(alias_ok_, false);
     auto prefix = [&](usize ns) {
         if (meta_sym_ && ns == usize(meta_namespace_.value)) return String("std::meta::");
-        return ns == usize(qual_std) ? String("std::") : ns_prefix(u32(ns));
+        if (ns == usize(qual_std)) return String("std::");
+        // Internal namespace keys contain unique numeric IDs. Display the
+        // enclosing scopes without exposing those implementation details.
+        String s;
+        for (; ns && ns < nss_.size(); ns = nss_[ns].parent) {
+            u32 sym = nss_[ns].sym;
+            s = (sym ? String(interner().name(sym)) : String("{anonymous}")) + "::" + s;
+        }
+        return s;
     };
     switch (m.kind) {
         case MetaKind::Type: {
@@ -233,15 +252,32 @@ String Parser::meta_display(i64 id, SrcLoc loc) {
         }
         case MetaKind::Template: return meta_display_template(m.tmpl);
         case MetaKind::Value: return meta_display_value(m);
-        case MetaKind::Object: return String(interner().name(m.variable->name));
+        case MetaKind::Object: {
+            String s(interner().name(m.variable->name));
+            u64 offset = u64(m.value);
+            for (Type* t = m.variable->ty; t->kind == TypeKind::Array && t->base->size; t = t->base) {
+                if (!offset && same_type(Types::unqual(t), Types::unqual(m.owner))) break;
+                s += "[" + std::to_string(offset / t->base->size) + "]";
+                offset %= t->base->size;
+            }
+            return s;
+        }
         case MetaKind::Member: {
             const Field& field = m.owner->sd->fields[m.index];
             return Types::gxx_display(m.owner) + "::" + String(interner().name(field.name));
         }
         case MetaKind::UnnamedBitField: return Types::gxx_display(m.owner) + "::<unnamed bit-field>";
-        case MetaKind::Base: return Types::gxx_display(m.owner->sd->bases[m.index].ty);
-        case MetaKind::Enumerator:
-            return Types::gxx_display(m.owner) + "::" + String(interner().name((*enum_scope(m.owner))[m.index].first));
+        case MetaKind::Base:
+            return Types::gxx_display(m.owner) + ": " + Types::gxx_display(m.owner->sd->bases[m.index].ty);
+        case MetaKind::Enumerator: {
+            String scope = Types::gxx_display(m.owner);
+            if (scoped_enum(m.owner)) scope += "::";
+            else {
+                usize end = scope.rfind("::");
+                scope.resize(end == String::npos ? 0 : end + 2);
+            }
+            return scope + String(interner().name((*enum_scope(m.owner))[m.index].first));
+        }
         case MetaKind::Function: return meta_display_function(m.function);
         case MetaKind::Variable:
         case MetaKind::StructuredBinding: {
@@ -255,15 +291,23 @@ String Parser::meta_display(i64 id, SrcLoc loc) {
             if (entity_query("has_identifier", m, 0, loc)->ival) {
                 Expr* name = entity_query("identifier_of", m, 0, loc);
                 s += lx_.strings[usize(name->ival)];
-            } else s += std::to_string(m.index + 1);
+            } else s = "<unnamed parameter " + std::to_string(m.index + 1);
             return s + " of " + meta_display_function(m.function) + ">";
         }
         case MetaKind::DataSpec: {
             const auto& opts = meta_member_options_[m.index];
-            String s = Types::gxx_display(m.owner);
-            if (opts.name) s += " " + String(interner().name(opts.name));
-            if (opts.width >= 0) s += " : " + std::to_string(opts.width);
-            return s;
+            String s = "(" + Types::gxx_display(m.owner) + ", ";
+            if (opts.name) s += interner().name(opts.name);
+            s += ", ";
+            if (opts.alignment) s += std::to_string(opts.alignment);
+            s += ", ";
+            if (opts.width >= 0) s += std::to_string(opts.width);
+            s += opts.no_unique ? ", true, {" : ", false, {";
+            for (usize i = 0; i < opts.annotations.size(); ++i) {
+                if (i) s += ", ";
+                s += meta_display(opts.annotations[i], loc);
+            }
+            return s + "})";
         }
         case MetaKind::Annotation: return "[[=" + meta_display(m.value, loc) + "]]";
     }

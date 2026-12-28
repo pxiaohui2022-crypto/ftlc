@@ -1,7 +1,7 @@
 // MIT License, see LICENSE
 // Copyright (c) 2026 Rysana, Inc.
 
-//@section iterator concepts ranges algorithm numeric functional ?ranges ?views
+//@section iterator concepts ranges algorithm numeric functional meta ?ranges ?views
 enum class __ranges_subrange_kind : bool { unsized, sized };
 template <bool> struct __ftl_sub_sz {};
 template <> struct __ftl_sub_sz<true> { long __sz = 0; };
@@ -167,7 +167,7 @@ template <class I> I __ftl_adv(I i, long n) {
     return i;
   }
 }
-//@section ranges ?ranges ?views
+//@section ranges meta ?ranges ?views
 #define __FTL_REL_FROM_LT(T, ...)                                                                      \
   bool operator>(const T& o) const __VA_ARGS__ { return o < *this; }                                   \
   bool operator<=(const T& o) const __VA_ARGS__ { return !(o < *this); }                               \

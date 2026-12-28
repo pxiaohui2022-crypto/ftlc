@@ -546,7 +546,7 @@ for src in life env loops abi private extended counters parallel tr tr2 nestred 
     done
 done
 for body in \
-    'int n=4; int a[n]; @ task firstprivate(a) # { ++a[0]; }' \
+    'int n=4; volatile int a[n]; @ task firstprivate(a) # { ++a[0]; }' \
     'int a=0; @ task default(none) # { ++a; }' \
     'int a=0; @ task firstprivate(a) shared(a) # { ++a; }' \
     'int a=0; @ taskwait nowait #' \

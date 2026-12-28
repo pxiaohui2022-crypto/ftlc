@@ -197,10 +197,18 @@ inline usize bracket_open(const Token* t, usize k, usize lo = 0) {
     return open_scan(t, k, lo);
 }
 
+// A macro imported by several paths has one defining header unit. Keep
+// its identity across imports so an #undef can target just that definition.
+struct HeaderMacros {
+    Vec<Pair<String, String>> definitions;   // unit, local #defines
+    Vec<Pair<String, String>> undefinitions; // unit, name
+};
+
 struct LexResult {
     Vec<Token> tokens;
     UnorderedSet<u32> omp_threadprivate_names;
     Vec<String> strings;
+    UnorderedMap<u32, Vec<u32>> numeric_escapes;
     UnorderedMap<u64, String> asm_regs;
     UnorderedMap<u64, u32> asm_labels;
     Vec<String> includes;
@@ -301,13 +309,14 @@ struct LexResult {
     void* preprocessed_arg = nullptr;
     // Named module declarations are handled after preprocessing. Header
     // units also contribute macro definitions at their import directive.
-    String (*import_header)(void*, StringView, bool, StringView, SrcLoc) = nullptr;
+    HeaderMacros (*import_header)(void*, StringView, bool, StringView, SrcLoc) = nullptr;
     void* import_header_arg = nullptr;
     bool keep_header_import = false;
     u8 module_omp = 0; // 1: SIMD, 2: full OpenMP
     Vec<u32> module_locks;
     u32 header_first_line = 0;
     UnorderedSet<u32> header_macros;
+    HeaderMacros imported_macros;
     Shared<void> final_macros;
     const Vec<const Plugin::Plugin*>* scoped_plugins = nullptr;
     Vec<Pair<u32, const Plugin::Plugin*>> support_given;
@@ -344,7 +353,11 @@ void set_first_non_keyword_sym(u32 n);
 void init_keywords();
 void put_utf8(String& out, u32 cp);
 u32 decode_utf8(const char*& p, const char* end);
+enum class ExecutionCharset : u8 { Utf8, Ibm1047, Latin2 };
+String execution_to_utf8(StringView input);
+bool encode_execution(StringView input, String& result, const Vec<u32>* numeric = nullptr);
 struct LexOptions {
+    ExecutionCharset execution = ExecutionCharset::Utf8;
     bool cxx = false;
     bool strict_std = false;
     bool optimize = false;

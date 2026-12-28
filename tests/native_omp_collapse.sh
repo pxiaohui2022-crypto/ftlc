@@ -9,6 +9,16 @@ cat > grid.cpp <<'EOF'
 #include <cstdint>
 extern "C" int omp_get_thread_num();
 extern "C" int omp_get_num_threads();
+template<class T> struct Iter {
+    T *p;
+    Iter(T* q):p(q){}
+    int operator-(Iter b)const{return p-b.p;}
+    Iter operator+(long n)const{return Iter(p+n);}
+    Iter& operator++(){++p;return *this;}
+    Iter& operator+=(long n){p+=n;return *this;}
+    bool operator<(Iter b)const{return p<b.p;}
+    T& operator*()const{return *p;}
+};
 int grid(int lo, int hi, int first, int last) {
     int a[256]{}, owners[256]{};
     int cols = last - first + 1;
@@ -79,6 +89,23 @@ int triangle(int n, int team) {
     return 0;
 }
 int main() {
+    int a[16]{};
+    #pragma omp parallel for
+    for(Iter<int> it=Iter<int>(a);it<Iter<int>(a+16);++it)*it=1;
+    for(int v:a)if(v!=1)return 5;
+    int x=-1,y=-1,last=-1,n=0;
+    #pragma omp parallel
+    #pragma omp single
+    {
+        #pragma omp taskloop collapse(2) lastprivate(x,y,last) reduction(+:n)
+        for(x=1;x<9;++x)
+            for(y=2*x + -1;y>=x;--y){
+                last=100*x+y;
+                ++n;
+                if(y==x)continue;
+            }
+    }
+    if(n!=36 || x!=9 || y!=7 || last!=808)return 6;
     for (int team=1; team<=4; ++team)
         for (int n=0; n<=10; ++n) if (triangle(n,team)) return 4;
     return grid(-8,9,-4,8) || grid(-1,0,0,0) || grid(1,1,1,4)
@@ -99,6 +126,11 @@ for inner in 'for(int j=i*i;j<3;j++){}' 'for(int j=0;j<i*i;j++){}' \
              'for(long j=0;j<i;++j){}' 'for(int j=0;j<3;j+=i){}' \
              'for(int j=0;j<3;j++){break;}' '++x;'; do
     printf 'int main(){int x=0;\n#pragma omp parallel for collapse(2)\nfor(int i=0;i<3;i++) %s\n}\n' "$inner" > bad.cpp
+    if "$cc" --native-link -fopenmp -c bad.cpp -o bad.o 2>err; then exit 1; fi
+    grep -q OpenMP err
+done
+for policy in 'grainsize(3)' 'num_tasks(2)'; do
+    printf 'void f(){\n#pragma omp taskloop collapse(2) %s\nfor(int i=0;i<5;i++)for(int j=0;j<i;j++){}\n}\n' "$policy" >bad.cpp
     if "$cc" --native-link -fopenmp -c bad.cpp -o bad.o 2>err; then exit 1; fi
     grep -q OpenMP err
 done

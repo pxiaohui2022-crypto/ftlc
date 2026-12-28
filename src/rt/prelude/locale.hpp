@@ -933,6 +933,10 @@ template <class C> struct messages : locale::facet, messages_base {
   virtual void do_close(catalog) const {}
 };
 //@section meta
+template <class R>
+concept __ftl_reflection_range = __ranges_input_range<R>
+    && is_same_v<__ranges_range_value_t<R>, __ftl_meta_info>
+    && is_same_v<remove_cvref_t<__ranges_range_reference_t<R>>, __ftl_meta_info>;
 struct __ftl_member_offset {
   ptrdiff_t bytes, bits;
   constexpr ptrdiff_t total_bits() const { return bytes * 8 + bits; }
@@ -955,8 +959,8 @@ struct source_location {
   constexpr unsigned column() const noexcept { return __col; }
 };
 //@section meta
-// Message storage belongs to the constant evaluator. Both encodings use UTF-8
-// on this target. Keep a length as the message may contain embedded NULs.
+// Message storage belongs to the constant evaluator. Keep the UTF-8 length
+// separately since the two encodings may differ and can include NULs.
 class __ftl_meta_exception : public exception {
   const char* __text;
   const char8_t* __utf8;
@@ -965,7 +969,11 @@ class __ftl_meta_exception : public exception {
   source_location __site;
  public:
   __ftl_meta_exception() = delete;
-  constexpr const char* what() const noexcept override { return __text; }
+  constexpr const char* what() const noexcept override {
+    if (!__text) __builtin_constexpr_diag(18, "", u8"std::meta::exception message could not be successfully "
+                                                 u8"transcoded from UTF-8 to ordinary literal encoding");
+    return __text;
+  }
   constexpr u8string_view u8what() const noexcept { return u8string_view(__utf8, __length); }
   constexpr source_location where() const noexcept { return __site; }
 };

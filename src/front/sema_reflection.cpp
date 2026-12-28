@@ -15,6 +15,18 @@ void Parser::declare_meta_namespace() {
     meta_sym_ = interner().intern("meta");
     meta_namespace_ = Entry{EntryKind::Namespace, 0, nullptr, i64(nss_.size()), true, 0, false, true};
     nss_.push_back({meta_sym_, 0, false, true, {}});
+    // Keep reflection_range a real concept so constraints, requires and
+    // reflection of the concept itself all share the same definition.
+    u32 sym = interner().intern("__ftl_reflection_range");
+    need_decl(sym);
+    if (auto it = concept_defs_.find(sym); it != concept_defs_.end()) {
+        declare(interner().intern("__ftl_meta_info"), EntryKind::Type, meta_info_, 0, {});
+        ConceptDef* cd = arena().make<ConceptDef>(*it->second);
+        cd->td = arena().make<TemplateDef>(*cd->td);
+        cd->ns = cd->td->ns = u32(meta_namespace_.value);
+        cd->td->name = interner().intern("reflection_range");
+        add_concept(cd->td->name, cd);
+    }
 }
 
 bool Parser::meta_std_builtin(StringView n) {
@@ -100,7 +112,8 @@ bool Parser::consteval_only_type(Type* type) const {
             for (Type* p : t->params) pending.push_back(p);
         if (t->is_struct() && t->sd) {
             for (const Field& f : t->sd->fields) pending.push_back(f.ty);
-            for (const BaseSpec& b : t->sd->bases) pending.push_back(b.ty);
+            if (t->sd->complete)
+                for (const BaseSpec& b : t->sd->bases) pending.push_back(b.ty);
         }
     }
     return false;
@@ -178,6 +191,16 @@ bool Parser::runtime_reflection(const Expr* e) const {
         for (const Expr* arg : x->cargs()) if (arg) pending.push_back(arg);
     }
     return false;
+}
+
+void Parser::meta_typedef_name(Type* t, u32 name, usize from) {
+    // [dcl.typedef] Only the first typedef for the unnamed class or enum
+    // itself, in its defining declaration, supplies a linkage name.
+    auto it = meta_type_sites_.find(Types::unqual(t));
+    if (it == meta_type_sites_.end()) return;
+    auto& site = it->second;
+    if (!site.linkage_name && site.anonymous_at >= from && site.anonymous_at < pos_)
+        site.linkage_name = name;
 }
 
 i64 Parser::alias_identity(u32 sym) {
@@ -350,6 +373,32 @@ Expr* Parser::reflection_operand() {
     return reflect_entity({MetaKind::Type, type, index}, loc);
 }
 
+// A dependent type splice is a non-deduced context. Only skip it when
+// building the pattern. The concrete signature parses the complete operand.
+bool Parser::dependent_splice_type() {
+    usize end = closer(pos_);
+    if (end < pos_ + 4 || end >= toks_.size() || toks_[end].kind != Tok::RBrack || toks_[end-1].kind != Tok::Colon)
+        return false;
+    for (usize k = pos_ + 2; k < end; ++k) {
+        if (toks_[k].kind != Tok::Ident) continue;
+        const Entry* v = lookup(toks_[k].sym);
+        if (!v || !((v->kind == EntryKind::EnumConst && is_value_param(v->value))
+            || (v->kind == EntryKind::Type && is_dependent(static_cast<Type*>(v->p))))) continue;
+        pos_ = end + 1;
+        for (;;) {
+            if (is(Tok::Lt)) {
+                usize after = angle_end(pos_);
+                if (!after) fatal(peek().loc(), "expected template arguments after a splice");
+                pos_ = after;
+            }
+            if (!is(Tok::ColonColon) || peek(1).kind != Tok::Ident) break;
+            pos_ += 2;
+        }
+        return true;
+    }
+    return false;
+}
+
 Parser::MetaEntity Parser::reflection_splice() {
     ++reflection_queries_;
     expect(Tok::LBrack);
@@ -361,7 +410,12 @@ Parser::MetaEntity Parser::reflection_splice() {
     Override saved_fn(fn_, fn_);
     Override on_demand(temp_fn_on_demand_, !fn_);
     Override constant(ice_, true);
-    auto m = reflected(assignment());
+    Expr* value = assignment();
+    if (value->ty->is_class()) {
+        init_reflection();
+        if (Expr* converted = user_conversion(value, meta_info_)) value = converted;
+    }
+    auto m = reflected(value);
     if (temps_.size() > mark) temps_.resize(mark);
     expect(Tok::Colon);
     expect(Tok::RBrack);
@@ -486,7 +540,7 @@ Expr* Parser::reflection_subscript(Expr* e) {
 bool Parser::meta_builtin(StringView n) const {
     if (reflection_trait(n) != ReflectionTrait::None || entity_result(n) || n.starts_with("op_")) return true;
     static constexpr StringView names[] = {
-        "info", "access_context", "operators", "member_offset", "data_member_options", "exception",
+        "info", "access_context", "operators", "member_offset", "data_member_options", "exception", "reflection_range",
         "identifier_of", "display_string_of", "u8identifier_of", "u8display_string_of", "source_location_of",
         "symbol_of", "u8symbol_of", "operator_of", "type_of", "parent_of", "dealias", "template_of",
         "is_type", "is_type_alias", "is_nonstatic_data_member", "is_base", "is_enumerator", "is_bit_field",
@@ -508,7 +562,7 @@ Expr* Parser::reflection_call() {
     SrcLoc loc = peek().loc();
     auto q = meta_name(0, true);
     StringView name = q.name;
-    if (name.empty()) return nullptr;
+    if (name.empty() || name == "reflection_range") return nullptr;
     ++reflection_queries_;
     if (!has_meta_header(loc)) fatal(loc, "reflection queries require <meta>");
     init_reflection();
@@ -625,6 +679,12 @@ Expr* Parser::reflection_builtin_call(StringView name, bool outer, SrcLoc loc) {
     return comma(bin(ExprKind::Assign, vector->ty, target, vector), var_ref(temp, loc));
 }
 
+void Parser::reflection_cleanup(Expr* e) {
+    if (!fn_ || !exc_active_ || no_exc_check_) return;
+    if (live_.size() > exc_boundary_) meta_unwind_[e] = exc_cleanup();
+    if (!temps_.empty()) register_exc_temps(e);
+}
+
 Expr* Parser::reflection_query(StringView name, Expr* arg, Expr* aux, Type* result, SrcLoc loc) {
     i64 id, other = 0;
     if (fn_ && fn_->constexpr_kind != 3 && fn_->cls && fn_->cls->sd && fn_->cls->sd->is_closure
@@ -636,7 +696,7 @@ Expr* Parser::reflection_query(StringView name, Expr* arg, Expr* aux, Type* resu
     // A later invocation can see additional declarations. Nested queries
     // must retain that dependency even when their first result was constant.
     bool late = immediate && (name == "is_complete_type" || name == "is_enumerable_type"
-        || name == "annotations_of" || name == "annotations_of_with_type"
+        || name == "annotations_of" || name == "annotations_of_with_type" || name == "variable_of"
         || arg->kind != ExprKind::Int || (aux && aux->kind != ExprKind::Int));
     // Access to a caller's local by reference needs a live interpreter
     // frame, even if the template argument itself is already a constant.
@@ -649,9 +709,9 @@ Expr* Parser::reflection_query(StringView name, Expr* arg, Expr* aux, Type* resu
     String message;
     // Short-circuiting still checks the query's signature. Keep domain
     // errors on the typed expression until the evaluator visits this arm.
-    bool inactive = fn_ && fn_ == meta_inactive_arm_;
-    if (!late && constant_int(arg, &id) && (!aux || constant_int(aux, &other))) {
-        Override reporting(meta_failure_, immediate || inactive ? &message : nullptr);
+    bool inactive = meta_inactive_arm_ == meta_eval_scope();
+    if (!late && !inactive && constant_int(arg, &id) && (!aux || constant_int(aux, &other))) {
+        Override reporting(meta_failure_, immediate ? &message : nullptr);
         value = evaluate_reflection(name, id, other, result, loc);
     }
     if (!value || !message.empty()) {
@@ -661,8 +721,7 @@ Expr* Parser::reflection_query(StringView name, Expr* arg, Expr* aux, Type* resu
         e->ival = interner().intern(name);
         e->a = arg;
         e->b = aux;
-        if (exc_active_ && !no_exc_check_ && live_.size() > exc_boundary_)
-            meta_unwind_[e] = exc_cleanup();
+        reflection_cleanup(e);
         if (name == "extract" && result->kind == TypeKind::Ref) {
             Expr* ref = un(ExprKind::Deref, Types::pointee(result), e);
             ref->xvalue = result->rref;
@@ -685,6 +744,18 @@ Expr* Parser::reflection_query(StringView name, Expr* arg, Expr* aux, Type* resu
 }
 
 Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* result, SrcLoc loc) {
+    Expr* value = evaluate_reflection_raw(name, id, access, result, loc);
+    if (lex_options.execution != ExecutionCharset::Utf8 && value && value->kind == ExprKind::Str &&
+        (name == "identifier_of" || name == "display_string_of" || name == "symbol_of")) {
+        String bytes;
+        if (!encode_execution(lx_.strings[value->ival], bytes))
+            return meta_failure(loc, "name cannot be represented in the ordinary literal encoding");
+        return str_literal(bytes, loc);
+    }
+    return value;
+}
+
+Expr* Parser::evaluate_reflection_raw(StringView name, i64 id, i64 access, Type* result, SrcLoc loc) {
     if (name == "current_function") return meta_failure(loc, "current scope does not represent a function");
     if (name == "current_class") return meta_failure(loc, "current scope does not represent a class");
     if (name == "==" || name == "!=") return int_lit((id == access) == (name == "=="), bool_type, loc);
@@ -701,7 +772,7 @@ Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* res
         return elements[usize(access)];
     }
     if (name == "display_string_of" || name == "u8display_string_of" || name == "u8identifier_of") {
-        Expr* text = name == "u8identifier_of" ? evaluate_reflection("identifier_of", id, 0, result, loc)
+        Expr* text = name == "u8identifier_of" ? evaluate_reflection_raw("identifier_of", id, 0, result, loc)
                                                : str_literal(meta_display(id, loc), loc);
         if (name.starts_with("u8") && text->kind == ExprKind::Str) text->ty = Types::array(char8_type, text->ty->count);
         return text;
@@ -778,7 +849,7 @@ Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* res
                 }
             }
         } else {
-            const auto* values = reflection_type(t) ? nullptr : enum_scope(t);
+            const auto* values = reflection_type(t) || t == enum_open_ ? nullptr : enum_scope(t);
             if (!values) return meta_failure(loc, "'enumerators_of' requires a defined enumeration");
             for (usize i = 0; i < values->size(); ++i)
                 elements.push_back(reflect_entity({MetaKind::Enumerator, t, i}, loc));
@@ -875,10 +946,14 @@ Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* res
             return evaluate_reflection(name, type_id, 0, result, loc);
         }
         String id;
-        if (m.kind == MetaKind::Namespace && m.index) id = interner().name(m.index == usize(qual_std) ? S_std : nss_[m.index].sym);
+        if (m.kind == MetaKind::Namespace && m.index) {
+            u32 sym = m.index == usize(qual_std) ? S_std : nss_[m.index].sym;
+            if (sym) id = interner().name(sym);
+        }
         else if (m.kind == MetaKind::Template) {
-            if (!m.tmpl->is_ctor) id = last_name(interner().name(m.tmpl->name));
-            if (id.starts_with("operator") && id.size() > 8 && !std::isalnum(u8(id[8])) && id[8] != '_')
+            if (!m.tmpl->is_ctor) id = meta_function_name(m.tmpl->name);
+            if (id.starts_with("operator\"\"")) id.erase(0, 10);
+            else if (id.starts_with("operator") && id.size() > 8 && !std::isalnum(u8(id[8])) && id[8] != '_')
                 id.clear();
         }
         else if (m.kind == MetaKind::Type && m.index) {
@@ -895,6 +970,11 @@ Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* res
             id = last_name(interner().name(t->sd->name));
         else if (m.kind == MetaKind::Type && !m.owner->cv && t->is_enum && enum_def(t) && !enum_def(t)->anon)
             id = last_name(enum_def(t)->key);
+        else if (m.kind == MetaKind::Type && !m.owner->cv) {
+            auto it = meta_type_sites_.find(t);
+            if (it != meta_type_sites_.end() && it->second.linkage_name)
+                id = interner().name(it->second.linkage_name);
+        }
         if (name == "has_identifier") return pred(!id.empty());
         if (id.empty()) return meta_failure(loc, "this reflection has no identifier");
         return str_literal(id, loc);
@@ -903,6 +983,13 @@ Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* res
         if (m.kind == MetaKind::Value) return reflect_entity({MetaKind::Type, t}, loc);
         if (!f && !b && !enumerator) return meta_failure(loc, "'type_of' requires a typed declaration");
         Type* type = f ? f->ty : b ? b->ty : t;
+        // [dcl.enum] Before the closing brace an enumerator has its
+        // provisional integer type. Its reflection still denotes the same
+        // declaration after the enumeration is complete.
+        if (enumerator && t == enum_open_) {
+            if (enum_fixed_) type = enum_fixed_;
+            else if (enum_provisional_ && m.index < enum_provisional_->size()) type = (*enum_provisional_)[m.index];
+        }
         if (f && f->is_const) type = Types::qual(type, Type::cv_const);
         if (f && f->is_volatile) type = Types::qual(type, Type::cv_volatile);
         return reflect_entity({MetaKind::Type, type}, loc);
@@ -923,7 +1010,9 @@ Expr* Parser::evaluate_reflection(StringView name, i64 id, i64 access, Type* res
         if (enumerator || !type->size) return meta_failure(loc, "expected a complete object type or subobject");
         if (name == "bit_size_of") return int_lit(f && f->bit_width ? f->bit_width : type->size * 8, ulong_type, loc);
         if (f && f->bit_width) return meta_failure(loc, "bit-field has no byte size or alignment");
-        return int_lit(name == "size_of" ? type->size : f && f->align ? f->align : type->align, ulong_type, loc);
+        if (name == "size_of") return int_lit(type->size, ulong_type, loc);
+        if (f && f->packed_align) return int_lit(f->packed_align, ulong_type, loc);
+        return int_lit(f && f->align ? f->align : type->align, ulong_type, loc);
     }
     if (name == "extract") {
         if (!enumerator || !same_type(result, t)) return meta_failure(loc, "enumerator extraction requires its enumeration type");

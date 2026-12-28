@@ -36,7 +36,8 @@
         return items;
     }
 
-    u32 meta_field_name(Expr* e) {
+    u32 meta_field_name(Expr* e, bool& keyword) {
+        keyword = false;
         i64 value = eval(e);
         if (!ok) return 0;
         Type* t = Parser::unref(e->ty);
@@ -58,7 +59,13 @@
         const u8* bytes = at(ptr, usize(n), false);
         if (!bytes) return 0;
         StringView id(reinterpret_cast<const char*>(bytes), usize(n));
-        return meta_identifier(id) ? interner().intern(id) : 0;
+        String decoded;
+        Type* element = Parser::is_str_view(t) ? t->sd->fields[0].ty->base : t->base;
+        if (lex_options.execution != ExecutionCharset::Utf8 && element && Types::unqual(element) == Types::char_type) {
+            decoded = execution_to_utf8(id);
+            id = decoded;
+        }
+        return meta_identifier(id, keyword) ? interner().intern(id) : 0;
     }
 
     i64 meta_options(Expr* e, i64 base) {
@@ -69,12 +76,12 @@
             if (!(e->ival & (1 << i))) continue;
             Expr* item = e->cargs()[k++];
             if (i < 4 && item->kind == ExprKind::InitList) {
-                if (i == 0) { opts.name = 0; opts.bad_name = false; }
+                if (i == 0) { opts.name = 0; opts.bad_name = opts.keyword = false; }
                 if (i == 1) { opts.alignment = 0; opts.bad_alignment = false; }
                 if (i == 2) { opts.width = -1; opts.bad_width = false; }
                 if (i == 3) opts.no_unique = false;
             } else if (i == 0) {
-                opts.name = meta_field_name(item);
+                opts.name = meta_field_name(item, opts.keyword);
                 opts.bad_name = !opts.name;
             } else if (i == 4) opts.annotations = meta_sequence(item);
             else {
@@ -102,7 +109,7 @@
             return reject("data_member_spec requires an object or reference type");
         if (index < 0 || u64(index) >= p->meta_member_options_.size()) return hard_fail(), 0;
         auto o = p->meta_member_options_[usize(index)];
-        if (o.bad_name) return reject("invalid member identifier");
+        if (o.bad_name) return reject(o.keyword ? "name is a keyword" : "invalid member identifier");
         if (o.bad_alignment) return reject("invalid member alignment");
         if (o.bad_width) return reject("invalid member bit width");
         if (!o.name && (o.width < 0 || !o.annotations.empty()))

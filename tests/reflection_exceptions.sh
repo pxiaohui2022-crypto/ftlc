@@ -148,6 +148,30 @@ static_assert(size(^^void) == 42);
 static_assert(where() && recover() && empty_info());
 static_assert(custom() && slice());
 static_assert(substitution() && unwind() && copy());
+struct Stamp {
+    int *trace;
+    int id;
+    constexpr ~Stamp() { *trace = 10 * *trace + id; }
+};
+consteval bool argument_cleanup() {
+    int trace = 0;
+    try {
+        Stamp outer{&trace, 1};
+        (void)m::identifier_of((Stamp{&trace, 2}, Stamp{&trace, 3}, ^^int));
+    } catch (const m::exception&) { return trace == 321; }
+    return false;
+}
+consteval bool parameter_scope(int value) {
+    static_assert(m::variable_of(m::parameters_of(^^parameter_scope)[0]) == ^^value);
+    try {
+        // The invocation below is evaluated at namespace scope. The
+        // temporary parameter list must also be destroyed on the throw.
+        (void)m::variable_of(m::parameters_of(^^parameter_scope)[0]);
+    } catch (const m::exception& e) { return (e.from() == ^^m::variable_of); }
+    return false;
+}
+static_assert(argument_cleanup());
+static_assert(parameter_scope(3));
 static_assert(([:^^m::size_of:](^^short)) == sizeof(short));
 static_assert((template [:^^m::extract:]<int>(m::reflect_constant(7))) == 7);
 consteval void discarded() {

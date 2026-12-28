@@ -1,7 +1,7 @@
 // MIT License, see LICENSE
 // Included by sema_reflection.cpp inside the parser namespace.
 
-static bool meta_identifier(StringView name) {
+static bool meta_identifier(StringView name, bool& keyword) {
     if (name.empty() || (name.front() >= '0' && name.front() <= '9')) return false;
     const char* end = name.data() + name.size();
     for (const char* p = name.data(); p < end;) {
@@ -25,7 +25,8 @@ static bool meta_identifier(StringView name) {
         "static_cast", "this", "thread_local", "throw", "try", "typeid", "union", "virtual",
         "wchar_t", "xor", "xor_eq"
     };
-    return !contains(keywords, name);
+    keyword = contains(keywords, name);
+    return !keyword;
 }
 
 void Parser::meta_check_sequence(Expr*& seq) {
@@ -150,7 +151,8 @@ i64 Parser::meta_intern_options(MetaMemberOptions opts) {
     for (; k < meta_member_options_.size(); ++k) {
         const auto& o = meta_member_options_[k];
         if (o.name == opts.name && o.alignment == opts.alignment && o.width == opts.width
-            && o.bad_name == opts.bad_name && o.bad_alignment == opts.bad_alignment && o.bad_width == opts.bad_width
+            && o.bad_name == opts.bad_name && o.keyword == opts.keyword
+            && o.bad_alignment == opts.bad_alignment && o.bad_width == opts.bad_width
             && o.no_unique == opts.no_unique && o.annotations == opts.annotations) break;
     }
     if (k == meta_member_options_.size()) meta_member_options_.push_back(std::move(opts));

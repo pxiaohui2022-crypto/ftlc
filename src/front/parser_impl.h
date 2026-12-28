@@ -1484,6 +1484,7 @@ class Parser {
     Type* nttp_param_type(TemplateDef* td, const Vec<TArg>& given, usize i, bool declared = false);
     bool nttp_type_names_earlier_param(const TemplateDef* td, usize i) const;
     TemplateDef* alias_ctad_target(TemplateDef* td, Type** pattern);
+    Type* alias_ctad_placeholder(TemplateDef* td);
     Type* instantiate_partial(TemplateDef* td, const Vec<TArg>& args, const String& key, Type* t = nullptr);
     bool lib_instance_waits(const TemplateDef* td, const Vec<TArg>& args) const;
     usize defining_base(const TemplateDef* td) const;
@@ -2316,6 +2317,7 @@ class Parser {
     int consteval_depth_ = 0;
     Func* consteval_block_fn_ = nullptr;
     bool ce_hard_ = false;
+    Vec<Diagnostic>* ce_messages_ = nullptr;
     bool ce_off_end_ = false;
     bool ce_strict_ = false;
     void c_constexpr_overflow_check(Expr* init);
@@ -2488,8 +2490,8 @@ class Parser {
         Var* g = new_global("__ftl_srcloc" + std::to_string(global_serial_++), impl);
         for (const Field& f : impl->sd->fields) {
             StringView fn = interner().name(f.name);
-            Expr* v = fn == "_M_file_name"   ? str_literal(file, loc)
-                : fn == "_M_function_name" ? str_literal(fn_ ? pretty_name(fn_) : String(), loc)
+            Expr* v = fn == "_M_file_name"   ? execution_literal(file, loc)
+                : fn == "_M_function_name" ? execution_literal(fn_ ? pretty_name(fn_) : String(), loc)
                 : fn == "_M_line"          ? int_lit(line, f.ty, loc)
                 : fn == "_M_column"        ? int_lit(at.col, f.ty, loc)
                                            : nullptr;
@@ -2526,6 +2528,8 @@ class Parser {
         return t;
     }
     void placeholder_declarator(Type* t, SrcLoc loc) {
+        if (t->kind == TypeKind::Array && is_ctad_placeholder(Types::unqual(t->elem())) && !in_runtime() && !in_pattern_)
+            fatal(loc, "a class template placeholder declares no array");
         if ((t->kind == TypeKind::Ref || t->kind == TypeKind::Ptr) && is_ctad_placeholder(Types::unqual(t->base)) && !in_runtime() && !in_pattern_) [[unlikely]]
             fatal(loc, "a class template placeholder declares no {}", t->kind == TypeKind::Ptr ? "pointer" : "reference");
     }
@@ -3007,6 +3011,19 @@ class Parser {
     UnorderedMap<Var*, bool> native_instance_data_;
     UnorderedSet<Type*> native_instance_classes_;
     bool native_instantiation(bool declaration);
+    bool native_free_template(const TemplateDef* td) const {
+        if (!parse_setup.native_cxx || td->runtime || td->is_static || td->is_class || td->is_var
+            || td->is_alias || td->owner || td->lambda_sig || td->constraints()) return false;
+        StringView id = interner().name(td->name);
+        if (id.empty() || (id.starts_with("operator") && id.size() > 8 && !std::isalnum(u8(id[8])) && id[8] != '_'))
+            return false;
+        for (const TParamDef& p : td->params)
+            if (p.is_template || p.is_pack) return false;
+        for (u32 ns = td->ns; ns && !module_root(ns); ns = nss_[ns].parent)
+            if (!nss_[ns].sym || ((!nss_[ns].parent || module_root(nss_[ns].parent)) && nss_[ns].sym == S_std))
+                return false;
+        return true;
+    }
     StringView native_template_module(const TemplateDef* td) const {
         if (!parse_setup.native_module_at || td->runtime) return {};
         if (td->owner && td->owner->is_struct()) {
@@ -3020,10 +3037,23 @@ class Parser {
         if (!parse_setup.native_module_at || user_linkage_spec_ || !cxx() || in_runtime()) return {};
         return parse_setup.native_module_at(loc);
     }
+    // A local class exposed through a deduced result may have non-inline
+    // members owned by the enclosing function's named module. Walk through
+    // nested local classes, including those in inline factories.
+    bool module_local_member(const Func* f) const {
+        if (!parse_setup.native_module_at || !f->cls || !f->cls->sd || !f->cls->sd->local_class) return false;
+        while (f->cls) {
+            const StructDef* sd = f->cls->sd;
+            if (!sd || !sd->local_fn || sd->is_closure || sd->tmpl || sd->outer) return false;
+            f = sd->local_fn;
+            if (!written_auto(f) || f->inst_of || f->runtime || (f->attrs & FnAttr::Internal)) return false;
+        }
+        return !f->is_static && !internal_namespace(f->ns) && native_func_modules_.contains(f);
+    }
     bool module_member(const Func* f) const {
         return parse_setup.native_cxx && !f->declared_inline && f->constexpr_kind < 2
-            && f->cls && f->cls->sd && !f->cls->sd->tmpl && !f->cls->sd->local_class
-            && native_class_modules_.contains(f->cls->sd);
+            && f->cls && f->cls->sd && !f->cls->sd->tmpl
+            && (f->cls->sd->local_class ? module_local_member(f) : native_class_modules_.contains(f->cls->sd));
     }
     bool user_malloc_ = false;
     void note_volatile() {
@@ -3200,11 +3230,21 @@ class Parser {
     UnorderedMap<u32, Type*> tu_prev_typedefs_;
     UnorderedSet<u32> tu_distinct_typedefs_;
     UnorderedMap<u32, i64> tu_prev_consts_;
+    bool tu_same_token(const Token& x, const Token& y) const;
     usize tu_first_difference(usize a, usize b, bool to_semi = false) const;
+    struct HeaderDefinition { usize begin, end; Vec<StringView> units; };
+    UnorderedMap<u64, Vec<HeaderDefinition>> header_definitions_;
+    UnorderedMap<u32, usize> header_default_ends_;
+    bool same_header_default(u32 before, u32 current) const;
+    u64 header_definition_key() const;
+    bool merge_header_definition(u64 key);
+    void remember_header_definition(u64 key, usize begin, usize end);
+    void check_guide(TemplateDef* t, TemplateDef* g);
     void add_guide(TemplateDef* t, TemplateDef* g) {
         if (tu_main_lines_)
             for (const TemplateDef* o : t->guides)
                 if (o->pos < tu_start_ && tu_first_difference(o->pos, g->pos, true) == SIZE_MAX) return;
+        if (!t->runtime && !t->guides.empty()) check_guide(t, g);
         t->guides.push_back(g);
         if (tu_main_lines_) unit_edit(UnitEdit::Guide, 0, t, reinterpret_cast<u64>(g), toks_[g->pos].loc());
     }
@@ -3313,6 +3353,12 @@ class Parser {
     bool class_ptr_catch(Type* thrown, Type* caught);
     bool catchable_base(Type* base, Type* derived);
     Expr* exc_cleanup() { return exc_destroys(exc_boundary_); }
+    // A reflection node uses b for its second argument. Keep its cleanup
+    // separate while sharing the ordinary full-expression lifetime rules.
+    Expr*& cleanup_slot(Expr* e) { return e->kind == ExprKind::Reflection ? meta_unwind_[e] : e->b; }
+    void prepend_cleanup(Expr* e, Expr* d) { Expr*& slot = cleanup_slot(e); slot = comma(d, slot); }
+    void register_exc_temps(Expr* e);
+    void reflection_cleanup(Expr* e);
     void enable_native_cleanup(Func* callee);
     bool native_unwind_context() const {
         // A synthesized user constructor has no source tokens. Position
@@ -3923,6 +3969,7 @@ class Parser {
     }
     UnorderedMap<u32, String> range_aliases_;
     bool std_alias(u32 alias, bool block);
+    void bind_std_alias(u32 alias, bool block);
     bool ranges_alias(u32 alias);
     Vec<u32> std_ranges_ns_;
     bool std_child_ns(u32 ns) const;
@@ -4015,6 +4062,12 @@ class Parser {
         for (; ns; ns = nss_[ns].parent)
             if (!nss_[ns].sym) return true;
         return false;
+    }
+    // [module.import] Check the actual declared entity and its linkage.
+    // Parentheses in a class head (alignas, decltype) do not define a function.
+    bool header_definition(SrcLoc loc, u32 ns) const {
+        return parse_setup.native_header_source && parse_setup.native_header_source(loc)
+            && !in_runtime() && !internal_namespace(ns);
     }
     bool module_exposure_body() const;
     bool imported_instantiation() const;
@@ -4718,7 +4771,13 @@ class Parser {
     UnorderedMap<u32, Type*> runtime_tags_;
     UnorderedMap<Var*, Type*> vla_types_;
     UnorderedSet<Var*> omp_static_refs_;
-    struct OmpStorage { Var* handle; Expr* init; Expr* bytes; };
+    struct OmpStorage {
+        Var* handle = nullptr;
+        Expr* init = nullptr;
+        Expr* bytes = nullptr;
+        u32 align = 0;
+        bool vla_volatile = false;
+    };
     UnorderedMap<Var*,OmpStorage> omp_storage_;
     UnorderedMap<Var*,Expr*> omp_const_arrays_;
     void omp_allocate(Stmt* block, bool directive);
@@ -5156,6 +5215,7 @@ class Parser {
     Expr* user_format(Expr* a, const String& spec, SrcLoc loc, Expr*& before);
     bool user_formatter(Type* t, Type* ch);
     Expr* str_literal(const String& s, SrcLoc loc);
+    Expr* execution_literal(const String& s, SrcLoc loc, const Vec<u32>* numeric = nullptr);
     Expr* put_text(const String& s, SrcLoc loc);
     bool static_format(const String& fmt, usize nargs);
     Expr* printf_call(Vec<Expr*>& args, SrcLoc loc, usize fmt_at = 0, bool to_file = false);
@@ -5516,10 +5576,10 @@ class Parser {
     usize concept_args_end(usize k) const;
     bool member_hides_base_type(const Entry* e, u32 sym) const;
     bool only_in_dependent_base(Type* cls, u32 sym) const;
-    DeclSpec decl_spec();
+    DeclSpec decl_spec(int prefix = qual_none);
     Type* lone_type_id();
     void warn_deprecated_use(Type* ty, usize start);
-    DeclSpec decl_spec_impl(Type* base = nullptr);
+    DeclSpec decl_spec_impl(Type* base = nullptr, int qual_ns = qual_none);
     void warn_discarded(Expr* e, SrcLoc loc, usize from);
     void check_format_call(const Func* f, StringView name, const Vec<Expr*>& args, SrcLoc loc);
     void warn_format_security(const Vec<Expr*>& args, usize fmt, usize first, SrcLoc loc);
@@ -5717,6 +5777,7 @@ class Parser {
         Func* function = nullptr;
     };
     UnorderedMap<Func*, Vec<u32>> meta_parameter_names_;
+    UnorderedSet<Var*> meta_pack_parameters_;
     UnorderedMap<Var*, u32> meta_local_names_;
     UnorderedSet<Var*> meta_bindings_;
     void note_parameter_names(Func* f, const Vec<Var*>& params);
@@ -5731,6 +5792,9 @@ class Parser {
     UnorderedSet<Var*> meta_internal_, meta_c_linkage_;
     UnorderedMap<Var*, Type*> meta_object_scopes_;
     Vec<Pair<u32, u32>> meta_namespace_aliases_;
+    u32 meta_std_scope_ = 0;
+    UnorderedMap<const void*, MetaEntity> meta_local_namespaces_;
+    void declare_namespace_alias(u32 sym, int target, SrcLoc loc, bool block);
     MetaEntity namespace_alias(u32 sym, u32 ns, usize target);
     UnorderedMap<const void*, bool> meta_module_linkage_;
     void note_reflected_declaration(u32 sym, EntryKind kind, void* p, i64 value, SrcLoc loc);
@@ -5756,6 +5820,8 @@ class Parser {
     Expr* member_query(StringView name, MetaEntity m, i64 access, SrcLoc loc);
     MetaEntity nested_entity(Type* cls, u32 sym, Type* nested);
     void reflect_specials(Type* cls);
+    TemplateDef* reflect_closure(Type* cls, SrcLoc loc);
+    Func* reflect_function_instance(TemplateDef* td, Vec<TArg>& args, SrcLoc loc);
     bool entity_deleted(Func* f);
     bool entity_noexcept(Func* f);
     MetaEntity reflected_function(Func* f);
@@ -5783,7 +5849,12 @@ class Parser {
     UnorderedMap<u32, Func*> meta_query_functions_;
     UnorderedMap<u32, TemplateDef*> meta_query_templates_;
     String* meta_failure_ = nullptr;
-    Func* meta_inactive_arm_ = nullptr;
+    // A splice in an alias declaration can be evaluated without a function.
+    // Distinguish this scope from the absence of a short-circuited arm.
+    const void* meta_inactive_arm_ = nullptr;
+    const void* meta_eval_scope() const {
+        return fn_ && fn_ != global_init_ ? static_cast<const void*>(fn_) : this;
+    }
     int meta_condition(const Expr* e) const;
     Expr* meta_failure(SrcLoc loc, StringView reason, StringView query = {});
     StringView meta_builtin_type_name(Type* t) const;
@@ -5799,7 +5870,10 @@ class Parser {
     struct MetaSites {
         SrcLoc name{};
         Vec<SrcLoc> members, bases;
+        usize anonymous_at = SIZE_MAX;
+        u32 linkage_name = 0;
     };
+    void meta_typedef_name(Type* t, u32 name, usize from);
     UnorderedMap<Type*, MetaSites> meta_type_sites_;
     UnorderedMap<Func*, MetaSites> meta_function_sites_;
     UnorderedMap<usize, SrcLoc> meta_alias_sites_, meta_ns_alias_sites_;
@@ -5808,6 +5882,7 @@ class Parser {
     Expr* meta_location(i64 id, Type* result, SrcLoc loc);
     String meta_display(i64 id, SrcLoc loc);
     String meta_display_function(Func* f);
+    StringView meta_function_name(u32 sym) const;
     String meta_display_template(TemplateDef* td);
     String meta_display_value(MetaEntity m);
     Vec<Vec<Expr*>> meta_ranges_;
@@ -5816,7 +5891,7 @@ class Parser {
         u32 name = 0, alignment = 0;
         i64 width = -1;
         bool no_unique = false;
-        bool bad_name = false, bad_alignment = false, bad_width = false;
+        bool bad_name = false, keyword = false, bad_alignment = false, bad_width = false;
         Vec<i64> annotations;
     };
     Vec<MetaMemberOptions> meta_member_options_;
@@ -5830,7 +5905,7 @@ class Parser {
     UnorderedMap<i64, Vec<Expr*>> meta_annotations_;
     UnorderedMap<u32, Vec<Pair<const void*, Vec<Expr*>>>> meta_annotation_sites_;
     UnorderedMap<Var*, Pair<usize, usize>> meta_parameter_sites_;
-    usize next_annotation_ = 0;
+    Vec<SrcLoc> meta_annotation_locations_;
     Expr* meta_make_annotation(i64 constant, SrcLoc loc);
     void meta_declaration_annotations(MetaEntity subject, usize at);
     void meta_named_annotations(MetaEntity subject, u32 name, usize from, usize to);
@@ -5848,6 +5923,7 @@ class Parser {
                               || (meta_exception_ && t == meta_exception_));
     }
     bool consteval_only_type(Type* type) const;
+    void check_meta_static(Stmt* group, Type* type, SrcLoc loc);
     void check_meta_pointer(Expr* init, SrcLoc loc);
     void check_consteval_result(Type* dest, Expr* init, SrcLoc loc);
     void check_consteval_relocs(const Var* v, SrcLoc loc);
@@ -5901,6 +5977,7 @@ class Parser {
     Expr* reflect_template_arguments(TemplateDef* td, const Vec<TArg>& args, SrcLoc loc);
     bool reflection_template_arg(TemplateDef* td, Vec<TArg>& args, MetaEntity m, SrcLoc loc);
     Expr* reflect_nonclass_specialization(TemplateDef* td, Vec<TArg> args, SrcLoc loc);
+    bool valid_reflected_specialization(Func* f);
     Expr* reflection_specialization_query(StringView name, MetaEntity m, SrcLoc loc);
     Expr* reflect_member_template(Type* t, u32 name, usize k, SrcLoc loc);
     Expr* reflection_type_call(StringView name, SrcLoc loc);
@@ -5909,8 +5986,10 @@ class Parser {
     Expr* reflection_builtin_call(StringView name, bool outer, SrcLoc loc);
     Expr* reflection_query(StringView name, Expr* arg, Expr* aux, Type* result, SrcLoc loc);
     Expr* evaluate_reflection(StringView name, i64 id, i64 aux, Type* result, SrcLoc loc);
+    Expr* evaluate_reflection_raw(StringView name, i64 id, i64 aux, Type* result, SrcLoc loc);
     Expr* reflection_subscript(Expr* e);
     MetaEntity reflection_splice();
+    bool dependent_splice_type();
     bool splice_at(usize offset = 0) const {
         return lex_options.reflection && peek(offset).kind == Tok::LBrack && peek(offset + 1).kind == Tok::Colon;
     }
@@ -5931,6 +6010,7 @@ class Parser {
     const i64* enumerator_value(const EnumDef& d, u32 name);
     const Type* enum_open_ = nullptr;
     Type* enum_fixed_ = nullptr;
+    Vec<Type*>* enum_provisional_ = nullptr;
     UnorderedSet<Func*> gnu_inline_only_;
     UnorderedMap<u32, Type*> anon_enum_defs_;
     StringSet enum_key_used_;
@@ -6220,7 +6300,9 @@ class Parser {
     struct Dispatch {
         usize end = 0;
         int mode = 0;
-        Vec<Var*> pointers;
+        Vec<Var*> pointers, addresses, ranges, handles;
+        Var* device = nullptr;
+        bool matched = false;
     };
     Dispatch* omp_dispatch_ = nullptr;
     String* omp_context_ = nullptr;
@@ -6234,6 +6316,7 @@ class Parser {
     void omp_assumptions(bool block);
     void omp_bind_variant(Func* base, Func* variant, const Vec<Var*>& params);
     Expr* omp_variant_call(Func* f, Vec<Expr*>& args, usize sret, SrcLoc loc);
+    Expr* omp_append_args(VariantDirective* d, Dispatch& site, Vec<Expr*>& args, usize sret, SrcLoc loc, Expr*& before);
     Stmt* omp_dispatch_statement(StringView directive);
     UnorderedSet<Var*> omp_threadprivate_vars_, omp_early_uses_;
     UnorderedSet<Var*> omp_groupprivate_vars_;
@@ -6383,6 +6466,12 @@ class Parser {
     Expr* vla_elems_call(Var* v, bool destroy, SrcLoc loc);
     Expr* native_c_host_call(StringView name, Type* ret, Vec<Expr*> args, SrcLoc loc);
     Expr* native_vla_init(Var* v, Type* ty, u32 align, SrcLoc loc);
+    bool host_vla_storage(Type* t) {
+        // A plain OpenMP object has no C++ exception runtime. For scalar
+        // VLAs use the same checked host allocation as a C task submitter.
+        return lex_options.native_object && !in_runtime()
+            && (!cxx() || (lex_options.native_omp && !parse_setup.native_cxx && t->elem()->is_scalar()));
+    }
     void emit_destroys(u32 above, bool pop, Vec<Stmt*>& out);
     Stmt* local_decl();
     struct LocalDeclarator {
@@ -6541,7 +6630,8 @@ class Parser {
     Vec<LazyBusy> lazy_busy_;
     Vec<u32> pending_bindings_;
     Vec<Pair<const Stmt*, Vec<u32>>> range_bindings_;
-    void bind_names(Var* obj, const Vec<u32>& names, Vec<Stmt*>& out, SrcLoc loc, bool global = false, int pack_at = -1);
+    void bind_names(Var* obj, const Vec<u32>& names, Vec<Stmt*>& out, SrcLoc loc, bool global = false,
+                    int pack_at = -1, bool constexpr_binding = false);
     UnorderedMap<u32, Vec<u32>> sb_rewritten_;
     const Vec<u32>* static_binding(usize at);
     Expr* sb_array_copy(Var* hidden, Expr* init, bool copy_init, SrcLoc loc);

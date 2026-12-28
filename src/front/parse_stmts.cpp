@@ -1155,7 +1155,7 @@ Expr* Parser::flush_temps_slow(usize mark) {
             Expr* rest = nullptr;
             Override no_check(no_exc_check_, true);
             for (usize j = i; j-- > mark;) rest = comma(rest, temp_destroy(temps_[j]));
-            if (rest) exc_calls_[k].call->b = comma(rest, exc_calls_[k].call->b);
+            if (rest) prepend_cleanup(exc_calls_[k].call, rest);
         }
     }
     exc_calls_.resize(n_calls);
@@ -1195,7 +1195,7 @@ Expr* Parser::flush_temps_slow(usize mark) {
                             d, destroy_any(index(var_ref(x.arr, x.arr->loc), int_lit(x.k, long_type), x.arr->loc))
                         );
                 }
-                if (d) r.call->b = comma(d, r.call->b);
+                if (d) prepend_cleanup(r.call, d);
                 if (after && r.slot) *r.slot = *after;
             }
             exc_calls_[k].fn = nullptr;
@@ -1274,7 +1274,7 @@ void Parser::extend_temp(Expr* x, usize tmark) {
                 if (ExcCall& r = exc_calls_[k]; r.fn == fn_ && r.temps > ti) {
                     --r.temps;
                     Override no_check(no_exc_check_, true);
-                    if (Expr* d = temp_destroy(x->var)) r.call->b = comma(d, r.call->b);
+                    if (Expr* d = temp_destroy(x->var)) prepend_cleanup(r.call, d);
                 }
             temps_.erase(temps_.begin() + ti);
             register_live(x->var);
@@ -1450,7 +1450,7 @@ Stmt* Parser::destroy_live(const LiveObj& o) {
         c = comma(c, o.v->dtor_flag ? if_flag(o.v->dtor_flag, d, o.v->loc) : d);
     }
     Expr* p = cast(var_ref(o.v, o.v->loc), ptr(void_type));
-    Expr* release = lex_options.native_object && !cxx() && !in_runtime()
+    Expr* release = host_vla_storage(vla_types_[o.v])
         ? native_c_host_call("free", void_type, {p}, o.v->loc) : rt_call("free", {p}, o.v->loc);
     return expr_stmt(comma(c, release), o.v->loc);
 }
@@ -1616,7 +1616,8 @@ void Parser::tuple_gets(Var* obj, usize count, bool xv, Vec<Expr*>& out, SrcLoc 
     }
 }
 
-void Parser::bind_names(Var* obj, const Vec<u32>& listed, Vec<Stmt*>& out, SrcLoc loc, bool global, int pack_at) {
+void Parser::bind_names(Var* obj, const Vec<u32>& listed, Vec<Stmt*>& out, SrcLoc loc, bool global, int pack_at,
+                        bool constexpr_binding) {
     Vec<u32> expanded;
     const Vec<u32>& names = pack_at < 0 ? listed : expanded;
     auto add_local = [&](u32 name, Type* ty, SrcLoc at) {
@@ -1651,7 +1652,10 @@ void Parser::bind_names(Var* obj, const Vec<u32>& listed, Vec<Stmt*>& out, SrcLo
         for (usize i = pack_at + 1; i < listed.size(); ++i) expanded.push_back(listed[i]);
     };
     if (o->ty->is_struct() && tuple_like(o->ty, ecv)) {
-        if (pack_at >= 0) expand_names(i64(tuple_binding_size(o->ty, loc)));
+        usize count = tuple_binding_size(o->ty, loc);
+        if (pack_at >= 0) expand_names(i64(count));
+        else if (names.size() != count)
+            fatal(loc, "{} names provided for structured binding of {} elements", names.size(), count);
         bool xv = cxx() && !in_runtime() && !(obj->ty->kind == TypeKind::Ref && !obj->ty->rref);
         Vec<Expr*> elements;
         tuple_gets(obj, names.size(), xv, elements, loc);
@@ -1694,6 +1698,22 @@ void Parser::bind_names(Var* obj, const Vec<u32>& listed, Vec<Stmt*>& out, SrcLo
                 Var* r = add_local(names[i], tv ? tv : m->ty, loc);
                 if (ti) r->sb_decl_ty = ti;
                 d->var = r;
+                // [dcl.struct.bind] A prvalue get<I> initializes a separate
+                // object with the declaration's constexpr specifier.
+                if (constexpr_binding && r->ty->is_integer() && r->ty->size <= 8) {
+                    i64 value;
+                    if (!const_eval(m, &value)) constexpr_failed(names[i], loc);
+                    m = int_lit(value, r->ty, loc);
+                    r->is_const = r->const_init = true;
+                    r->const_value = value;
+                    if (global) {
+                        r->data.resize(r->ty->size);
+                        write_const(r, r->ty, m, 0);
+                        r->has_init = r->ro_image = true;
+                        if (lex_options.reflection && !in_runtime()) meta_bindings_.insert(r);
+                        continue;
+                    }
+                }
                 d->expr = r->ty->is_class() ? init_object(r, m, loc) : assign(var_ref(r, loc), m);
                 if (!global) register_live(r);
                 else d->expr = register_static_dtor(r, d->expr, loc);
@@ -1869,6 +1889,17 @@ Var* Parser::outer_var(u32 sym, u32 ns, Type* ty, bool tls, bool is_const, SrcLo
     return g;
 }
 
+void Parser::check_meta_static(Stmt* group, Type* type, SrcLoc loc) {
+    if (in_runtime() || !consteval_only_type(type)) return;
+    if (!fn_ || fn_->constexpr_kind != 3)
+        fatal(loc,"static variable of consteval-only type must be declared 'constexpr'");
+    // An uncalled immediate function or a path bypassing this declaration
+    // is valid. Only execution through the declaration fails evaluation.
+    Stmt* barrier = mk_stmt(StmtKind::Empty,loc);
+    barrier->ce_static_barrier = true;
+    group->list().push_back(barrier);
+}
+
 Stmt* Parser::local_decl() {
     SrcLoc loc = peek().loc();
     bool cond = exchange(ref_cond_decl_, false);
@@ -1897,7 +1928,7 @@ Stmt* Parser::local_decl() {
             Stmt* group = block_of({s}, loc);
             Var* hv = static_cast<Var*>(e->p);
             if (!hv->global || !tuple_like(hv->ty)) {
-                bind_names(hv, names, group->list(), loc);
+                bind_names(hv, names, group->list(), loc, false, -1, ds.is_constexpr && !ds.is_constinit);
                 return group;
             }
             Var* done = new_global("__sb.once." + std::to_string(static_counter_++), int_type);
@@ -1905,7 +1936,7 @@ Stmt* Parser::local_decl() {
             Stmt* once = mk_stmt(StmtKind::If, loc);
             once->expr = bin(ExprKind::Eq, int_type, var_ref(done, loc), int_lit(0, int_type, loc));
             once->body = block_of({expr_stmt(assign(var_ref(done, loc), int_lit(1, int_type, loc)), loc)}, loc);
-            bind_names(hv, names, once->body->list(), loc, true);
+            bind_names(hv, names, once->body->list(), loc, true, -1, ds.is_constexpr && !ds.is_constinit);
             group->list().push_back(once);
             return group;
         }
@@ -1952,7 +1983,11 @@ Stmt* Parser::local_decl() {
         group->list().push_back(d);
         if (Expr* t = flush_temps(tmark)) group->list().push_back(expr_stmt(t, loc));
         if (!by_ref) register_live(hidden);
-        bind_names(hidden, names, group->list(), loc, false, pack_at);
+        if (ds.is_constexpr && !ds.is_constinit && !by_ref && tuple_like(hidden->ty)) {
+            if (!const_eval_into(hidden, d->expr, hidden->data)) constexpr_failed(names.front(), loc);
+            hidden->const_agg = hidden->is_const = true;
+        }
+        bind_names(hidden, names, group->list(), loc, false, pack_at, ds.is_constexpr && !ds.is_constinit);
         expect(Tok::Semi);
         return group;
     }
@@ -1990,6 +2025,7 @@ Stmt* Parser::local_decl() {
                 ty = aligned_type(ty, ds.align);
             i64 alias = c_const ? Entry::c_const_typedef : alias_identity(name);
             Type* t = typedef_type(ty);
+            if (alias < 0) meta_typedef_name(t, name, spec_from);
             declare(name, EntryKind::Type, t, alias, dloc);
             if (alias < 0 && !lx_.annotation_tokens.empty())
                 meta_named_annotations({MetaKind::Type, t, usize(-alias)}, name, spec_from, decl_end);
@@ -2090,6 +2126,7 @@ Stmt* Parser::local_decl() {
             check_abstract(ty, name, dloc);
             Override sv_npi(ce_no_ptr_int_, !ds.is_constexpr);
             group->list().push_back(static_local(name, ty, dloc, ds, dcv, auto_first));
+            if (meta_info_ && !ds.is_constexpr) check_meta_static(group,ty,dloc);
         } else if (ds.is_static) {
             Pair<Var*, Var*>* fs = field_static();
             bool again = fs && fs->first;
@@ -2116,6 +2153,7 @@ Stmt* Parser::local_decl() {
             }
             ty = complete_array(ty, init);
             if (meta_info_ && ds.is_constexpr) check_consteval_result(ty, init, dloc);
+            if (meta_info_ && !ds.is_constexpr) check_meta_static(group,ty,dloc);
             if (cxx()) check_abstract(ty, name, dloc);
             g->ty = ty;
             native_inline_local(g, name, dloc);
@@ -2186,7 +2224,7 @@ Stmt* Parser::local_decl() {
                 u32 al = ds.align;
                 for (Type* t = ty; t; t = t->kind == TypeKind::Array ? t->base : nullptr)
                     al = max<u32>(al, t->align);
-                if (lex_options.native_object && !cxx() && !in_runtime())
+                if (host_vla_storage(ty))
                     d->expr = comma(pre, native_vla_init(v, ty, al, dloc));
                 else {
                     Expr* n = cast(bytes, long_type);
@@ -2194,6 +2232,8 @@ Stmt* Parser::local_decl() {
                                             : rt_call(HookId::rt_alloc, {n}, dloc);
                     d->expr = comma(pre, assign(var_ref(v, dloc), cast(storage, pt)));
                 }
+                if (lex_options.native_omp && al > 16) omp_storage_[v].align = al;
+                if (lex_options.native_omp && cxx() && (dcv & Var::obj_vol)) omp_storage_[v].vla_volatile = true;
                 if (accept(Tok::Assign)) {
                     expect(Tok::LBrace);
                     if (!is(Tok::RBrace))
@@ -2539,8 +2579,12 @@ void Parser::finish_local(const LocalDeclarator& ld) {
         && (!init || (init->kind == ExprKind::InitList && init->args().empty())))
         init = int_lit(0, meta_info_, dloc);
     if (meta_info_ && !in_runtime() && (!ds.is_constexpr || ds.is_constinit) && !consteval_depth_
-        && (!fn_ || fn_->constexpr_kind != 3) && consteval_only_type(ty))
-        fatal(dloc, "variable with a consteval-only type must be declared 'constexpr'");
+        && (!fn_ || fn_->constexpr_kind != 3) && consteval_only_type(ty)) {
+        if (fn_ && fn_->cls && fn_->cls->sd && fn_->cls->sd->is_closure && fn_->method == S_operator_call && !ds.is_constinit) {
+            fn_->constexpr_kind = 3;
+            escalated_.insert(fn_);
+        } else fatal(dloc, "variable with a consteval-only type must be declared 'constexpr'");
+    }
     if (ty->is_struct() && ty->sd && !ty->sd->complete && !ty->sd->lazy
         && !in_runtime()) [[unlikely]]
         diag_kind(DiagKind::IncompleteType, {{DiagEntity::Type, ty}}),
@@ -3412,14 +3456,16 @@ Stmt* Parser::statement_scoped() {
     usize saved_mark = stmt_temp_mark_;
     stmt_temp_mark_ = mark;
     Stmt* s = statement_inner();
-    if (meta_info_ && s->kind != StmtKind::Decl && s->kind != StmtKind::Return
+    // The last expression in a GNU statement expression supplies its
+    // value. Its enclosing expression decides whether it escapes.
+    bool tail = stmt_expr_level_ == int(nest_depth_) && s->kind == StmtKind::Expr && s->expr
+        && s->expr->ty->kind != TypeKind::Void && is(Tok::RBrace) && peek(1).kind == Tok::RParen;
+    if (meta_info_ && !tail && s->kind != StmtKind::Decl && s->kind != StmtKind::Return
         && (runtime_reflection(s->expr) || runtime_reflection(s->step_expr())))
         fatal(s->loc, "reflection requires a constant-evaluated context");
     stmt_temp_mark_ = saved_mark;
     Var* keep = nullptr;
-    if (stmt_expr_level_ == int(nest_depth_) && s->kind == StmtKind::Expr && s->expr
-        && s->expr->ty->kind != TypeKind::Void && is(Tok::RBrace) && peek(1).kind == Tok::RParen)
-        s = stmt_expr_tail(s, mark, &keep);
+    if (tail) s = stmt_expr_tail(s, mark, &keep);
     Expr* d = temps_.size() > mark ? flush_temps(mark) : nullptr;
     if (keep) temps_.push_back(keep);
     return d ? block_of({s, expr_stmt(d, s->loc)}, s->loc) : s;
@@ -3536,7 +3582,7 @@ Stmt* Parser::return_stmt(SrcLoc loc) {
     Expr* e = is(Tok::Semi) ? nullptr : is(Tok::LBrace) && cxx() ? initializer() : expression();
     if (runtime_reflection(e)) {
         if ((fn_->tmpl_inst && fn_->constexpr_kind == 2)
-            || (fn_->cls && fn_->cls->sd && fn_->cls->sd->is_closure && consteval_only_type(fn_->ty))) {
+            || (fn_->cls && fn_->cls->sd && fn_->cls->sd->is_closure)) {
             fn_->constexpr_kind = 3;
             escalated_.insert(fn_);
             i64 value;
@@ -4115,7 +4161,7 @@ Stmt* Parser::list_expansion() {
         Var* v = static_cast<Var*>(e->p);
         if (dcv) v->cv = dcv;
         if (Expr* t = flush_temps(tmark)) init->list().push_back(expr_stmt(t, dloc));
-        if (!bindings.empty()) bind_names(v, bindings, init->list(), dloc, false, pack_at);
+        if (!bindings.empty()) bind_names(v, bindings, init->list(), dloc, false, pack_at, ds.is_constexpr);
         ref_bound_prv_.resize(min(ref_bound_prv_.size(), prv));
         Stmt* part = close_scope_after(block_of({init, cond_body()}, loc), loc);
         result->list().push_back(part);
@@ -4279,6 +4325,16 @@ Stmt* Parser::omp_c_statement() {
     if (red) {
         Expr* count = native_c_host_call("GOMP_parallel_reductions", uint_type, std::move(args), loc);
         return expr_stmt(comma(closure, assign(deref(options[2], loc), count)), loc);
+    }
+    if ((task || loop) && !data->ty->sd->fields.empty()) {
+        const Field& last = data->ty->sd->fields.back();
+        if (interner().name(last.name) == "__ftl_omp_vlas") {
+            const Entry* e = lookup(interner().intern(loop ? "__ftl_omp_run_taskloop" : "__ftl_omp_run_task"));
+            if (!e || e->kind != EntryKind::Func) fatal(loc, "missing OpenMP task array support");
+            args[2] = decay(member(data, last));
+            Expr* invoke = call(static_cast<Func*>(e->p), std::move(args), loc);
+            return expr_stmt(comma(closure, invoke), loc);
+        }
     }
     StringView name = loop ? "GOMP_taskloop_ull" : task ? "GOMP_task" : teams ? "GOMP_teams_reg" : "GOMP_parallel";
     return expr_stmt(comma(closure, native_c_host_call(name, void_type, std::move(args), loc)), loc);
@@ -4997,8 +5053,13 @@ Stmt* Parser::statement_inner() {
         next();
         if (std_alias(n, true) || ranges_alias(n)) return mk_stmt(StmtKind::Empty, loc);
         int target = namespace_alias_target();
+        if (target == qual_std) {
+            if (lex_options.reflection && !in_runtime()) declare_namespace_alias(n, target, loc, true);
+            bind_std_alias(n, true);
+            return mk_stmt(StmtKind::Empty, loc);
+        }
         if (target < 0) fatal(loc, "unknown namespace in alias");
-        declare(n, EntryKind::Namespace, nullptr, target, loc);
+        declare_namespace_alias(n, target, loc, true);
         return mk_stmt(StmtKind::Empty, loc);
     }
     bool stmt_word = is(Tok::Ident) && (name_class(peek().sym) & NameStmt);
@@ -5469,7 +5530,7 @@ void Parser::extend_range_temps(usize tmark) {
             Override no_check(no_exc_check_, true);
             for (usize i : ext)
                 if (r.temps > i)
-                    if (++below; Expr* d = temp_destroy(temps_[i])) r.call->b = comma(d, r.call->b);
+                    if (++below; Expr* d = temp_destroy(temps_[i])) prepend_cleanup(r.call, d);
             r.temps -= below;
         }
     if (tmark < temps_.size()) temps_.resize(tmark);

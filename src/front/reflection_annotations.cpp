@@ -3,7 +3,8 @@
 
 Expr* Parser::meta_make_annotation(i64 constant, SrcLoc loc) {
     Type* t = meta_entities_[usize(constant - 1)].owner;
-    return reflect_entity({MetaKind::Annotation, t, ++next_annotation_, nullptr, constant}, loc);
+    meta_annotation_locations_.push_back(loc);
+    return reflect_entity({MetaKind::Annotation, t, meta_annotation_locations_.size(), nullptr, constant}, loc);
 }
 
 void Parser::meta_forbid_annotations(usize from, usize to, const char* reason) {
@@ -83,12 +84,12 @@ void Parser::meta_declaration_annotations(MetaEntity subject, usize at) {
             usize start = push_synthetic(tk);
             pos_ = start;
             do {
-                expect(Tok::Assign);
+                SrcLoc at = expect(Tok::Assign).loc();
                 Vec<Expr*> expressions;
                 if (!expand_pack(expressions)) expressions.push_back(conditional());
                 for (Expr* e : expressions) {
                     i64 value = const_int(reflect_constant_expr(e, e->loc));
-                    values.push_back(meta_make_annotation(value, e->loc));
+                    values.push_back(meta_make_annotation(value, at));
                 }
             } while (accept(Tok::Comma) && !is(Tok::Eof));
             if (!is(Tok::Eof)) fatal(peek().loc(), "invalid annotation");

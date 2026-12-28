@@ -273,6 +273,7 @@ struct StructDef {
     bool is_union = false;
     bool is_final = false;
     bool declared_as_class = false;
+    bool module_attached = false;
     bool hidden_fields = false;
     bool user_class = false, friends_unknown = false;
     u8 acc_paths = 0;
@@ -617,6 +618,7 @@ enum class StmtKind : u8 {
 struct Stmt {
     StmtKind kind;
     bool is_default = false;
+    bool ce_static_barrier = false;
     i8 likely = 0;
     u8 unroll = 0;
     u8 simd_call_lanes = 0;
@@ -901,7 +903,7 @@ inline bool native_host_libc(const Func* f) {
             || name == "strpbrk" || name == "labs" || name == "llabs");
 }
 
-bool native_aggregate_type(Type* t);
+bool native_aggregate_type(Type* t, bool result = false);
 bool native_owned_type(Type* t);
 
 // A prelude method on a private or GNU container can enter the host allocator or

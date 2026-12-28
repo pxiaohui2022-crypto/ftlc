@@ -13,14 +13,19 @@ String exception_reason{};
 UnorderedMap<u64, u32> exception_messages{};
 
 // For both user-constructed and library-thrown exceptions, copy the message
-// before a throwing call frame goes away. The UTF-8 and narrow views share
-// storage on the compiler's UTF-8 execution character set.
+// before a throwing call frame goes away. Place both views in one allocation
+// so a throw or rethrow always preserves a single lifetime for the message.
 i64 exception_object(SrcLoc loc, StringView text, i64 origin, i64 site) {
     Type* t = p->meta_exception_type(loc);
     u32 obj = new_lasting_block(t->size);
-    u32 buf = new_lasting_block(text.size() + 1);
+    String ordinary;
+    bool utf8 = lex_options.execution == ExecutionCharset::Utf8;
+    bool representable = utf8 || encode_execution(text, ordinary);
+    usize offset = utf8 ? 0 : text.size() + 1;
+    u32 buf = new_lasting_block(text.size() + 1 + (!utf8 && representable ? ordinary.size() + 1 : 0));
     if (!ok) return 0;
     if (!text.empty()) std::memcpy(data(buf), text.data(), text.size());
+    if (representable && !ordinary.empty()) std::memcpy(data(buf) + offset, ordinary.data(), ordinary.size());
     exception_messages[obj] = buf;
     mem[buf].written = mem[buf].is_const = true;
     i64 address = ptr_of(obj);
@@ -30,7 +35,8 @@ i64 exception_object(SrcLoc loc, StringView text, i64 origin, i64 site) {
     for (const Field& field : t->sd->fields) {
         StringView name = interner().name(field.name);
         i64 slot = address + field.offset;
-        if (name == "__text" || name == "__utf8") store(slot, field.ty, ptr_of(buf));
+        if (name == "__text") store(slot, field.ty, representable ? ptr_of(buf, offset) : 0);
+        else if (name == "__utf8") store(slot, field.ty, ptr_of(buf));
         else if (name == "__length") store(slot, field.ty, i64(text.size()));
         else if (name == "__origin") store(slot, field.ty, origin);
         else if (name == "__site") {
@@ -41,8 +47,8 @@ i64 exception_object(SrcLoc loc, StringView text, i64 origin, i64 site) {
                 String fn = cur_fn ? p->pretty_name(cur_fn) : String();
                 const auto& fields = field.ty->sd->fields;
                 if (fields.size() != 4) return hard_fail(), 0;
-                store(slot + fields[0].offset, fields[0].ty, str_addr(p->str_literal(file, loc)->ival));
-                store(slot + fields[1].offset, fields[1].ty, str_addr(p->str_literal(fn, loc)->ival));
+                store(slot + fields[0].offset, fields[0].ty, str_addr(p->execution_literal(file, loc)->ival));
+                store(slot + fields[1].offset, fields[1].ty, str_addr(p->execution_literal(fn, loc)->ival));
                 store(slot + fields[2].offset, fields[2].ty, line);
                 store(slot + fields[3].offset, fields[3].ty, loc.col);
             }
@@ -54,10 +60,12 @@ i64 exception_object(SrcLoc loc, StringView text, i64 origin, i64 site) {
 i64 make_exception(Expr* e) {
     i64 data = eval(e->a);
     i64 length = -1;
+    Type* element = e->a->ty->base;
     if (!ok) return 0;
     if (e->a->ty->is_class()) {
         const auto& fields = e->a->ty->sd->fields;
         if (fields.size() != 2) return hard_fail(), 0;
+        element = fields[0].ty->base;
         length = load(data + fields[1].offset, fields[1].ty);
         data = load(data + fields[0].offset, fields[0].ty);
         if (length < 0 || u64(length) > eval_max_block_bytes) return hard_fail(), 0;
@@ -68,6 +76,8 @@ i64 make_exception(Expr* e) {
         if (length < 0 && !c) break;
         text.push_back(c);
     }
+    if (lex_options.execution != ExecutionCharset::Utf8 && element && Types::unqual(element) == Types::char_type)
+        text = execution_to_utf8(text);
     const auto& args = e->b->cargs();
     i64 from = eval(args[0]), site = args.size() == 2 ? eval(args[1]) : 0;
     return ok ? exception_object(e->loc, text, from, site) : 0;
@@ -119,7 +129,7 @@ i64 throw_value(Expr* point) {
         if (!ok) return 0;
         if (t == p->meta_exception_) {
             for (const Field& field : t->sd->fields) {
-                if (interner().name(field.name) != "__text") continue;
+                if (interner().name(field.name) != "__utf8") continue;
                 i64 text = load(obj + field.offset, field.ty);
                 if (!ok || blk_of(text) >= mem.size()) return hard_fail(), 0;
                 // A throw creates a distinct copy, also when the source
@@ -130,7 +140,9 @@ i64 throw_value(Expr* point) {
                 copy(ptr_of(dest), text, mem[source].size);
                 for (const Field& view : t->sd->fields) {
                     StringView name = interner().name(view.name);
-                    if (name == "__text" || name == "__utf8") store(obj + view.offset, view.ty, ptr_of(dest));
+                    if (name != "__text" && name != "__utf8") continue;
+                    i64 old = load(obj + view.offset, view.ty);
+                    if (old) store(obj + view.offset, view.ty, ptr_of(dest, old - text));
                 }
                 exception_messages[u32(blk_of(obj))] = dest;
                 break;

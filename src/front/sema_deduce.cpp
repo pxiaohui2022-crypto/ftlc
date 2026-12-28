@@ -865,8 +865,11 @@ Type* Parser::ctad_deduce_alias(Type* ph, Vec<Expr*>& args, SrcLoc loc, bool par
     bool pack = any_of(ph->tmpl->params, [](const TParamDef& q) { return q.is_pack; });
     for (usize i = 0; !pack && i < ph->base->params.size() && i < ph->tmpl->params.size(); ++i) {
         Type* p = ph->base->params[i];
-        if (p->kind == TypeKind::Void ? !p->vph && !ph->tmpl->params[i].is_type : !is_dependent(p))
-            fixed.push_back({i, p->kind == TypeKind::Void ? Deduction::elem_targ(p) : TArg{p, 0}});
+        // A void type argument and an encoded non-type argument share the
+        // same type kind. The primary template determines which this is.
+        bool value = p->kind == TypeKind::Void && !ph->tmpl->params[i].is_type;
+        if (value ? !p->vph : !is_dependent(p))
+            fixed.push_back({i, value ? Deduction::elem_targ(p) : TArg{p, 0}});
         else if (p->kind != TypeKind::Void && p->kind != TypeKind::TParam && (p = ctad_subst(p, at)))
             fixed.push_back({i, TArg{p, 0}});
     }

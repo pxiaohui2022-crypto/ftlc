@@ -381,6 +381,20 @@ ParamCv Parser::param_cv(Type* fty, const Vec<Var*>& params) {
     return pcv;
 }
 
+bool Parser::same_header_default(u32 before, u32 current) const {
+    if (!parse_setup.native_header_at) return false;
+    auto a = header_default_ends_.find(before), b = header_default_ends_.find(current);
+    if (a == header_default_ends_.end() || b == header_default_ends_.end()
+        || a->second-before != b->second-current) return false;
+    SrcLoc previous = toks_[before].loc();
+    auto unit = parse_setup.native_header_at(toks_[current].loc());
+    if (unit.empty() || unit == parse_setup.native_header_at(previous)
+        || !parse_setup.native_module_at(previous).empty() || parse_setup.native_module_imported(previous)) return false;
+    for (usize i = 0; i < a->second-before; ++i)
+        if (!tu_same_token(toks_[before+i], toks_[current+i])) return false;
+    return true;
+}
+
 void Parser::set_defaults(Func* f, Vec<Var*>& params) {
     if (params.size() < f->hidden) return;
     // A declaration without a body has no LazyBody to retain its parameter names.
@@ -395,10 +409,12 @@ void Parser::set_defaults(Func* f, Vec<Var*>& params) {
     bool check = cxx() && !f->runtime && !in_runtime();
     for (usize i = 0; i < n; ++i)
         if (u32 d = params[f->hidden + i]->dflt_pos) {
-            if (check && f->defaults[i] && f->defaults[i] != d && f->defaults[i] >= tu_start_)
+            if (check && f->defaults[i] && f->defaults[i] != d && f->defaults[i] >= tu_start_) {
+                if (same_header_default(f->defaults[i], d)) continue;
                 fatal(params[f->hidden + i]->loc.line ? params[f->hidden + i]->loc : f->loc,
                       "redefinition of default argument for parameter %zu of '%s'", i + 1,
                       String(interner().name(f->name)).c_str());
+            }
             f->defaults[i] = d;
         }
     if (!check || f->tmpl_inst || in_template_code() || !instantiating_.empty() || class_inst_depth_) return;
@@ -2796,7 +2812,7 @@ Expr* Parser::default_arg(Func* f, u32 pos, SrcLoc use) {
     while (lex && lex->sd->is_closure && lex->sd->closure_of && lex->sd->closure_of->cls) lex = lex->sd->closure_of->cls;
     if (lex) names_nothing ? class_scope_complete(lex) : enter_class_scope(lex);
     if (lex || !keep) cur_class_ = lex, this_var_ = nullptr;
-    if (!keep) body_class_ = nullptr;
+    if (f->cls || !keep) body_class_ = f->cls;
     Override sv_fr(friend_class_, keep ? friend_class_ : nullptr), sv_init(init_class_, keep ? init_class_ : nullptr);
     auto it = dflt_params_.find(pos);
     bool params_scope = it != dflt_params_.end() && !f->inst_of && !(f->lazy && !f->lazy->bindings.empty());

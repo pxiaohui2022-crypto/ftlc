@@ -335,6 +335,23 @@ template <class T, T... I> struct integer_sequence {
   using value_type = T;
   static constexpr unsigned long size() { return sizeof...(I); }
 };
+template <class T, T... V> requires (__builtin_ftl_cxx26())
+struct tuple_size<integer_sequence<T, V...>> : integral_constant<unsigned long, sizeof...(V)> {};
+template <unsigned long I, class T, T... V> requires (__builtin_ftl_cxx26())
+struct tuple_element<I, integer_sequence<T, V...>> {
+  static_assert(I < sizeof...(V));
+  using type = T;
+};
+template <unsigned long I, class T, T... V> requires (__builtin_ftl_cxx26())
+struct tuple_element<I, const integer_sequence<T, V...>> {
+  static_assert(I < sizeof...(V));
+  using type = T;
+};
+template <unsigned long I, class T, T... V> requires (__builtin_ftl_cxx26())
+constexpr T get(integer_sequence<T, V...>) noexcept {
+  static_assert(I < sizeof...(V));
+  return V...[I];
+}
 template <unsigned long... I> using index_sequence = integer_sequence<unsigned long, I...>;
 template <class T, T N> struct __ftl_make_seq {};
 template <class T, T N> using make_integer_sequence = typename __ftl_make_seq<T, N>::type;

@@ -793,7 +793,15 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         if (!match_counts(b, c)) return false;
         bool permutable = simd_loop_ && !arms_.arm && !sums_.empty() && counts_.empty()
             && none_of(sums_, [](const Sum& sum) { return !sum.simd; });
-        if (rev_ && (!sums_.empty() || arms_.arm)) return false;
+        if (rev_ && arms_.arm) return false;
+        if (rev_ && !sums_.empty()) {
+            // Reverse unit-stride loads cover a contiguous vector with the
+            // same lane permutation in each stream. A read-only OpenMP sum
+            // can consume that order without shuffling the vectors.
+            if (!permutable) return false;
+            for (Inst* i : b->insts)
+                if (i->op == Op::Store || i->op == Op::Call) return false;
+        }
         if (permutable && !walk_ && !rev_ && vt_ == Ty::V256) {
             SimdIndex index;
             if (index.match(b, c, shift_)) simd_index_ = std::move(index);

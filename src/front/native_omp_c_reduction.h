@@ -73,6 +73,7 @@ static inline void __ftl_omp_c_dim(unsigned long* first,unsigned long* count,
         String array(interner().name(v.var.sym));
         emit(v.type+"* "+v.outside+"="+array+";");
         emit("unsigned long "+r.lo()+"=0, "+r.count()+"=1;");
+        String shift;
         bool multiple=false;
         for (usize k=0;k<r.dims.size();++k) {
             const auto& d=r.dims[k];
@@ -102,13 +103,16 @@ static inline void __ftl_omp_c_dim(unsigned long* first,unsigned long* count,
             else copy(d.length);
             emit(");");
             emit(omp_c_integral(lo)+omp_c_integral(n));
-            if (!r.task || k || !d.single) emit("if ("+lo+"<0) __builtin_trap();");
+            if (r.task && !k && !d.lower.empty() && !literal(d.lower))
+                shift=task_shift(r,lo,ptr,"sizeof("+v.type+")/sizeof("+r.policy()+")");
+            else emit("if ("+lo+"<0) __builtin_trap();");
             emit("if ("+n+"<=0) __builtin_trap();");
             emit("__ftl_omp_c_dim(&"+r.lo()+",&"+r.count()+","+lo+","+n+","+extent+");");
             array+="[0]";
         }
         String width="(sizeof("+array+")/sizeof("+r.policy()+"))";
         emit("__ftl_omp_c_dim(&"+r.lo()+",&"+r.count()+",0,"+width+","+width+");");
+        if (!shift.empty()) emit(r.lo()+"+="+shift+";");
     }
     template<class Item> void c_bind(Item& v,usize p,bool& sync) {
         auto& r=v.red;

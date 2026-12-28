@@ -322,6 +322,23 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
                 }
         args[i] = i < ps.size() ? convert_arg(args[i], ps[i]) : promote_vararg(args[i]);
     }
+    if (lex_options.native_object && f->c_runtime && !f->ns && !f->method && !f->user_def
+        && !in_runtime() && !unevaluated()) {
+        StringView name = interner().name(f->name);
+        if (name == "pthread_create" || name == "pthread_join" || name == "pthread_detach"
+            || name == "pthread_self" || name == "pthread_equal") {
+            // A thread that can enter libgomp must belong to the host
+            // thread runtime. Only pthread_t and scalar pointers have a
+            // compatible ABI here. The prelude's attribute object does not.
+            if (name == "pthread_create" && (args.size() != 4 || !null_ptr_const(args[1])))
+                fatal(loc, "--native-object: pthread_create requires null thread attributes");
+            Func* host = internal_func(f->name, f->ty->base, ps);
+            host->extern_c = true;
+            host->strict_noexcept = name != "pthread_join";
+            e->fn = host;
+            use(host);
+        }
+    }
     if (packs_varargs(f) && !unevaluated() && lex_options.native_object && !in_runtime()) {
         StringView name = interner().name(f->name);
         bool external = !f->runtime && !f->body && !f->hidden && !f->cls && !f->native_indirect
@@ -336,28 +353,30 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
             use(e->fn);
         } else args = pack_varargs(std::move(args), ps.size(), loc);
     } else if (packs_varargs(f) && !unevaluated()) args = pack_varargs(std::move(args), ps.size(), loc);
-    if (e->b && !temps_.empty()) {
-        note_exc_first();
-        usize outer = 0, from = 0;
-        for (usize i = exc_boundary_; i < live_.size(); ++i)
-            if (Var* t = live_[i].after_temp)
-                for (usize j = temps_.size(); j-- > outer;)
-                    if (temps_[j] == t) {
-                        outer = j + 1, from = i;
-                        break;
-                    }
-        Expr* slot = nullptr;
-        if (outer) {
-            slot = int_lit(0, int_type, loc);
-            e->b = comma(comma(exc_destroys(from), slot), exc_destroys(exc_boundary_, from));
-        }
-        exc_calls_.push_back({e, fn_, temps_.size(), nullptr, outer, slot});
-    }
+    if (e->b && !temps_.empty()) register_exc_temps(e);
     e->set_args(std::move(args));
     // A constructor's destination is not a discarded void expression.
     // construct() evaluates it with its storage in immediate_construct.
     if (f->constexpr_kind == 3 && !f->is_ctor && cxx()) return immediate_call(e);
     return e;
+}
+
+void Parser::register_exc_temps(Expr* e) {
+    note_exc_first();
+    usize outer = 0, from = 0;
+    for (usize i = exc_boundary_; i < live_.size(); ++i)
+        if (Var* t = live_[i].after_temp)
+            for (usize j = temps_.size(); j-- > outer;)
+                if (temps_[j] == t) {
+                    outer = j + 1, from = i;
+                    break;
+                }
+    Expr* slot = nullptr;
+    if (outer) {
+        slot = int_lit(0, int_type, e->loc);
+        cleanup_slot(e) = comma(comma(exc_destroys(from), slot), exc_destroys(exc_boundary_, from));
+    }
+    exc_calls_.push_back({e, fn_, temps_.size(), nullptr, outer, slot});
 }
 
 Expr* Parser::immediate_construct(Type* cls, Expr* obj, Expr* c, const Vec<Expr*>& args, SrcLoc loc) {
@@ -2290,7 +2309,14 @@ Expr* Parser::ub_index(Expr* base, Expr* idx, SrcLoc loc) {
 
 Expr* Parser::size_expr(Type* t) {
     if (!has_vla(t)) return int_lit(t->size, ulong_type);
-    Expr* n = t->vla ? cast(t->vla, ulong_type) : int_lit(t->count, ulong_type);
+    Expr* bound = t->vla;
+    // An iterator type can come from a typedef or decltype in the parent
+    // function. Scale pointer arithmetic by the frozen worker-side extent.
+    if (lex_options.native_omp && cxx() && bound && bound->kind == ExprKind::Var
+        && bound->var->is_temp && !lambdas_.empty() && fn_ == lambdas_.back()->fn
+        && !contains(fn_->locals, bound->var))
+        bound = captured_ref(bound->var, lambdas_.size()-1, bound->loc, true);
+    Expr* n = bound ? cast(bound, ulong_type) : int_lit(t->count, ulong_type);
     return bin(ExprKind::Mul, ulong_type, n, size_expr(t->base));
 }
 

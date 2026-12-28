@@ -582,7 +582,7 @@ Expr* Parser::conditional_parse(Expr* c) {
     else {
         int known = bounds_cond(c);
         bounds_quiet_ += known == 0;
-        Override inactive(meta_inactive_arm_, selected == 0 ? fn_ : meta_inactive_arm_);
+        Override inactive(meta_inactive_arm_, selected == 0 ? meta_eval_scope() : meta_inactive_arm_);
         a = expression();
         bounds_quiet_ -= known == 0;
     }
@@ -593,7 +593,7 @@ Expr* Parser::conditional_parse(Expr* c) {
     bounds_quiet_ += known_b == 1;
     Expr* b;
     {
-        Override inactive(meta_inactive_arm_, selected == 1 ? fn_ : meta_inactive_arm_);
+        Override inactive(meta_inactive_arm_, selected == 1 ? meta_eval_scope() : meta_inactive_arm_);
         b = assignment();
     }
     bounds_quiet_ -= known_b == 1;
@@ -1431,7 +1431,7 @@ Expr* Parser::binary_expr(int min_prec, bool spaceship_rhs, int fold) {
         Expr* r;
         if (meta_info_ && (op == ExprKind::LogAnd || op == ExprKind::LogOr)
             && meta_condition(l) == (op == ExprKind::LogOr)) {
-            Override inactive(meta_inactive_arm_, fn_);
+            Override inactive(meta_inactive_arm_, meta_eval_scope());
             r = rhs();
         } else r = rhs();
         l = finish_binary(op, l, r, {loc, l_start, op_at, r0, temps_.size()});
@@ -2548,6 +2548,24 @@ Expr* Parser::postfix_full(Expr* e) {
                 }
             }
             if (!lib && is(Tok::Lt) && e->ty->is_class()) {
+                // A static data member template can be named through an
+                // object. The discarded object expression is still evaluated.
+                bool ambiguous = false;
+                Type* owner = class_or_base(e->ty, [&](Type* c) {
+                    complete_lazy(c);
+                    lazy_named(c->sd, name);
+                    return declares_member(c->sd, name);
+                }, &ambiguous);
+                TemplateDef* variable = nullptr;
+                if (owner) for (auto& [sym, td] : owner->sd->nested_templates)
+                    if (sym == name && td->is_var) variable = td;
+                if (variable) {
+                    if (ambiguous) fatal(loc, "ambiguous member template '{}'", interner().name(name));
+                    check_member_access(e->ty, name, loc);
+                    Expr* value = var_template_ref(variable, loc);
+                    e = is_pure(e) ? value : comma(e, value);
+                    continue;
+                }
                 Vec<TemplateDef*> tds;
                 Expr* obj = e;
                 if (TemplateDef* td = member_templates_of(obj, name, tds, loc)) {
@@ -3310,6 +3328,11 @@ Expr* Parser::primary_cxx_local() {
     if (pending(sym)) return nullptr;
     const Entry* e = lookup(sym);
     if (!e) return after == Tok::LParen ? primary_cxx_method_call(sym) : primary_cxx_field(sym);
+    if (default_arg_fn_ && e->depth == 0 && cur_class_ && !this_var_)
+        if (Expr* m = unevaluated_field(sym, id.loc())) {
+            next();
+            return m;
+        }
     if (after == Tok::LParen) return nullptr;
     if (e->kind == EntryKind::EnumConst || (e->kind == EntryKind::Var && e->depth == 0)) {
         auto member_rules = [&] {
@@ -3387,7 +3410,7 @@ Expr* Parser::unevaluated_field(u32 sym, SrcLoc loc) {
             const VBase* via = nullptr;
             const Field* f = find_field(bc, sym, &off, &via);
             if (f && !f->bit_width && !via) {
-                if (fn_ && !unevaluated() && !no_exc_check_ && !sfinae_ && !in_template_code()
+                if ((fn_ || default_arg_fn_) && !unevaluated() && !no_exc_check_ && !sfinae_ && !in_template_code()
                     && !in_runtime()) [[unlikely]]
                     fatal(loc, "invalid use of non-static data member '{}::{}'", Types::display(bc),
                           String(interner().name(sym)));
@@ -3619,7 +3642,8 @@ Expr* Parser::primary_member_paths(const Token& id, const Entry* e, bool qualifi
             next();
             return m;
         }
-        if (Expr* m = unevaluated() && peek(1).kind != Tok::LParen ? unevaluated_field(id.sym, loc) : nullptr) {
+        if (Expr* m = (unevaluated() || default_arg_fn_) && peek(1).kind != Tok::LParen
+                ? unevaluated_field(id.sym, loc) : nullptr) {
             next();
             return m;
         }
@@ -3824,6 +3848,13 @@ Expr* Parser::string_literal(const Token& t, SrcLoc loc) {
         return udl_suffix(var_ref(g, loc), loc, i64(cps.size()));
     }
     Type* elem = !(t.suffix & SufStr8) ? char_type : cxx() ? char8_type : c_stdc_version > 201710 ? uchar_type : char_type;
+    // Keep preprocessing text, asm, linkage and unevaluated strings in
+    // source encoding. Concatenation has already selected the final prefix.
+    if (elem == char_type && !(t.suffix & SufStr8) && lex_options.execution != ExecutionCharset::Utf8 && !in_runtime()) {
+        auto it = lx_.numeric_escapes.find(t.str);
+        auto* offsets = it == lx_.numeric_escapes.end() ? nullptr : &it->second;
+        return udl_suffix(execution_literal(lx_.strings[t.str], loc, offsets), loc);
+    }
     Expr* e = mk(ExprKind::Str, array(elem, i64(lx_.strings[t.str].size()) + 1), loc);
     e->ival = t.str;
     return udl_suffix(e, loc);
@@ -4084,6 +4115,7 @@ Expr* Parser::concept_id_expr(SrcLoc loc) {
 }
 
 Expr* Parser::primary_full(int pre_ns) {
+    bool spliced_scope = pre_ns != qual_none;
     usize memo_at = SIZE_MAX;
     u32 memo_sym = 0;
     const Entry* memo_e = nullptr;
@@ -4410,6 +4442,18 @@ Expr* Parser::primary_full(int pre_ns) {
         type_lookup_ = false;
         if (t && (t->kind == EntryKind::Type || t->kind == EntryKind::Template)) e = t;
     }
+    // A non-template introduced by a using-declaration may be the last
+    // entry of a mixed overload set. Explicit arguments select templates.
+    if (cxx() && e && !e->depth && !e->rt && e->kind == EntryKind::Func && peek(1).kind == Tok::Lt
+        && e->ns != static_cast<Func*>(e->p)->ns && id.sym < table_.size())
+        for (const Entry& o : table_[id.sym])
+            if (!o.depth && !o.member && !o.rt && o.ns == e->ns && o.kind == EntryKind::Template) {
+                TemplateDef* td = static_cast<TemplateDef*>(o.p);
+                if (!td->is_class && !td->is_var && !td->is_alias) {
+                    e = &o;
+                    break;
+                }
+            }
     Entry e_copy{};
     if (e) {
         e_copy = *e;
@@ -4852,11 +4896,15 @@ Expr* Parser::primary_full(int pre_ns) {
     }
     bool decl_class = decl_ty && decl_ty->kind == TypeKind::Struct;
     bool class_template = e && e->kind == EntryKind::Template;
-    auto from_qualifiers = [&](bool global_ns) {
-        usize at = pos_;
-        if (!(qns > 0 || (global_ns && qns == 0) || (qns == qual_std && std_name_hidden(e)))) return;
-        if (at != qual_start) pos_ = qual_start;
-        else if (q0_start < at) pos_ = q0_start;
+    auto type_prefix = [&](bool global_ns) {
+        // A spliced namespace has already been evaluated. Its prefix
+        // cannot be recovered by rewinding to the first written identifier.
+        if (spliced_scope) return qns;
+        if (qns > 0 || (global_ns && qns == 0) || (qns == qual_std && std_name_hidden(e))) {
+            if (pos_ != qual_start) pos_ = qual_start;
+            else if (q0_start < pos_) pos_ = q0_start;
+        }
+        return qual_none;
     };
     if (class_template && e->rt && !static_cast<TemplateDef*>(e->p)->program_spec && peek(1).kind == Tok::Lt
         && (qns == qual_none || qns == qual_std) && (name.starts_with("is_") || name.starts_with("has_"))) {
@@ -4876,8 +4924,7 @@ Expr* Parser::primary_full(int pre_ns) {
                    && !cls->sd->nested_named(peek().sym))
                 pos_ += 2;
         } else if (class_template || (static_cast<Type*>(e->p)->is_class() && peek(1).kind == Tok::Lt)) {
-            from_qualifiers(false);
-            Type* t = decl_spec().ty;
+            Type* t = decl_spec(type_prefix(false)).ty;
             if (t->kind == TypeKind::Dep && !t->tmpl && toks_[pos_ - 2].kind == Tok::ColonColon && !is(Tok::LParen)
                 && !is(Tok::LBrace))
                 return in_pattern_ ? dependent_value_ref(loc) : int_lit(1, bool_type, loc);
@@ -4900,9 +4947,9 @@ Expr* Parser::primary_full(int pre_ns) {
                 || (e->kind == EntryKind::Type
                     && (static_cast<Type*>(e->p)->is_class()
                         || static_cast<Type*>(e->p)->is_string()))))) {
-        from_qualifiers(true);
+        int prefix = type_prefix(true);
         SrcLoc name_at = peek().loc();
-        DeclSpec fds = decl_spec();
+        DeclSpec fds = decl_spec(prefix);
         Type* ty = fds.ty;
         if (is(Tok::LParen)) warn_deprecated_class(ty, name_at);
         if (Expr* sw = vector_static_swap(ty, loc)) return sw;
@@ -4946,8 +4993,7 @@ Expr* Parser::primary_full(int pre_ns) {
         return dependent_value_ref(loc);
     }
     if ((e && e->kind == EntryKind::Type) || decl_ty) {
-        from_qualifiers(true);
-        Type* ty = decl_spec().ty;
+        Type* ty = decl_spec(type_prefix(true)).ty;
         if (cxx() && ty->is_owning() && (is(Tok::LParen) || is(Tok::LBrace))) return lib_functional_cast(ty, loc);
         if (cxx() && is(Tok::LBrace) && ty->kind == TypeKind::Array)
             return array_prvalue(ty, initializer(), loc);
@@ -5097,11 +5143,11 @@ Expr* Parser::primary_full(int pre_ns) {
         return r;
     }
     next();
-    if ((name == "__func__" || name == "__FUNCTION__") && fn_) return str_literal(func_name(), loc);
+    if ((name == "__func__" || name == "__FUNCTION__") && fn_) return execution_literal(func_name(), loc);
     if ((name == "__null" || name == "NULL") && cxx()) return int_lit(0, long_type, loc);
     if (name == "__PRETTY_FUNCTION__") {
-        if (!fn_ || func_name().empty()) return str_literal("top level", loc);
-        return str_literal(cxx() ? pretty_name(fn_) : func_name(), loc);
+        if (!fn_ || func_name().empty()) return execution_literal("top level", loc);
+        return execution_literal(cxx() ? pretty_name(fn_) : func_name(), loc);
     }
     if (name == "NULL" || name == "RTLD_DEFAULT") return int_lit(0, ptr(void_type), loc);
     if (name == "MB_CUR_MAX") return rt_call(HookId::rt_mb_cur_max, {}, loc);

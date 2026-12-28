@@ -112,12 +112,50 @@ EOF
         diff -u g.nm f.nm
     done
 done
+# An ordinary template named array must retain its own identity. Link three
+# overloads to check the names as well as the independent layouts.
+cat >distinct.h <<'EOF'
+#include <array>
+namespace fake { template<class T, unsigned long N> struct array { T __a[N]; }; }
+template<class T, unsigned long N> struct array { T data[N]; };
+int pick(fake::array<double,3>);
+int pick(std::array<double,3>);
+int pick(const array<double,3>&);
+EOF
+cat >distinct.cpp <<'EOF'
+#include "distinct.h"
+int pick(fake::array<double,3> a){return int(a.__a[0]);}
+int pick(std::array<double,3> a){return int(a[1]);}
+int pick(const array<double,3>& a){return int(a.data[2]);}
+EOF
+cat >unique.cpp <<'EOF'
+#include "distinct.h"
+int main(){
+    fake::array<double,3> x{{3,7,9}};
+    std::array<double,3> y{{3,7,9}};
+    array<double,3> z{{3,7,9}};
+    return pick(x)!=3 || pick(y)!=7 || pick(z)!=9;
+}
+EOF
+for unit in distinct unique; do
+    "$host" -std=c++23 -c "$unit.cpp" -o "$unit.g.o"
+    "$c" --native-link -fnative-cxx -std=c++23 -c "$unit.cpp" -o "$unit.f.o"
+done
+for side in f g; do
+    nm -g -P --defined-only "distinct.$side.o" | awk '$2=="T"{print $1}' | sort >"$side.nm"
+done
+test "$(wc -l <g.nm)" -eq 3
+cmp g.nm f.nm
+"$host" distinct.f.o unique.g.o -o run
+./run
+"$host" distinct.g.o unique.f.o -o run
+./run
 for code in 'int bad(std::array<double,0> a){ return int(a.size()); }' \
             'struct X { int n; ~X(); }; int bad(std::array<X,3> a) { return a[0].n; }' \
             'struct alignas(32) X { int n; }; int bad(const std::array<X,3>& a) { return a[0].n; }' \
-            'namespace fake { template<class T, unsigned long N> struct array { T __a[N]; }; }
+            'namespace fake { template<class T, unsigned long N> struct array { T __a[N]; ~array(){} }; }
              int bad(fake::array<double,3> a) { return int(a.__a[0]); }' \
-            'template<class T, unsigned long N> struct array { T data[N]; };
+            'template<class T, unsigned long N> struct array { T data[N]; int flags:1; };
              int bad(const array<double,3>& a) { return int(a.data[0]); }'; do
     printf '#include <array>\n%s\n' "$code" > bad.cpp
     if "$c" --native-link -fnative-cxx -std=c++23 -c bad.cpp -o bad.o 2>err; then exit 1; fi

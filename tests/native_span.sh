@@ -90,11 +90,47 @@ EOF
         diff -u g.nm f.nm
     done
 done
+# Ordinary pointer/length templates are not aliases of std::span.
+cat >distinct.h <<'EOF'
+#include <span>
+namespace fake {
+    template<class T, unsigned long N=(unsigned long)-1> struct span {T* p;long n;};
+}
+int pick(fake::span<int>);
+int pick(std::span<int>);
+EOF
+cat >distinct.cpp <<'EOF'
+#include "distinct.h"
+int pick(fake::span<int> a){return *a.p;}
+int pick(std::span<int> a){return a[1];}
+EOF
+cat >unique.cpp <<'EOF'
+#include "distinct.h"
+int main(){
+    int data[]={3,7,9};
+    fake::span<int> x{data,3};
+    std::span<int> y(data,3);
+    return pick(x)!=3 || pick(y)!=7;
+}
+EOF
+for unit in distinct unique; do
+    "$host" -std=c++23 -c "$unit.cpp" -o "$unit.g.o"
+    "$c" --native-link -fnative-cxx -std=c++23 -c "$unit.cpp" -o "$unit.f.o"
+done
+for side in f g; do
+    nm -g -P --defined-only "distinct.$side.o" | awk '$2=="T"{print $1}' | sort >"$side.nm"
+done
+test "$(wc -l <g.nm)" -eq 2
+cmp g.nm f.nm
+"$host" distinct.f.o unique.g.o -o run
+./run
+"$host" distinct.g.o unique.f.o -o run
+./run
 for code in 'int bad(std::span<int,3> a) { return a[0]; }' \
             'int bad(const std::span<int,0>& a) { return a.size(); }' \
             'struct X { int data; }; int bad(std::span<X> a) { return a[0].data; }' \
             'namespace fake { template<class T, unsigned long N = (unsigned long)-1>
-             struct span { T* p; long n; }; } int bad(fake::span<int> a) { return *a.p; }' \
+             struct span { T* p; [[no_unique_address]] long n; }; } int bad(fake::span<int> a) { return *a.p; }' \
             'struct X { int* p; [[no_unique_address]] long n; }; int bad(X a) { return *a.p; }'; do
     printf '#include <span>\n%s\n' "$code" > bad.cpp
     if "$c" --native-link -fnative-cxx -std=c++23 -c bad.cpp -o bad.o 2>err; then exit 1; fi

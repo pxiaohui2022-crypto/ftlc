@@ -183,6 +183,7 @@ struct alignas(64) Inst {
     bool simd_narrow : 1 = false;
     bool fresh : 1 = false;
     bool lifetime : 1 = false;
+    bool paired_result : 1 = false;
     u8 simd_call_lanes = 0;
     u8 tbaa = 0;
     bool boolean = false;

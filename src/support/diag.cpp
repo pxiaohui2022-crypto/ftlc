@@ -52,7 +52,8 @@ Diagnostic build(bool is_error, const char* flag, SrcLoc loc, String msg, int ta
     Pending p = std::move(d.pend);
     d.pend = Pending{};
     Diagnostic& g = p.d;
-    g.severity = is_error ? DiagSeverity::Error : DiagSeverity::Warning;
+    if (is_error || g.severity != DiagSeverity::Note)
+        g.severity = is_error ? DiagSeverity::Error : DiagSeverity::Warning;
     g.flag = flag;
     g.warn = tag;
     g.message = std::move(msg);
@@ -776,17 +777,18 @@ void bail() {
 void diag_report(Diagnostic g) {
     DiagState& d = diag_state();
     bool is_error = g.severity == DiagSeverity::Error;
-    if (soft_depth > 0 || (!is_error && (d.warn_none || !d.src))) return;
-    u8 pragma = is_error ? PragmaNone : pragma_level(g.flag, g.loc);
+    bool is_warning = g.severity == DiagSeverity::Warning;
+    if (soft_depth > 0 || (is_warning && d.warn_none) || (!is_error && !d.src)) return;
+    u8 pragma = is_warning ? pragma_level(g.flag, g.loc) : PragmaNone;
     if (pragma == PragmaIgnored) return;
     if (is_error) {
         if (int c = error_at(g.loc)) return suppress_follow_on(c);
         count_error(g.loc);
     }
     const char* flag = g.flag;
-    bool as_error = !is_error && (pragma ? pragma == PragmaError : warning_is_error(flag));
+    bool as_error = is_warning && (pragma ? pragma == PragmaError : warning_is_error(flag));
     if (as_error) ++d.errors, ++d.warning_errors;
-    else if (!is_error) ++d.warnings;
+    else if (is_warning) ++d.warnings;
     SrcLoc loc = g.loc;
     int warn = g.warn;
     String msg = std::move(g.message);

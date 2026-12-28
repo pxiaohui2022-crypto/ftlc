@@ -184,6 +184,9 @@ struct OmpRedItem {
     struct Dimension {
         Vec<Token> lower, length;
         bool single=false;
+        bool negative_low() const {
+            return lower.size()==2 && lower[0].kind==Tok::Minus && lower[1].kind==Tok::IntLit && lower[1].ival;
+        }
     };
     Vec<Dimension> dims;
     Vec<usize> c_policies;
@@ -375,11 +378,24 @@ template<class Emit> struct OmpReductions {
             if (d.length.size()==1 && d.length[0].kind==Tok::IntLit && d.length[0].ival==0)
                 fatal(loc,"zero-length OpenMP reduction section");
             for (auto part:{&d.lower,&d.length})
-                if (!(r.task && r.dims.empty() && d.single) && part->size()==2
+                if (!(r.task && r.dims.empty() && part==&d.lower) && part->size()==2
                     && (*part)[0].kind==Tok::Minus && (*part)[1].kind==Tok::IntLit)
                     fatal(loc,"negative OpenMP reduction section bound");
             r.dims.push_back(std::move(d));
         }
+    }
+    // A pointer can denote an interior element, so its first subscript
+    // can be negative. Keep this signed displacement separate from the
+    // checked shape arithmetic, including the stride of a row pointer.
+    String task_shift(const OmpRedItem& r, String& low, String ptr, String width) {
+        String name=r.lo()+"_shift";
+        if (r.dims[0].negative_low())
+            emit(String(lex_options.cxx ? "static_assert(" : "_Static_assert(")
+                 +ptr+",\"negative OpenMP reduction section bound\");");
+        else emit("if ("+low+"<0 && !("+ptr+")) __builtin_trap();");
+        emit("const unsigned long "+name+"="+low+"<0 ? (unsigned long)"+low+"*("+width+") : 0;");
+        low="("+low+"<0 ? 0 : "+low+")";
+        return name;
     }
     template<class Item> void bounds(const Item& v,const String& elem) {
         const auto& r=v.red;
@@ -387,17 +403,20 @@ template<class Emit> struct OmpReductions {
         emit("__ftl_omp_red_bounds "+shape+"{0,1};");
         String base="__ftl_omp_array"+r.id;
         emit("typedef __typeof__("); out.push_back(v.var); emit(") "+base+";");
-        String fixed="1", tail=v.outside;
+        String fixed="1", tail=v.outside, shift;
         for (usize k=0;k<r.dims.size();++k) {
             const auto& d=r.dims[k];
             String stem=shape+"_"+std::to_string(k), ext=stem+"ext", low=stem+"lo", len=stem+"len";
-            bool dynamic=r.task && k;
-            if (dynamic) {
-                emit("static_assert(!std::is_pointer_v<__typeof__("+tail+")>,\"unknown OpenMP array extent\");");
-                emit("const unsigned long "+ext+"=sizeof("+tail+")/sizeof("+tail+"[0]);");
+            String limit="std::extent_v<"+(k ? v.type+","+std::to_string(k-1) : base)+">";
+            if (r.task) {
+                String pointer="std::is_pointer_v<"+(k ? "__typeof__("+tail+")" : base)+">";
+                if (k || (!d.single && d.length.empty()))
+                    emit("static_assert(!"+pointer+",\"unknown OpenMP array extent\");");
+                String bytes=k ? "sizeof("+tail+")" : "("+pointer+" ? 0 : sizeof("+base+"))";
+                emit("const unsigned long "+ext+"="+bytes+"/sizeof("+tail+"[0]);");
             } else {
-                emit("constexpr unsigned long "+ext+" = std::extent_v<"
-                     +(k ? v.type+","+std::to_string(k-1) : base)+">;");
+                emit("constexpr unsigned long "+ext+" = "+limit+";");
+                limit=ext;
                 if (k || (!d.single && d.length.empty()))
                     emit("static_assert("+ext+" > 0,\"unknown OpenMP array extent\");");
             }
@@ -409,27 +428,32 @@ template<class Emit> struct OmpReductions {
                 if (tokens.empty()) emit(fallback); else copy(tokens);
                 emit(");static_assert(std::is_integral_v<decltype("+name+")> || std::is_enum_v<decltype("+name+
                      ")>,\"expected integral OpenMP array bound\");");
-                if (!literal && !(r.task && !k && d.single && name==low))
+                if (!literal && !(r.task && !k && name==low))
                     emit("if ("+name+"<0) __builtin_trap();");
             };
-            bool known_lo=constant(d.lower),known_n=d.single || (d.length.empty()?known_lo && !dynamic:constant(d.length));
+            bool known_lo=constant(d.lower),known_n=d.single || (d.length.empty()?known_lo && !r.task:constant(d.length));
             bound(low,d.lower,"0",known_lo);
             bound(len,d.length,d.single?"1":ext+"-"+low,known_n);
-            if (known_lo && known_n && !dynamic) {
-                emit("static_assert(!"+ext+" || ("+low+"<"+ext+" && "+len+"<="+ext+"-"+low+
+            if (known_lo && (known_n || d.length.empty())) {
+                String size=known_n ? len : "("+limit+"-"+low+")";
+                emit("static_assert(!"+limit+" || ("+low+"<"+limit+" && "+size+"<="+limit+"-"+low+
                      "),\"OpenMP reduction section out of bounds\");");
                 if (k && !fixed.empty())
-                    emit("static_assert("+fixed+" == 1 || (!"+low+" && "+len+"=="+ext+
-                         "),\"noncontiguous OpenMP reduction section\");");
+                    emit("static_assert("+fixed+" == 1 || (!"+low+" && (!"+limit+" || "+size+"=="+limit+
+                         ")),\"noncontiguous OpenMP reduction section\");");
             }
-            if (!known_n) fixed.clear();
+            if (r.task && !k && !known_lo)
+                shift="+"+task_shift(r,low,"std::is_pointer_v<"+base+">","sizeof("+v.type+")/sizeof("+elem+")");
+            if (!known_n && d.length.empty() && known_lo && !fixed.empty())
+                fixed+="*("+limit+" ? "+limit+"-"+low+" : 1)";
+            else if (!known_n) fixed.clear();
             else if (!fixed.empty()) fixed+="*"+len;
             emit(shape+".add("+low+","+len+","+ext+");");
             tail+="[0]";
         }
         String width="(sizeof("+tail+")/sizeof("+elem+"))";
         emit(shape+".add(0,"+width+","+width+");");
-        emit("const unsigned long "+r.lo()+"="+shape+".first, "+r.count()+"="+shape+".count;");
+        emit("const unsigned long "+r.lo()+"="+shape+".first"+shift+", "+r.count()+"="+shape+".count;");
     }
     template<class Item> void bind(Item& v, usize p, bool& sync) {
         if (!lex_options.cxx) return c_bind(v,p,sync);

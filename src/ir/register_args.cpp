@@ -142,6 +142,7 @@ void pass_in_registers(Module& m, bool native_only) {
     struct Plan {
         Vec<Pieces> pieces;
         Vec<u8> align;
+        Vec<u8> empty_object;
     };
     Vec<Plan> plans(m.funcs.size() + m.native_aggregate_imports.size());
     bool any = false;
@@ -152,9 +153,11 @@ void pass_in_registers(Module& m, bool native_only) {
         Plan& pl = plans[fi];
         pl.pieces.resize(f.params.size());
         pl.align.resize(f.params.size(), 8);
+        pl.empty_object.resize(f.params.size(), 0);
         for (const Function::ArgPiece& a : f.arg_pieces)
             if (a.param < f.params.size() && f.params[a.param] == Ty::I64) {
-                pl.pieces[a.param].push_back(a.p);
+                if (a.p.mem == Ty::None) pl.empty_object[a.param] = 1;
+                else pl.pieces[a.param].push_back(a.p);
                 pl.align[a.param] = a.align;
             }
         // Native arguments were classified in source order. Unlike the
@@ -198,6 +201,7 @@ void pass_in_registers(Module& m, bool native_only) {
             Vec<u32> deref_params;
             for (usize k = 0; k < np; ++k) {
                 start[k] = i64(params.size());
+                if (pl.empty_object[k]) continue;
                 Ty wt[4];
                 bool pr[4];
                 int n = pl.pieces[k].empty() ? 0 : reg_words(pl.pieces[k], wt, pr);
@@ -213,9 +217,9 @@ void pass_in_registers(Module& m, bool native_only) {
             Block* entry = f.blocks[0];
             Vec<Inst*> slot(np, nullptr);
             for (usize k = 0; k < np; ++k) {
-                if (pl.pieces[k].empty()) continue;
+                if (pl.pieces[k].empty() && !pl.empty_object[k]) continue;
                 Inst* s = f.new_inst(Op::Alloca, ptr_ty);
-                s->imm = 32;
+                s->imm = pl.empty_object[k] ? 1 : 32;
                 s->set_align(min<u32>(pl.align[k], 16));
                 s->block = entry;
                 slot[k] = s;
@@ -334,6 +338,7 @@ void pass_in_registers(Module& m, bool native_only) {
                 OpList ops;
                 usize at = k;
                 for (usize j = 0; j < c->ops.size(); ++j) {
+                    if (pl.empty_object[j]) continue;
                     if (pl.pieces[j].empty()) {
                         ops.push_back(c->ops[j]);
                         continue;
@@ -432,6 +437,7 @@ void return_in_registers(Module& m) {
                 set_ty(c, n ? wty[0] : Ty::None);
                 usize at = k + 1;
                 Inst* w[2] = {c, n == 2 ? IRBuilder(f).at(b, at).make(Op::CallHi, wty[1], {c}) : nullptr};
+                if (n == 2) c->paired_result = true;
                 f.has_call_hi |= n == 2;
                 unpack_words(IRBuilder(f).at(b, at), g.ret_pieces, w, wty, pair, p);
                 k = at - 1;

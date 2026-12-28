@@ -29,6 +29,8 @@ struct ParseSetup {
     SrcLoc native_private_begin;
     const Vec<String>* native_module_inits = nullptr;
     bool (*native_module_imported)(SrcLoc) = nullptr;
+    StringView (*native_header_at)(SrcLoc) = nullptr;
+    bool (*native_header_source)(SrcLoc) = nullptr;
     bool (*native_module_defined)(SrcLoc) = nullptr;
     bool (*native_module_unexported)(SrcLoc) = nullptr;
     bool (*native_explicit_export)(SrcLoc) = nullptr;

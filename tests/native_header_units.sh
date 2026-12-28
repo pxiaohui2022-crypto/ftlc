@@ -75,7 +75,8 @@ head -c 30 original >"$file"
 reject 'invalid or incompatible' -Iinc -c main.cpp -o bad.o
 cp original "$file"
 echo '#define HEADER_FLAG 9
-import "inc/unit.hpp";' > conflict.cpp
+import "inc/unit.hpp";
+int value=HEADER_FLAG;' > conflict.cpp
 reject 'conflicting macro' -c conflict.cpp -o bad.o
 echo '#define ONLY_MACROS 42' > flags.hpp
 build -fmodule-header -o flags.fmi flags.hpp

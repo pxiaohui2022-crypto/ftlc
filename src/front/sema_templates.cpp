@@ -464,8 +464,13 @@ TemplateDef* Parser::parse_template_header() {
                     : toks_[j].kind == Tok::Shr ? -2 : 0;
                 n += (d == 1 && toks_[j].kind == Tok::Comma) || (j == c + 2 && toks_[j].kind != Tok::Gt);
             }
-            if (const ConceptDef* cd = constraint_concept_at(p.constraint_pos, c); cd && n > cd->td->params.size()
-                && none_of(cd->td->params, &TParamDef::is_pack))
+            const ConceptDef* cd = constraint_concept_at(p.constraint_pos, c);
+            if (!cd && c == p.constraint_pos && pos_ == c + 1 && is(Tok::Ident)
+                && !in_runtime() && !in_pattern_ && !in_template_code() && !class_inst_depth_
+                && !lookup(toks_[c].sym))
+                fatal(toks_[c].loc(), "template parameter type or concept '{}' has not been declared",
+                      interner().name(toks_[c].sym));
+            if (cd && n > cd->td->params.size() && none_of(cd->td->params, &TParamDef::is_pack))
                 fatal(toks_[c].loc(), "wrong number of template arguments (%zu, should be %zu)", n, cd->td->params.size());
             p.is_type = true;
             if (accept(Tok::Ellipsis)) p.is_pack = pack_types_ = true;
@@ -2070,9 +2075,11 @@ bool Parser::var_template_spec(TemplateDef* td, bool explicit_export) {
             })))
             primary->partials.push_back(td);
         bool explicit_def = td->params.empty() && !native_template_module(primary).empty();
-        if (explicit_def) {
+        if (explicit_def || (td->params.empty() && header_definition(toks_[k].loc(), primary->ns))) {
             bool inl = false;
             for (usize i = pos_; i < k; ++i) inl |= toks_[i].kind == Tok::KwInline;
+            if (!inl && !explicit_def)
+                fatal(toks_[k].loc(), "external definition of '{}' in a header unit must be inline", interner().name(td->name));
             if (!inl) native_strong_specs_.insert(td);
         }
         var_template_body(td, j);
@@ -2737,6 +2744,9 @@ void Parser::template_decl(TemplateDef* pre) {
                 return;
             }
         }
+    if (parse_setup.native_cxx && !owner && !td->runtime)
+        for (usize i = td->pos; i < k; ++i)
+            if (toks_[i].kind == Tok::KwStatic) td->is_static = true;
     usize lp = k + 1;
     if (toks_[k].kind == Tok::Ident && toks_[lp].kind == Tok::RParen) ++lp;
     if (toks_[k].kind == Tok::Ident && toks_[k].sym == S_operator) {
@@ -4519,6 +4529,30 @@ Type* Parser::ctad_aggregate(TemplateDef* td, Vec<Expr*>& args_in, const CtadFix
     return guide_type(g, bound);
 }
 
+void Parser::check_guide(TemplateDef* t, TemplateDef* g) {
+    SrcLoc loc = toks_[g->pos].loc();
+    // Imported interfaces were checked in their defining unit. Two
+    // independent imports need not have been reachable from one another.
+    if (parse_setup.native_module_imported && parse_setup.native_module_imported(loc)) return;
+    for (TemplateDef* old : t->guides) {
+        if (old == g || old->pos == g->pos || (tu_main_lines_ && old->pos < tu_start_)
+            || old->params.size() != g->params.size()) continue;
+        if (!softly([&] {
+                if (!old->pattern) build_pattern(old);
+                if (!g->pattern) build_pattern(g);
+                if (!old->pattern || !g->pattern || old->pattern->kind != TypeKind::Func
+                    || g->pattern->kind != TypeKind::Func) return false;
+                if (g->params.empty()) return same_signature(old->pattern, g->pattern);
+                // Guide templates can also differ in their template heads,
+                // constraints or dependent return types.
+                return same_pattern(old, g, true) && same_head(old, g, g->name) == 2;
+            })) continue;
+        diag_note_at(toks_[old->pos].loc(), "previous deduction guide for '{}'", interner().name(t->name));
+        error(loc, "conflicting deduction guide for '{}'", interner().name(t->name));
+        return;
+    }
+}
+
 Type* Parser::guide_type(TemplateDef* g, const Vec<TArg>& bound, bool params) {
     SavedState st = enter_template(g->ns);
     if (g->owner) enter_class_scope(g->owner), push_scope();
@@ -4664,13 +4698,13 @@ Var* Parser::nttp_object(Type* ty, Expr* init, SrcLoc loc) {
     // The imaginary declaration T x = argument copy-initializes the
     // parameter. In particular a string literal cannot use an explicit
     // deduction guide or an explicit converting constructor.
-    bool array_arg = init->ty->kind == TypeKind::Array;
     if (is_ctad_placeholder(ty) && init->ty->is_class() && init->ty->sd->tmpl == ty->tmpl) {
         ty = Types::unqual(init->ty);
     } else if (is_ctad_placeholder(ty)) {
         Vec<Expr*> args{init};
         if (init->kind == ExprKind::InitList) args = init->args();
-        ty = ctad_deduce(ty, args, loc, array_arg, array_arg);
+        bool copy = init->kind != ExprKind::InitList;
+        ty = ctad_deduce(ty, args, loc, copy, copy);
     }
     if (!structural(ty)) fatal(loc, "'{}' cannot be a template argument: it is not a structural type", Types::display(ty));
     Var* g = nttp_global(ty, nullptr, 0);
@@ -4681,13 +4715,28 @@ Var* Parser::nttp_object(Type* ty, Expr* init, SrcLoc loc) {
         c = init_object(g, init, loc);
     } else {
         Vec<Expr*> args{init};
-        c = construct(ty, var_ref(g, loc), args, loc, array_arg ? InitKind::Copy : InitKind::Direct);
+        c = construct(ty, var_ref(g, loc), args, loc, InitKind::Copy);
+    }
+    // A converting constructor builds the candidate, then the parameter
+    // object must be copyable from that const candidate without drift.
+    if (c && !same_type(ty, init->ty) && ty->is_class()
+        && !trait_value("is_trivially_copy_constructible", {ty})) {
+        if (!trait_value("is_copy_constructible", {ty}))
+            fatal(loc, "cannot copy a template parameter object");
+        usize mark = temps_.size();
+        c = checked_template_copy(g, c, loc);
+        temps_.resize(mark);
     }
     fn_ = sv_fn;
+    Override strict(ce_strict_, true);
     if (!c || !const_copy_into(g, init, c)) {
         if (c && ce_hard_) explain_const_failure();
         fatal(loc, "template argument is not a constant expression");
     }
+    for (const auto& r : g->relocs)
+        if (r.string_index >= 0 || !r.target || !r.target->global || r.target->tls || r.target->is_temp
+            || meta_literal_objects_.contains(r.target) || meta_extended_temporaries_.contains(r.target))
+            fatal(loc, "invalid pointer in template parameter object");
     return intern_nttp_object(g);
 }
 
@@ -4737,6 +4786,16 @@ Var* Parser::intern_nttp_object(Var* g) {
     }
     prog_.globals.push_back(g);
     return g;
+}
+
+Type* Parser::alias_ctad_placeholder(TemplateDef* td) {
+    Type* pattern;
+    TemplateDef* target = alias_ctad_target(td, &pattern);
+    if (!target) return nullptr;
+    Type* t = ctad_type(target);
+    t->base = pattern;
+    if (pattern && td->constraints()) ctad_alias_[t] = td;
+    return t;
 }
 
 TemplateDef* Parser::alias_ctad_target(TemplateDef* td, Type** pattern) {
@@ -5559,7 +5618,8 @@ Type* Parser::instantiate_alias(TemplateDef* td, Vec<TArg> args) {
             bind();
             pos_ = td->pos;
         }
-        t = type_name(), whole = is(Tok::Semi);
+        t = splice_at() ? alias_type() : type_name();
+        whole = is(Tok::Semi);
         return whole;
     };
     if (!sfinae_) {
@@ -7607,6 +7667,10 @@ bool Parser::concept_id_at(usize k) {
     usize start = k;
     while (peek(k).kind == Tok::Ident && peek(k + 1).kind == Tok::ColonColon) k += 2;
     if (peek(k).kind != Tok::Ident || !is_concept_sym(peek(k).sym)) return false;
+    if (meta_sym_ && !in_runtime()) {
+        const ConceptDef* cd = concept_named(peek(k).sym, pos_ + k);
+        if (cd && cd->ns == meta_namespace_.value && meta_name(start).name.empty()) return false;
+    }
     if (usize len; k >= start + 2) {
         if (const Entry* e = k == start + 2 ? lookup(peek(start).sym) : nullptr; e && e->kind == EntryKind::Type)
             return false;
@@ -9015,6 +9079,8 @@ void Parser::head_tokens(const TemplateDef* td, u32 name, Vec<const Token*>& out
         out.push_back(&sep);
         usize nm = param_name(toks_, first, end);
         names.push_back(nm ? toks_[nm].sym : 0);
+        // check_guide has already compared the adjusted parameter types.
+        if (td->guide_ret) continue;
         for (usize j = first; j < end; ++j)
             if (j != nm) out.push_back(&toks_[j]);
     }
@@ -9464,9 +9530,10 @@ bool Parser::native_instantiation(bool declaration) {
     const Entry* e = q < 0 ? lookup(toks_[name].sym) : lookup_in(q, toks_[name].sym);
     if (!e || e->kind != EntryKind::Template) return false;
     TemplateDef* td = static_cast<TemplateDef*>(e->p);
-    if (td->runtime || native_template_module(td).empty() || td->is_class != (cls || member) || td->is_alias) return false;
+    if (td->runtime || td->is_class != (cls || member) || td->is_alias
+        || (native_template_module(td).empty() && !native_free_template(td))) return false;
     SrcLoc loc = toks_[name].loc();
-    bool define = !declaration && !parse_setup.native_module_imported(loc);
+    bool define = !declaration && !(parse_setup.native_module_imported && parse_setup.native_module_imported(loc));
     Type* written = nullptr;
     if (!cls && !member) {
         pos_ = from;

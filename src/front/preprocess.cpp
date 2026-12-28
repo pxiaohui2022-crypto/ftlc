@@ -2404,6 +2404,8 @@ struct Preprocessor {
     }
     Vec<u8> builtin_named;
     bool is_defined(u32 sym) {
+        if (!macro_conflicts.empty() && macro_conflicts.contains(sym))
+            fatal(in[i].loc(), "conflicting macro '{}' imported from header units", interner().name(sym));
         if (sym == ~0u || macros.contains(sym)) return sym != ~0u;
         auto builtin = [&](bool any) {
             return has_query(sym) || (any ? pp_limit(sym) : limit(sym)) || pp_header_name(interner().name(sym)) || dynamic_macro(sym);
@@ -2487,22 +2489,67 @@ struct Preprocessor {
         diag_report_line(line.c_str());
     }
     UnorderedSet<u32> user_macros;
+    struct MacroDefinition { usize source; Macro value; };
+    UnorderedMap<u32, Vec<MacroDefinition>> imported_definitions;
+    UnorderedMap<String, usize> macro_units;
+    UnorderedSet<u32> macro_conflicts;
+    usize macro_source = SIZE_MAX;
+    bool same_macro(const Macro& a, const Macro& b) {
+        if (a.function_like != b.function_like || a.variadic != b.variadic || a.params != b.params
+            || a.body.size() != b.body.size()) return false;
+        for (usize k = 0; k < b.body.size(); ++k)
+            if (a.body[k].kind != b.body[k].kind || spell(a.body[k]) != spell(b.body[k])
+                || (k && a.body[k].space != b.body[k].space)) return false;
+        return true;
+    }
+    // [cpp.import] Only the definitions still active when a macro is
+    // replaced need to agree. Another import can withdraw a conflicting
+    // definition, without withdrawing a same-named macro from another unit.
+    void select_macro(u32 name, const Vec<MacroDefinition>& active) {
+        macro_conflicts.erase(name);
+        if (active.empty()) {
+            macros.erase(name);
+            return;
+        }
+        const Macro* chosen = &active.front().value;
+        for (const auto& d : active) {
+            if (!same_macro(*chosen, d.value)) macro_conflicts.insert(name);
+            if (!d.value.function_like) chosen = &d.value;
+        }
+        macros[name] = *chosen;
+        note_macro(name);
+    }
+    void withdraw_macro(u32 name, usize source) {
+        auto it = imported_definitions.find(name);
+        if (it == imported_definitions.end()) return;
+        auto& active = it->second;
+        erase_if(active, [&](const MacroDefinition& d) {
+            if (source != SIZE_MAX && d.source != source) return false;
+            if (d.source != SIZE_MAX && lx.header_first_line)
+                lx.imported_macros.undefinitions.emplace_back(lx.imported_macros.definitions[d.source].first,
+                                                             String(interner().name(name)));
+            return true;
+        });
+        select_macro(name, active);
+        if (active.empty()) imported_definitions.erase(it);
+    }
+    static bool header_keyword(u32 sym) {
+        if (sym <= u32(Tok::KwNoexcept) - kw_base && Tok(sym + kw_base) != Tok::KwBool2) return true;
+        if (lex_options.cxx26 && sym == S_contract_assert) return true;
+        static constexpr StringView other[] = {
+            "alignas", "alignof", "and", "and_eq", "asm", "bitand", "bitor", "catch", "char8_t", "char16_t",
+            "char32_t", "compl", "concept", "consteval", "constinit", "const_cast", "co_await", "co_return",
+            "co_yield", "decltype", "delete", "dynamic_cast", "explicit", "export", "friend", "import", "module",
+            "mutable", "new", "not", "not_eq", "operator", "or", "or_eq", "private", "protected", "public",
+            "reinterpret_cast", "requires", "static_assert", "static_cast", "this", "thread_local", "throw", "try",
+            "typeid", "union", "virtual", "wchar_t", "xor", "xor_eq"
+        };
+        return std::ranges::contains(other, interner().name(sym));
+    }
     [[gnu::noinline]] void redefinition_check(SrcLoc loc, u32 name, const Macro& m) {
         if (!user_macros.insert(name).second) {
             const Macro* old = macros.find(name);
-            auto same = [&] {
-                if (old->function_like != m.function_like || old->variadic != m.variadic || old->params != m.params
-                    || old->body.size() != m.body.size())
-                    return false;
-                for (usize k = 0; k < m.body.size(); ++k)
-                    if (old->body[k].kind != m.body[k].kind || spell(old->body[k]) != spell(m.body[k])
-                        || (k > 0 && old->body[k].space != m.body[k].space))
-                        return false;
-                return true;
-            };
-            if (old && !same() && importing_header)
-                fatal(loc, "conflicting macro '{}' imported from header unit", interner().name(name));
-            if (old && !same() && !map_file(loc.line).starts_with("/usr/")) {
+            if (old && !same_macro(*old, m) && !map_file(loc.line).starts_with("/usr/")) {
                 Diagnostic g;
                 g.loc = loc;
                 g.severity = DiagSeverity::Warning;
@@ -2846,6 +2893,24 @@ struct Preprocessor {
                             exc_coro_body |= t.sym == w;
                     if (lex_options.cxx && exc_library_word(t.sym)) exc_coro_body = exc_lib_body = true;
                 }
+            if (macro_source != SIZE_MAX) {
+                if (header_keyword(name)) return;
+                auto& active = imported_definitions[name];
+                if (active.empty() && user_macros.contains(name))
+                    if (const auto* old = macros.find(name)) active.push_back({SIZE_MAX, *old});
+                active.push_back({macro_source, std::move(m)});
+                select_macro(name, active);
+                return;
+            }
+            if (!imported_definitions.empty()) {
+                auto it = imported_definitions.find(name);
+                if (it != imported_definitions.end()) {
+                    auto& active = it->second;
+                    if (macro_conflicts.contains(name) || !same_macro(active.front().value, m))
+                        fatal(name_loc, "conflicting macro '{}' imported from header unit", interner().name(name));
+                    if (!any_of(active, [](const auto& d) { return d.source == SIZE_MAX; })) active.push_back({SIZE_MAX, m});
+                }
+            }
             if (strict_directives) [[unlikely]]
                 redefinition_check(name_loc, name, m);
             if (lx.header_first_line && name_loc.line >= lx.header_first_line)
@@ -2865,6 +2930,8 @@ struct Preprocessor {
                 || !interner().name(name).starts_with("__")) {
                 if (share) note_define(name);
                 unit_change(name);
+                if (!imported_definitions.empty()) withdraw_macro(name, SIZE_MAX);
+                if (lx.header_first_line) lx.header_macros.erase(name);
                 macros.erase(name);
                 log_change(name);
             }
@@ -3694,6 +3761,8 @@ struct Preprocessor {
         if (it->info.size() != it->body.size()) prepare(*it);
         const Macro& m = *it;
         if (m.function_like && (k + 1 >= seq.size() || seq[k + 1].kind != Tok::LParen)) return false;
+        if (!macro_conflicts.empty() && macro_conflicts.contains(t.sym))
+            fatal(t.loc(), "conflicting macro '{}' imported from header units", interner().name(t.sym));
         MacroArgs& args = take_args();
         struct Busy {
             MacroTable& t;
@@ -3823,7 +3892,39 @@ struct Preprocessor {
             if (name_sym((*dst)[k]) != ~0u) (*dst)[k].suffix &= u8(~SufPainted);
         painted = false;
     }
-    bool importing_header = false;
+    void import_macros(HeaderMacros defs, SrcLoc at) {
+        for (auto& [unit, text] : defs.definitions) {
+            auto& sources = lx.imported_macros.definitions;
+            auto [it, first] = macro_units.try_emplace(unit, sources.size());
+            if (!first) {
+                if (sources[it->second].second != text) fatal(at, "inconsistent macro state for header unit '{}'", unit);
+                continue;
+            }
+            macro_source = it->second;
+            sources.emplace_back(std::move(unit), std::move(text));
+            Vec<Token> raw;
+            RawLexer lexer(sources.back().second, lx, raw);
+            lexer.line = at.line;
+            lexer.run();
+            TokenSpan saved = in;
+            usize resume = i;
+            in = TokenSpan(raw);
+            i = 0;
+            while (in[i].kind != Tok::Eof) {
+                if (in[i].kind != Tok::Hash || in[i+1].kind != Tok::Ident || interner().name(in[i+1].sym) != "define")
+                    fatal(at, "invalid header unit macro record");
+                directive();
+            }
+            in = saved;
+            i = resume;
+            macro_source = SIZE_MAX;
+        }
+        for (const auto& [unit, name] : defs.undefinitions) {
+            auto it = macro_units.find(unit);
+            if (it == macro_units.end()) fatal(at, "unknown macro source in header unit");
+            withdraw_macro(interner().intern(name), it->second);
+        }
+    }
     bool import_header() {
         const Token& start = in[i];
         usize end = i+1;
@@ -3859,45 +3960,44 @@ struct Preprocessor {
             }
             --end;
         } else return false;
+        // Expand the complete directive before making its macros visible.
         usize attributes = ++end;
-        while (in[end].kind == Tok::LBrack && in[end+1].kind == Tok::LBrack) {
-            int depth = 0;
-            do {
-                if (in[end].kind == Tok::Eof) fatal(start.loc(), "unclosed import attribute");
-                depth += (in[end].kind == Tok::LBrack) - (in[end].kind == Tok::RBrack);
-                ++end;
-            } while (depth);
+        Vec<Token> attrs;
+        if (in[end].kind != Tok::Semi) {
+            Vec<Token> raw;
+            while (in[end].kind != Tok::Semi) {
+                if (in[end].kind == Tok::Eof || in[end].line_start) fatal(start.loc(), "expected ';' after header import");
+                if (in[end].kind == Tok::LParen) {
+                    int depth = 0;
+                    do {
+                        if (in[end].kind == Tok::Eof || in[end].line_start) fatal(start.loc(), "unclosed import attribute");
+                        depth += (in[end].kind == Tok::LParen) - (in[end].kind == Tok::RParen);
+                        raw.push_back(in[end++]);
+                    } while (depth);
+                } else raw.push_back(in[end++]);
+            }
+            attrs = expand_tokens(raw);
+            for (usize k = 0; k < attrs.size();) {
+                if (k+1 >= attrs.size() || attrs[k].kind != Tok::LBrack || attrs[k+1].kind != Tok::LBrack)
+                    fatal(start.loc(), "expected an attribute after header import");
+                int depth = 0;
+                do {
+                    if (k == attrs.size()) fatal(start.loc(), "unclosed import attribute");
+                    depth += (attrs[k].kind == Tok::LBrack) - (attrs[k].kind == Tok::RBrack);
+                    ++k;
+                } while (depth);
+            }
         }
-        if (in[end].kind != Tok::Semi) fatal(start.loc(), "expected ';' after header import");
-        String defs = lx.import_header(lx.import_header_arg, name, angle, map_file(start.line), start.loc());
+        HeaderMacros defs = lx.import_header(lx.import_header_arg, name, angle, map_file(start.line), start.loc());
         dst->push_back(start);
         if (lx.keep_header_import) {
             if (expanded.empty()) dst->insert(dst->end(), &in[i+1], &in[attributes]);
             else dst->insert(dst->end(), expanded.begin(), expanded.end());
-            dst->insert(dst->end(), &in[attributes], &in[end]);
+            dst->insert(dst->end(), attrs.begin(), attrs.end());
         }
         dst->push_back(in[end]);
         i = end+1;
-        if (defs.empty()) return true;
-        // Replay only the unit's final #defines. Its declarations were
-        // already preprocessed independently and must never expand again.
-        Vec<Token> raw;
-        RawLexer lexer(defs, lx, raw);
-        lexer.line = start.line;
-        lexer.run();
-        TokenSpan saved = in;
-        usize resume = i;
-        in = TokenSpan(raw);
-        importing_header = true;
-        i = 0;
-        while (in[i].kind != Tok::Eof) {
-            if (in[i].kind != Tok::Hash || in[i+1].kind != Tok::Ident || interner().name(in[i+1].sym) != "define")
-                fatal(start.loc(), "invalid header unit macro record");
-            directive();
-        }
-        importing_header = false;
-        in = saved;
-        i = resume;
+        import_macros(std::move(defs), start.loc());
         return true;
     }
     template <bool Kw>

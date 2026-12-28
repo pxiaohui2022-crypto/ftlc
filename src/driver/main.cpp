@@ -1094,7 +1094,17 @@ Options parse_args(int argc, char** argv) {
             Ftl::sanitize.abort |= Ftl::SanSignedOverflow;
         } else if (a == "-fshort-enums" || a == "-fpack-struct" || a.starts_with("-fpack-struct="))
             option_error("FTLC does not support '%s'", a.c_str());
-        else if (a.starts_with("-fexec-charset=") || a.starts_with("-finput-charset=")) {
+        else if (a.starts_with("-fexec-charset=")) {
+            String name(a.substr(a.find('=') + 1));
+            for (char& c : name) if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
+            using Charset = Ftl::ExecutionCharset;
+            if (is_utf8_charset(name)) Ftl::lex_options.execution = Charset::Utf8;
+            else if (name == "ISO-8859-2" || name == "ISO8859-2" || name == "LATIN2")
+                Ftl::lex_options.execution = Charset::Latin2;
+            else if (name == "IBM1047" || name == "IBM-1047" || name == "CP1047")
+                Ftl::lex_options.execution = Charset::Ibm1047;
+            else option_error("FTLC does not support '%s'", a.c_str());
+        } else if (a.starts_with("-finput-charset=")) {
             if (!is_utf8_charset(StringView(a).substr(a.find('=') + 1)))
                 option_error("FTLC does not support '%s'", a.c_str());
         } else if (a == "-mexec-model=reactor" || a == "-mexec-model=command") {
@@ -3533,7 +3543,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         auto argument = [&](Type* t) {
             if (t->is_aggregate() || (t->kind == TypeKind::Ref && t->copy_in)) {
                 Type* p = t->is_aggregate() ? t : t->base;
-                return native_aggregate_type(p) || (cpp && native_owned_type(p));
+                return native_aggregate_type(p, cpp && t == f->ty->base) || (cpp && native_owned_type(p));
             }
             return scalar(t) || (cpp && t->kind == TypeKind::Ref) || (t->is_integer() && t->size < 4);
         };
@@ -3682,7 +3692,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 native_signature(f);
                 prog.roots.push_back(f);
             }
-        if (prog.roots.empty() && !prog.native_init && !any_of(prog.native_data, [](const auto& x) {
+        // Importing only types, macros or templates need not emit a symbol.
+        // The build still needs a relocatable object for this translation unit.
+        if (!(opt.modules && opt.native_cxx && cxx) && prog.roots.empty() && !prog.native_init
+            && !any_of(prog.native_data, [](const auto& x) {
                 return !x.second.empty() && !x.first->undefined;
             })) {
             if (opt.native_cxx) fatal("-fnative-cxx: no supported functions to export");

@@ -7,9 +7,11 @@ struct Parser::VariantDirective {
     OmpMatch match;
     Func* target = nullptr;
     VariantDirective* next = nullptr;
-    struct Adjust { Token id; bool device; };
+    struct Adjust { Token id; bool device, address; };
     Vec<Adjust> adjustments;
-    Vec<usize> mapped;
+    Vec<usize> mapped, mapped_addr;
+    struct Append { int mask; String preference; };
+    Vec<Append> append;
     Vec<u32> names;
     SrcLoc loc{};
     u32 ns = 0;
@@ -45,19 +47,39 @@ void Parser::omp_declare_variant() {
             next();
             expect(Tok::LParen);
             bool device = named("need_device_ptr");
-            if (!device && !named("nothing")) fatal(d->loc, "invalid OpenMP argument adjustment");
+            bool address = cxx() && named("need_device_addr");
+            if (!device && !address && !named("nothing")) fatal(d->loc, "invalid OpenMP argument adjustment");
             next();
             expect(Tok::Colon);
             do {
                 Token id = expect(Tok::Ident);
                 for (auto a : d->adjustments) if (a.id.sym == id.sym)
                     fatal(id.loc(), "repeated OpenMP argument adjustment");
-                d->adjustments.push_back({id,device});
+                d->adjustments.push_back({id,device,address});
             } while (accept(Tok::Comma));
             expect(Tok::RParen);
             continue;
         }
-        if (named("append_args")) fatal(d->loc, "OpenMP append_args requires interop support");
+        if (named("append_args")) {
+            if (!d->append.empty()) fatal(d->loc,"duplicate OpenMP append_args");
+            next();
+            expect(Tok::LParen);
+            do {
+                expect(Tok::LParen);
+                VariantDirective::Append op{int(expect(Tok::IntLit).ival),{}};
+                while (accept(Tok::Comma)) {
+                    i64 code=const_int(assignment());
+                    op.preference+=char(128);
+                    op.preference+=char(code>=1 && code<=7 ? code : 129);
+                    op.preference+=char(128);
+                    op.preference+=char(0);
+                }
+                expect(Tok::RParen);
+                d->append.push_back(std::move(op));
+            } while (is(Tok::LParen));
+            expect(Tok::RParen);
+            continue;
+        }
         constexpr StringView prefix = "__ftl.omp.match.";
         StringView sym = interner().name(expect(Tok::Ident).sym);
         if (!sym.starts_with(prefix)) fatal(d->loc, "invalid OpenMP variant clause");
@@ -84,6 +106,8 @@ void Parser::omp_declare_variant() {
     next();
     if (!d->adjustments.empty() && m.constructs.find('d') == String::npos)
         fatal(d->loc, "OpenMP adjust_args requires a dispatch selector");
+    if (!d->append.empty() && m.constructs.find('d') == String::npos)
+        fatal(d->loc, "OpenMP append_args requires a dispatch selector");
     if (region) {
         omp_regions_.push_back(d);
         return;
@@ -103,8 +127,22 @@ void Parser::omp_bind_variant(Func* base, Func* variant, const Vec<Var*>& params
     auto bind = [&](VariantDirective* d) {
         if (!variant) {
             Func* match = nullptr;
+            auto compatible=[&](Func* g) {
+                if (!same_type(g->ty->base,base->ty->base)) return false;
+                if (d->append.empty()) return same_signature(g->ty,base->ty);
+                const Entry* e=lookup(interner().intern("omp_interop_t"));
+                if (!e || e->kind!=EntryKind::Type) fatal(d->loc,"OpenMP append_args requires omp_interop_t");
+                auto* handle=static_cast<Type*>(e->p);
+                Type prefix=*g->ty;
+                if (prefix.params.size()!=base->ty->params.size()+d->append.size()) return false;
+                for (usize j=0;j<d->append.size();++j) {
+                    if (!same_type(Types::unqual(prefix.params.back()),Types::unqual(handle))) return false;
+                    prefix.params.pop_back();
+                }
+                return same_signature(&prefix,base->ty);
+            };
             for (Func* g = d->target; g; g = g->next_overload)
-                if (same_signature(g->ty,base->ty) && same_type(g->ty->base,base->ty->base)) {
+                if (compatible(g)) {
                     if (match && g != match) fatal(d->loc, "ambiguous OpenMP variant");
                     match = g;
                 }
@@ -125,8 +163,13 @@ void Parser::omp_bind_variant(Func* base, Func* variant, const Vec<Var*>& params
             while (k<d->names.size() && d->names[k] != a.id.sym) ++k;
             if (k == d->names.size()) fatal(a.id.loc(), "expected a base function parameter in adjust_args");
             if (a.device) {
-                if (!params[k+first]->ty->is_ptr()) fatal(a.id.loc(), "need_device_ptr requires a pointer parameter");
+                if (!unref(params[k+first]->ty)->is_ptr()) fatal(a.id.loc(), "need_device_ptr requires a pointer parameter");
                 d->mapped.push_back(k);
+            } else if (a.address) {
+                Type* t=params[k+first]->ty;
+                if (t->kind!=TypeKind::Ref || t->copy_in)
+                    fatal(a.id.loc(),"OpenMP need_device_addr requires a reference parameter");
+                d->mapped_addr.push_back(k);
             }
         }
         omp_variants_[base].push_back(d);
@@ -166,6 +209,32 @@ Stmt* Parser::omp_dispatch_statement(StringView op) {
             fatal(t.loc(), "expected a pointer or array in OpenMP dispatch is_device_ptr");
         site.pointers.push_back(v);
     }
+    auto list=[&](Vec<Var*>& vars,bool interop) {
+        expect(Tok::LParen);
+        while (!accept(Tok::RParen)) {
+            Token t=expect(Tok::Ident);
+            const Entry* e=lookup(t.sym);
+            if (!e || e->kind!=EntryKind::Var) fatal(t.loc(),"expected an OpenMP dispatch variable");
+            auto* v=static_cast<Var*>(e->p);
+            if (interop) {
+                auto* type=lookup(interner().intern("omp_interop_t"));
+                if (!type || type->kind!=EntryKind::Type ||
+                    !same_type(Types::unqual(unref(v->ty)),Types::unqual(static_cast<Type*>(type->p))))
+                    fatal(t.loc(),"expected omp_interop_t in OpenMP dispatch interop");
+            }
+            vars.push_back(v);
+        }
+    };
+    list(site.addresses,false);
+    list(site.ranges,false);
+    list(site.handles,true);
+    expect(Tok::LParen);
+    if (!accept(Tok::RParen)) {
+        auto* e=lookup(expect(Tok::Ident).sym);
+        if (!e || e->kind!=EntryKind::Var) fatal(loc,"invalid OpenMP dispatch device");
+        site.device=static_cast<Var*>(e->p);
+        expect(Tok::RParen);
+    }
     if (starts_decl()) fatal(loc, "a declaration cannot be an OpenMP dispatch statement");
     usize k = pos_, call = pos_;
     bool assigned = false;
@@ -200,7 +269,97 @@ Stmt* Parser::omp_dispatch_statement(StringView op) {
     }
     site.end = k;
     Override active(omp_dispatch_,&site);
-    return statement_inner();
+    Stmt* stmt=statement_inner();
+    if (site.mode>0 && !site.handles.empty() && !site.matched)
+        fatal(loc,"OpenMP dispatch interop requires a matching variant with append_args");
+    return stmt;
+}
+
+// Dispatch-supplied handles are borrowed in list order. Only the suffix
+// not provided by the caller belongs to this invocation. libgomp expects
+// a vector of addresses of handle slots for both init and destroy.
+Expr* Parser::omp_append_args(VariantDirective* d,Dispatch& site,Vec<Expr*>& args,usize sret,SrcLoc loc,Expr*& before) {
+    usize total=d->append.size(), supplied=site.handles.size();
+    usize first=d->target->ty->params.size()-total;
+    if (supplied>total || first<sret || first-sret>args.size())
+        fatal(loc,"invalid OpenMP append_args call");
+    usize count=total-supplied;
+    auto insert=[&](usize j,Expr* e) { args.insert(args.begin()+(first-sret+j),e); };
+    for (usize j=0;j<supplied;++j) insert(j,use_var(site.handles[j],loc));
+    if (!count) return call_func_args(d->target,args,sret,loc);
+    auto number=[&](i64 v){return int_lit(v,int_type,loc);};
+    auto table=[&](Type* ty) { return new_temp(Types::array(ty,count),loc); };
+    Var* slots=table(ptr(void_type));
+    Var* flags=table(int_type);
+    Var* prefs=nullptr;
+    Type* preference=ptr(Types::qual(char_type,Type::cv_const));
+    for (usize j=supplied;j<total;++j)
+        if (!d->append[j].preference.empty()) { prefs=table(preference); break; }
+    Expr* setup=nullptr;
+    for (usize j=supplied;j<total;++j) {
+        auto set=[&](Var* v,Expr* value) {
+            Expr* cell=index(var_ref(v,loc),number(j-supplied),loc);
+            setup=comma(setup,assign(cell,value));
+        };
+        Var* handle=new_temp(Types::unqual(d->target->ty->params[first+j]),loc);
+        insert(j,var_ref(handle,loc));
+        set(slots,cast(addr_of(var_ref(handle,loc)),ptr(void_type)));
+        set(flags,number(d->append[j].mask));
+        if (prefs) {
+            const String& s=d->append[j].preference;
+            set(prefs,cast(s.empty() ? number(0) : decay(str_literal(s,loc)),preference));
+        }
+    }
+    auto operation=[&](bool init) {
+        auto array_arg=[&](Var* v) {
+            return v ? cast(decay(var_ref(v,loc)),ptr(void_type)) : cast(number(0),ptr(void_type));
+        };
+        return native_c_host_call("GOMP_interop",void_type,{
+            site.device ? var_ref(site.device,loc) : number(-5),
+            number(init ? count : 0),array_arg(init ? slots : nullptr),
+            array_arg(init ? flags : nullptr),array_arg(init ? prefs : nullptr),
+            number(0),array_arg(nullptr),number(init ? 0 : count),array_arg(init ? nullptr : slots),
+            number(0),array_arg(nullptr)},loc);
+    };
+    setup=comma(setup,operation(true));
+    Expr* value=call_func_args(d->target,args,sret,loc);
+    bool ref=d->target->ty->base->kind==TypeKind::Ref;
+    if (cxx() && native_unwind_context() && !no_exc_check_) {
+        Expr* effect=(sret || ref) ? value->a : value;
+        Vec<Expr*> edges;
+        calls_in(value,edges,true);
+        Var* active=nullptr;
+        UnorderedSet<Expr*> seen;
+        for (auto* edge:edges) if (native_throwing_call(edge->fn) && seen.insert(edge).second) {
+            Expr* cleanup=operation(false);
+            if (edge!=effect) {
+                // A throwing actual argument may share its call node
+                // across dynamic variant arms. Release only the slots of
+                // the chosen arm, and only after its init has completed.
+                if (!active) {
+                    active=new_temp(int_type,loc);
+                    before=comma(before,assign(var_ref(active,loc),number(0)));
+                    setup=comma(setup,assign(var_ref(active,loc),number(1)));
+                }
+                cleanup=if_flag(active,cleanup,loc);
+            }
+            edge->b=comma(cleanup,edge->b ? edge->b : exc_cleanup());
+            enable_native_cleanup(edge->fn);
+        }
+    }
+    Expr* release=operation(false);
+    if (value->ty==void_type) return comma(setup,comma(value,release));
+    if (sret) {
+        // call_func_args has already materialized the aggregate in a
+        // temporary and returned (call, temporary).
+        if (value->kind!=ExprKind::Comma) fatal(loc,"unsupported OpenMP variant aggregate return");
+        return comma(setup,comma(value->a,comma(release,value->b)));
+    }
+    if (ref) value=addr_of(value);
+    Var* result=new_temp(Types::unqual(value->ty),loc);
+    Expr* save=assign(var_ref(result,loc),value);
+    Expr* ready=comma(setup,comma(save,comma(release,var_ref(result,loc))));
+    return ref ? deref(ready,loc) : ready;
 }
 
 Expr* Parser::omp_variant_call(Func* f, Vec<Expr*>& args, usize sret, SrcLoc loc) {
@@ -220,28 +379,75 @@ Expr* Parser::omp_variant_call(Func* f, Vec<Expr*>& args, usize sret, SrcLoc loc
     for (auto& a : candidates) for (const auto& b : candidates)
         if (a.d->match.less_specific(b.d->match)) a.rank = 0;
     stable_sort(candidates, [](const Candidate& a, const Candidate& b){ return a.rank > b.rank; });
-    auto mapped = [&](usize j) {
-        return dispatch && args[j]->kind == ExprKind::Var && contains(dispatch->pointers,args[j]->var);
+    auto listed = [&](Expr* e,const Vec<Var*>& list) {
+        if (e->kind==ExprKind::Deref && e->a->kind==ExprKind::Var && e->a->var->ty->kind==TypeKind::Ref) e=e->a;
+        return e->kind==ExprKind::Var && contains(list,e->var);
     };
     Vec<bool> device;
-    for (usize j=0; j<args.size(); ++j) device.push_back(mapped(j));
+    for (usize j=0; j<args.size(); ++j) device.push_back(dispatch && listed(args[j],dispatch->pointers));
+    Expr* before = nullptr;
     auto invoke = [&](VariantDirective* d) {
         Vec<Expr*> actual = args;
         if (!d) return call_func_args(f,actual,sret,loc);
         use(d->target);
+        if (dispatch && dispatch->mode>0) {
+            if (dispatch->handles.size()>d->append.size())
+                fatal(loc,"too many OpenMP dispatch interop handles for append_args");
+            dispatch->matched=true;
+        }
         for (usize j : d->mapped) if (!device[j]) {
             Expr* id = native_c_host_call("omp_get_default_device",int_type,{},loc);
             Expr* value = cast(rvalue(actual[j]),ptr(void_type));
-            actual[j] = cast(native_c_host_call("omp_get_mapped_ptr",ptr(void_type),{value,id},loc),
-                             f->ty->params[j+sret]);
+            Type* param=f->ty->params[j+sret];
+            actual[j]=cast(native_c_host_call("omp_get_mapped_ptr",ptr(void_type),{value,id},loc),unref(param));
+            if (param->kind==TypeKind::Ref) {
+                Var* tmp=new_temp(Types::unqual(unref(param)),loc);
+                actual[j]=comma(assign(var_ref(tmp,loc),actual[j]),var_ref(tmp,loc));
+                actual[j]->lv_comma=true;
+            }
+        }
+        for (usize j : d->mapped_addr) {
+            Expr* x=actual[j];
+            if (dispatch && listed(x,dispatch->addresses)) continue;
+            Expr* id=native_c_host_call("omp_get_default_device",int_type,{},loc);
+            Expr* p=cast(addr_of(x),ptr(void_type));
+            Expr* save=nullptr;
+            Expr* covered=nullptr;
+            if (dispatch && !dispatch->ranges.empty()) {
+                Var* addr=new_temp(p->ty,loc);
+                save=assign(var_ref(addr,loc),p);
+                p=var_ref(addr,loc);
+                // Unsigned deltas avoid forming an address beyond the end
+                // of the range. A whole reference must fit, not just byte 0.
+                Expr* bytes=int_lit(x->ty->size,ulong_type,loc);
+                for (usize k=0;k<dispatch->ranges[0]->ty->count;++k) {
+                    Expr* offset=int_lit(k,long_type,loc);
+                    Expr* lo=index(var_ref(dispatch->ranges[0],loc),offset,loc);
+                    Expr* size=index(var_ref(dispatch->ranges[1],loc),offset,loc);
+                    Expr* delta=bin(ExprKind::Sub,ulong_type,cast(p,ulong_type),cast(lo,ulong_type));
+                    Expr* bound=bin(ExprKind::Sub,ulong_type,size,bytes);
+                    Expr* fits=bin(ExprKind::LogAnd,cmp_type(),bin(ExprKind::Ge,cmp_type(),size,bytes),
+                                   bin(ExprKind::Le,cmp_type(),delta,bound));
+                    covered=covered ? bin(ExprKind::LogOr,cmp_type(),covered,fits) : fits;
+                }
+            }
+            Expr* mapped=native_c_host_call("omp_get_mapped_ptr",ptr(void_type),{p,id},loc);
+            if (covered) mapped=comma(save,select(ptr(void_type),covered,p,mapped,loc));
+            actual[j]=deref(cast(mapped,ptr(x->ty)),loc);
+        }
+        if (!d->append.empty()) {
+            if (!dispatch) fatal(loc,"OpenMP append_args requires a dispatch call");
+            return omp_append_args(d,*dispatch,actual,sret,loc,before);
         }
         return call_func_args(d->target,actual,sret,loc);
     };
-    if (!candidates.front().d->match.dynamic()) return invoke(candidates.front().d);
+    if (!candidates.front().d->match.dynamic()) {
+        Expr* selected=invoke(candidates.front().d);
+        return comma(before,selected);
+    }
     usize n = 0;
     while (n<candidates.size() && candidates[n].d->match.dynamic()) ++n;
     Vec<Var*> bindings(args.size(),nullptr);
-    Expr* before = nullptr;
     // Materialize parameters used by selectors once. The chosen arm and
     // every guard must see the same value even for a call such as f(i++).
     for (usize k=0; k<n; ++k) {

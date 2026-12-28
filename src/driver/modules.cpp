@@ -111,6 +111,9 @@ struct NativeModules {
 
     void activate() {
         current = this;
+        if (opt.header_unit) parse_setup.native_header_source = [](SrcLoc at) {
+            return at.line && !current->imported_lines.contains(at.line);
+        };
         if (interface || partition) parse_setup.native_module_init = owner;
         parse_setup.native_private_begin = private_begin;
         // A non-partition implementation implicitly imports its primary.
@@ -170,6 +173,11 @@ struct NativeModules {
             auto it = current->imported_lines.find(at.line);
             return it != current->imported_lines.end() && !is_header(it->second);
         };
+        if (any_of(loaded, [](const auto& item) { return is_header(item.first); }))
+            parse_setup.native_header_at = [](SrcLoc at) -> StringView {
+                auto it = current->imported_lines.find(at.line);
+                return it != current->imported_lines.end() && is_header(it->second) ? StringView(it->second) : StringView{};
+            };
         parse_setup.native_module_defined = [](SrcLoc at) { return current->defined_lines.contains(at.line); };
         if (!unexported.empty()) parse_setup.native_module_unexported = [](SrcLoc at) {
             auto it = current->unexported.find(at.line);
@@ -200,6 +208,8 @@ struct NativeModules {
         parse_setup.native_meta_header = nullptr;
         parse_setup.native_module_at = nullptr;
         parse_setup.native_module_imported = nullptr;
+        parse_setup.native_header_at = nullptr;
+        parse_setup.native_header_source = nullptr;
         parse_setup.native_module_defined = nullptr;
         parse_setup.native_module_unexported = nullptr;
         parse_setup.native_explicit_export = nullptr;
@@ -277,6 +287,8 @@ struct NativeModules {
              + std::to_string(opt.contracts) + " " + std::to_string(int(opt.x87_long_double))
              + (opt.gnu_vector_abi ? " gnu-vector" : "")
              + (opt.reflection ? " r" : " -") + (opt.gnu_string_abi ? " gnu-string" : "")
+             + (Ftl::lex_options.execution == Ftl::ExecutionCharset::Utf8 ? "" :
+                Ftl::lex_options.execution == Ftl::ExecutionCharset::Ibm1047 ? " ibm1047" : " latin2")
              + (opt.link.unsigned_char ? " u\n" : " s\n");
     }
     static bool valid(StringView name) {
@@ -343,7 +355,7 @@ struct NativeModules {
         if (opt.header_unit) {
             put_field(data, "header", header_id());
             put_field(data, "tokens", header_tokens);
-            put_field(data, "macros", header_macros);
+            put_field(data, "macro-state", header_macros);
         } else {
             put_field(data, "name", owner);
             put_field(data, "kind", private_fragment ? "private" : interface ? "interface" : "partition");
@@ -468,7 +480,7 @@ struct NativeModules {
         lx.tokens.push_back(eof);
         lx.pasted_name = true;
     }
-    String import_header(StringView name, bool angle, StringView source, SrcLoc at) {
+    HeaderMacros import_header(StringView name, bool angle, StringView source, SrcLoc at) {
         if (source.empty()) source = opt.input;
         IncludeFiles search{opt.include_dirs, opt.quote_count};
         String resolved = search.resolve_include(name, angle, String(source.substr(0, source.rfind('/') + 1)));
@@ -488,7 +500,21 @@ struct NativeModules {
         StringView in = payload(data, bad);
         if (field_text(in, "header", bad) != id) bad();
         field_text(in, "tokens", bad);
-        String defs(field_text(in, "macros", bad));
+        StringView state = field_text(in, "macro-state", bad);
+        HeaderMacros defs;
+        defs.definitions.emplace_back(id, String(field_text(state, "local", bad)));
+        while (state.starts_with("unit ")) {
+            String unit(field_text(state, "unit", bad));
+            if (unit.empty() || unit == id || unit.contains('\0')) bad();
+            defs.definitions.emplace_back(std::move(unit), String(field_text(state, "defines", bad)));
+        }
+        while (state.starts_with("undef ")) {
+            String unit(field_text(state, "undef", bad));
+            String macro(field_text(state, "name", bad));
+            if (unit.empty() || macro.empty() || unit.contains('\0') || macro.contains('\0')) bad();
+            defs.undefinitions.emplace_back(std::move(unit), std::move(macro));
+        }
+        if (!state.empty()) bad();
         if (in.starts_with("omp ")) field_text(in, "omp", bad);
         if (in.starts_with("library ")) field_text(in, "library", bad);
         while (in.starts_with("export ") || in.starts_with("before ") || in.starts_with("location ")) {
@@ -546,7 +572,7 @@ struct NativeModules {
         if (hu) {
             if (field("header") != StringView(name).substr(1)) bad();
             header_part = field("tokens");
-            field("macros");
+            field("macro-state");
         } else {
             if (field("name") != name) bad();
             StringView kind = field("kind");
@@ -883,7 +909,7 @@ struct NativeModules {
                 bool ns = tok(i) == Tok::KwNamespace || (tok(i) == Tok::KwInline && tok(i+1) == Tok::KwNamespace)
                        || (tok(i) == Tok::KwExtern && tok(i+1) == Tok::StrLit && tok(i+2) == Tok::LBrace);
                 bool qualified = false, tu_local = unnamed;
-                bool keep = tok(i) == Tok::KwTemplate, function = false, assigned = false;
+                bool keep = tok(i) == Tok::KwTemplate, function = false, assigned = false, deduced = false;
                 bool visible = exported || exp;
                 bool global = fragment && owner.empty();
                 bool record = global || (!owner.empty() && (interface || partition) && !private_fragment);
@@ -893,6 +919,9 @@ struct NativeModules {
                     if (k == Tok::Semi) { ++i; break; }
                     if (k == Tok::RBrace) fatal(ts[i].loc(), "unexpected '}' in module unit");
                     if (k == Tok::KwConstexpr || k == Tok::KwInline || word(i) == "consteval") keep = true;
+                    if (!function && (k == Tok::KwAuto || (word(i) == "decltype" && tok(i+1) == Tok::LParen
+                        && tok(i+2) == Tok::KwAuto && tok(i+3) == Tok::RParen))) deduced = true;
+                    if (k == Tok::Arrow && function) deduced = false;
                     if (k == Tok::KwStatic) tu_local = true;
                     if (k == Tok::Assign) assigned = true;
                     if (k == Tok::LParen && !assigned) {
@@ -928,8 +957,6 @@ struct NativeModules {
                     i = next;
                 }
                 if (block) continue;
-                if (opt.header_unit && body && !keep && !tu_local)
-                    fatal(ts[begin].loc(), "non-inline function definition in a header unit is unsupported");
                 if (annotated) {
                     out.insert(out.end(), ts.begin()+start, ts.begin()+before_export);
                     out.insert(out.end(), ts.begin()+after_export, ts.begin()+begin);
@@ -953,7 +980,9 @@ struct NativeModules {
                     append(dest, start, before_export);
                     append(dest, after_export, begin);
                 }
-                if (body && !keep) {
+                // Importers need the definition to deduce a placeholder
+                // return type, but it is still owned by the defining TU.
+                if (body && !keep && !(deduced && (definition || (global && !tu_local)))) {
                     append(dest, begin, body);
                     dest += "; ";
                 } else append(dest, begin, i);
@@ -983,7 +1012,15 @@ struct NativeModules {
         if (fragment && owner.empty()) fatal("global module fragment without a named module");
         if (opt.header_unit) {
             append(header_tokens, header_cursor, ts.size() - usize(!ts.empty() && ts.back().kind == Tok::Eof));
-            header_macros = macro_definitions(lx);
+            put_field(header_macros, "local", macro_definitions(lx));
+            for (const auto& [unit, text] : lx.imported_macros.definitions) {
+                put_field(header_macros, "unit", unit);
+                put_field(header_macros, "defines", text);
+            }
+            for (const auto& [unit, name] : lx.imported_macros.undefinitions) {
+                put_field(header_macros, "undef", unit);
+                put_field(header_macros, "name", name);
+            }
         } else if (!interface && !partition && !opt.module_output.empty())
             fatal("-fmodule-output requires a module interface or partition");
         check_paths();
